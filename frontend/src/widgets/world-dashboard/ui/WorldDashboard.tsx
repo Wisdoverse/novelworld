@@ -27,6 +27,7 @@ interface WorldDashboardProps {
   onActionLockChange?: (locked: boolean) => void;
   onReviewJournal?: () => void;
   sourceProgressContent?: ReactNode;
+  admittedScene?: { chapter: number; opening?: { label: string; title?: string; passage: string } };
 }
 
 function actionCheckSummary(check: ActionCheck) {
@@ -82,6 +83,7 @@ export function WorldDashboard({
   onActionLockChange,
   onReviewJournal,
   sourceProgressContent,
+  admittedScene,
 }: WorldDashboardProps) {
   const locale = useLocale();
   const turn = useSubmitWorldTurn(novelId, view.player.user_id);
@@ -272,6 +274,20 @@ export function WorldDashboard({
       </header>
 
       <article className="bg-[#fffdf7] px-5 py-7 sm:px-8 sm:py-9">
+        {admittedScene ? (
+          <div id="latest-world-narrative" tabIndex={-1} className="mb-8 max-w-3xl scroll-mt-24">
+            <h3 className="text-2xl font-semibold text-[#203a35]">{t("New scene · Chapter {p0}", { p0: admittedScene.chapter })}</h3>
+            <p className="mt-2 text-sm text-[#34483d]">{t("Your location: {p0}", { p0: location?.name ?? view.player.location_id ?? t("Location unconfirmed") })}</p>
+            {admittedScene.opening ? (
+              <div className="mt-4 border-l-2 border-[#789381] pl-4">
+                <p className="text-xs font-semibold text-[#466456]">{admittedScene.opening.label}</p>
+                {admittedScene.opening.title ? <h4 className="mt-1 font-semibold text-[#203a35]">{admittedScene.opening.title}</h4> : null}
+                <p className="mt-2 whitespace-pre-wrap [font-family:var(--font-reading)] leading-7 text-[#263c32] [overflow-wrap:anywhere]">{admittedScene.opening.passage}</p>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {admittedScene ? <h3 className="mb-3 text-sm font-semibold text-[#466456]">{t("Previous turn")}</h3> : null}
         {latestCheck ? (
           <div role="status" aria-label={t("This turn's action result")} className="mb-6 rounded-xl border border-[#d8c8a9] bg-[#f5efe1] p-4 text-sm leading-6 text-[#34483d]">
             <p className="font-semibold">{actionCheckSummary(latestCheck)}</p>
@@ -286,7 +302,7 @@ export function WorldDashboard({
             </p>
           </div>
         ) : null}
-        <p id="latest-world-narrative" lang={latestNarrative ? 'zh-CN' : undefined} role="status" aria-live="polite" tabIndex={-1} className="max-w-3xl whitespace-pre-wrap [font-family:var(--font-reading)] text-lg leading-[1.9] text-[#263c32] [overflow-wrap:anywhere] sm:text-xl">
+        <p id={admittedScene ? 'previous-world-narrative' : 'latest-world-narrative'} lang={latestNarrative ? 'zh-CN' : undefined} role={admittedScene ? undefined : 'status'} aria-live={admittedScene ? undefined : 'polite'} tabIndex={-1} className="max-w-3xl scroll-mt-24 whitespace-pre-wrap [font-family:var(--font-reading)] text-lg leading-[1.9] text-[#263c32] [overflow-wrap:anywhere] sm:text-xl">
           {latestNarrative ?? t("The world is ready. Choose a scene suggestion or enter your action. Characters will respond according to their circumstances.")}
         </p>
       </article>
@@ -479,7 +495,7 @@ export function WorldDashboard({
                   {t('{p0}: {p1}', { p0: actionLabels[entry.action.kind], p1: entry.action.intent })}
                 </span>
                 {entry.turn_id === latestTurn?.turn_id ? (
-                  <a href="#latest-world-narrative" className="ml-2 text-xs font-medium text-[#0b57d0] underline underline-offset-2">
+                  <a href={admittedScene ? '#previous-world-narrative' : '#latest-world-narrative'} className="ml-2 text-xs font-medium text-[#0b57d0] underline underline-offset-2">
                     {t("Read this turn's full narrative")}
                   </a>
                 ) : null}

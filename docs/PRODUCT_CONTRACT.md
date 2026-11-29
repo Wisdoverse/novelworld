@@ -159,8 +159,12 @@ budget; readers may redistribute points only within that budget. Checks use
 `floor((score - 10) / 2)` as the modifier. A successful advanced turn may change
 a bound attribute by −2..+2 only with an indexed player event and reason, and
 the committed score stays within 1–20; failed checks discard proposed changes.
-Later checks use the committed score. The reader shows the complete latest
-narrative once, with a journal link back to it.
+Later checks use the committed score. After confirmed admission of the adjacent
+source chapter, the reader leads with the new scene and the player's recorded
+location. A current original opening is labeled as a reference. A current
+generated opening is labeled as part of the player's timeline. A pending,
+failed, or stale chapter read never supplies an original fallback. The previous
+turn's complete narrative remains visible once, with a journal link back to it.
 
 An ambiguous world-action response keeps the original user/novel-scoped key.
 A successful turn POST also keeps the key until a refreshed world view for

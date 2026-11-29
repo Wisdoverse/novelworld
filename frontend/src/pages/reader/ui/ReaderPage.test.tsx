@@ -218,7 +218,8 @@ vi.mock('@/features/chapter-translation', () => ({
   ),
 }));
 
-vi.mock('@/entities/narrative', () => ({
+vi.mock('@/entities/narrative', async () => ({
+  isOpenWorldInScope: (await vi.importActual<typeof import('@/entities/narrative')>('@/entities/narrative')).isOpenWorldInScope,
   useEffectiveChapter: (
     _novelId: string,
     _chapter: number,
