@@ -249,6 +249,18 @@ renewable leases, and restart recovery resumes from `source`, `chapters`, or
 `enriched`. With S3 enabled, the claimed job reads the retained object before
 provider enrichment.
 
+At commit `a4624d44`, the import planner admitted 400- and 600-chapter
+fixtures on PostgreSQL 18.6. The longest uncontended repository call replaced
+existing chapters in the 400-chapter fixture. It took 10.455 seconds from the
+call to its successful return.
+
+A renewal waiting behind a stage writer succeeded for the same active import
+attempt after commit. After import completion, renewal returned `false`.
+The planner rejected the separate 2,048-chapter stress fixture. The study
+measured its repository calls directly.
+[Measurements and reproduction steps](https://github.com/Wisdoverse/novelworld/issues/690).
+[Session lock timeout and lease policy](https://github.com/Wisdoverse/novelworld/issues/670).
+
 Chat and world turns reserve a UUID idempotency key, perform model work outside
 the transaction, validate bounded output, and emit success only after the
 authoritative transaction commits. Completed keys replay without another model
