@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::entities::world_source::{
-    WorldSourceCommand, WorldSourceDelta, WorldSourceOperation,
+    WorldSourceCommand, WorldSourceDelta, WorldSourceOperation, WorldSourceReceipt,
 };
 
 use crate::domain::services::narrative_transition::{CanonContext, NarrativeTransition};
@@ -77,6 +77,7 @@ pub trait CharacterContextSnapshotRepository: Send + Sync {
 
 #[async_trait]
 pub trait WorldStateRepository: Send + Sync {
+    async fn get(&self, user_id: Uuid, novel_id: Uuid) -> Result<Option<WorldState>>;
     async fn get_or_create(&self, user_id: Uuid, novel_id: Uuid) -> Result<WorldState>;
     async fn create_player_entity(&self, player: &PlayerEntity) -> Result<PlayerEntity>;
     async fn start_open_world(
@@ -90,6 +91,12 @@ pub trait WorldStateRepository: Send + Sync {
         &self,
         operation_id: Uuid,
     ) -> Result<Option<WorldSourceOperation>>;
+    async fn confirm_source_operation(
+        &self,
+        user_id: Uuid,
+        novel_id: Uuid,
+        operation_id: Uuid,
+    ) -> Result<Option<WorldSourceReceipt>>;
     async fn extend_world_source(
         &self,
         operation_id: Uuid,
@@ -303,6 +310,11 @@ pub trait ChapterReadRepository: Send + Sync {
         novel_id: Uuid,
         user_id: Uuid,
     ) -> Result<ReadingProgressSnapshot>;
+    async fn get_saved_reading_progress(
+        &self,
+        novel_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<ReadingProgressSnapshot>>;
     async fn list_characters(&self, novel_id: Uuid, user_id: Uuid) -> Result<Vec<CharacterBrief>>;
     async fn get_player_entry_context(
         &self,

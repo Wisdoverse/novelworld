@@ -374,6 +374,14 @@ parse structured JSON and apply domain validation before transaction commits.
 Chat streams distinguish completion from failure and commit both messages before
 emitting the durable completion event.
 
+For mid-book chat, Novel returns a bounded literal excerpt to an authorized
+self reader. Agent treats the excerpt as untrusted input and uses committed
+history within the same scope. It checks progress at dispatch and completion.
+Agent checks the browser's expected chapter and identity against Novel to
+prevent an old tab from displaying another view's conversation. It buffers
+chapter-mode stream text until the messages commit. A later rewind restricts
+history and replay. [ADR 0015](./adr/0015-chapter-evidence-chat.md)
+
 The public `source-v1` relationship projection uses immutable Canon v1 and the
 acting reader's shelf and saved progress. It withholds each whole fact unless
 all citations match unlocked source chapters and both names have lexical first

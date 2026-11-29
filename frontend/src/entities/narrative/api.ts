@@ -6,6 +6,7 @@ import { readPendingWorldTurnRequest, worldTurnRecoveryIntervalMs } from '@/shar
 import type {
   WorldSourceAdvanceRequest,
   WorldSourceAdvanceResult,
+  WorldSourceConfirmation,
   NarrativeNode,
   GameRuleTemplate,
   OpenWorldView,
@@ -99,7 +100,7 @@ export interface WorldTurnConfirmation {
   memory_projection_status?: 'pending' | 'saved' | 'skipped';
 }
 
-function isOpenWorldInScope(
+export function isOpenWorldInScope(
   view: OpenWorldView | null | undefined, userId: string | undefined, novelId: string,
 ): view is OpenWorldView {
   return !!userId
@@ -263,7 +264,7 @@ export function useWorldState(novelId: string, enabled: boolean) {
   });
 }
 
-export function useOpenWorld(novelId: string, userId: string | undefined) {
+export function useOpenWorld(novelId: string, userId: string | undefined, enabled = true) {
   const queryClient = useQueryClient();
   const queryKey = narrativeKeys.openWorld(novelId);
   return useQuery({
@@ -287,7 +288,7 @@ export function useOpenWorld(novelId: string, userId: string | undefined) {
       }
     },
     select: view => view === null || isOpenWorldInScope(view, userId, novelId) ? view : undefined,
-    enabled: !!userId && !!novelId,
+    enabled: enabled && !!userId && !!novelId,
     retry: false,
     // The dashboard cannot poll until a view is available after a reload.
     refetchInterval: query => userId && query.state.status === 'error'
@@ -451,6 +452,13 @@ export async function advanceWorldSource(
   )).data;
 }
 
-export async function fetchOpenWorld(novelId: string) {
-  return (await apiClient.get<OpenWorldView>(`/narrative/${novelId}/world`)).data;
+export async function confirmWorldSource(novelId: string, operationId: string, signal: AbortSignal) {
+  return (await apiClient.get<WorldSourceConfirmation>(
+    `/narrative/${novelId}/world/source/${operationId}`, { signal, timeout: 5_000 },
+  )).data;
+}
+
+export async function fetchOpenWorld(novelId: string, signal?: AbortSignal) {
+  const path = `/narrative/${novelId}/world`;
+  return (await apiClient.get<OpenWorldView>(path, signal && { signal, timeout: 5_000 })).data;
 }

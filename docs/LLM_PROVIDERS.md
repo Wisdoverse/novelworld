@@ -201,12 +201,16 @@ separately below.
    scan plan cannot fit. For the gate's single-chapter 5 MiB boundary fixture,
    that forecast is **4 fixed + 221 character scans + 328 canon scans + 30
    images = 583**, which leaves 57 LLM tokens for validation or boundary-repair
-   dispatches. Chapter count is also part of the scan plan, so a highly
-   fragmented source can be rejected below the byte envelope. The four fixed
-   slots are representative character extraction, narrative-node detection,
-   and up to two whole-novel event-selection responses. Event selection is
-   skipped without a dispatch when its complete candidate prompt exceeds 16
-   KiB.
+   dispatches. The structural cap is 2,048 chapters. A fragmented source can
+   exceed the scan-plan ceiling below that cap and the byte envelope. The four
+   fixed slots are representative character extraction, narrative-node
+   detection, and up to two whole-novel event-selection responses. Event
+   selection skips the dispatch when its complete candidate prompt exceeds
+   16 KiB.
+   Each chapter-boundary repair round checks the candidate against the same
+   planning budget before the fenced replacement of chapters and lore chunks.
+   A rejected candidate preserves the committed source snapshot and records
+   `processing_budget_exceeded` with guidance to re-upload a shorter source.
 2. **Attempt ceiling.** A `novel_import_jobs` row MUST NOT be claimed more
    than **3** times. Attempt counting includes the acceptance claim and every
    recovery, lease-expiry, or user-retry claim.

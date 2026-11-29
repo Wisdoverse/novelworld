@@ -1,7 +1,8 @@
 use axum::{
     body::Body,
     extract::{
-        multipart::MultipartRejection, DefaultBodyLimit, Json, Multipart, Path, Query, State,
+        multipart::MultipartRejection, rejection::QueryRejection, DefaultBodyLimit, Json,
+        Multipart, Path, Query, State,
     },
     http::{header::CACHE_CONTROL, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -155,6 +156,7 @@ fn routes() -> Router<AppState> {
         )
         .route("/novels/{id}/status", get(get_parse_status))
         .route("/progress/{novel_id}", get(get_progress))
+        .route("/progress/{novel_id}/saved", get(get_saved_progress))
         .route("/progress/{novel_id}", put(update_progress))
         .route("/progress/{novel_id}/advance", post(advance_progress))
         .route("/progress/{novel_id}/identity", put(set_identity))
@@ -1798,20 +1800,41 @@ async fn translate_chapter_text(
     }
 }
 
+#[derive(Deserialize)]
+struct CharacterChatQuery {
+    #[serde(default)]
+    chapter_chat: bool,
+}
+
 async fn list_characters(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(novel_id): Path<Uuid>,
+    query: Result<Query<CharacterChatQuery>, QueryRejection>,
 ) -> Response {
     let user_id = match extract_user_id(&headers) {
         Some(user_id) => user_id,
         None => return private_no_store(StatusCode::UNAUTHORIZED.into_response()),
     };
+    let Ok(Query(query)) = query else {
+        return private_no_store(api_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid character query",
+        ));
+    };
     progress_bound_read_response(
         state
             .progress_handler
             .list_available_characters(user_id, novel_id)
-            .await,
+            .await
+            .map(|mut characters| {
+                if !query.chapter_chat {
+                    for character in &mut characters {
+                        character.chapter_chat_through = None;
+                    }
+                }
+                characters
+            }),
     )
 }
 
@@ -1819,15 +1842,22 @@ async fn get_character_by_id(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    query: Result<Query<CharacterChatQuery>, QueryRejection>,
 ) -> Response {
     let user_id = match extract_user_id(&headers) {
         Some(user_id) => user_id,
         None => return private_no_store(StatusCode::UNAUTHORIZED.into_response()),
     };
+    let Ok(Query(query)) = query else {
+        return private_no_store(api_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid character query",
+        ));
+    };
     progress_bound_read_response(
         state
             .progress_handler
-            .get_available_character(user_id, id)
+            .get_available_character(user_id, id, query.chapter_chat)
             .await,
     )
 }
@@ -2058,6 +2088,30 @@ async fn get_progress(
     }
 }
 
+async fn get_saved_progress(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(novel_id): Path<Uuid>,
+) -> Response {
+    let Some(user_id) = extract_user_id(&headers) else {
+        return private_no_store(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ApiError {
+                    error: "Missing user ID".into(),
+                }),
+            )
+                .into_response(),
+        );
+    };
+    private_no_store(
+        match state.progress_handler.get_saved(user_id, novel_id).await {
+            Ok(progress) => (StatusCode::OK, Json(progress)).into_response(),
+            Err(error) => progress_error_response(error),
+        },
+    )
+}
+
 async fn update_progress(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2283,6 +2337,8 @@ mod ownership_tests {
             novel_id: Uuid::new_v4(),
             name: "沈知微".into(),
             first_appearance_chapter: 1,
+            chapter_chat_through: None,
+            chapter_chat_v1: None,
             aliases: None,
             role: None,
             description: None,

@@ -219,6 +219,8 @@ export interface ChatStreamPayload {
   message: string;
   reader_identity?: string;
   current_chapter: number;
+  expected_chapter: number;
+  expected_reader_character_id?: string;
 }
 
 export interface ChatStreamDone {

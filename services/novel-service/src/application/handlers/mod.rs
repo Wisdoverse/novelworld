@@ -50,7 +50,7 @@ use crate::domain::services::{
         build_chunk_extraction_prompt, build_extraction_prompt,
         build_representative_sample_with_limit, build_scan_plan, chunk_response_schema,
         find_first_appearance, json_object_payload, merge_extractions, needs_chunk_scan,
-        summary_response_schema, text_contains_name, validate_chunk_extraction,
+        source_name_offset, summary_response_schema, validate_chunk_extraction,
         validate_extraction, ChunkExtractionResult, ExtractionResult, ScanChunk,
         CHARACTER_CHUNK_SCHEMA_VERSION, CHARACTER_SUMMARY_SCHEMA_VERSION, MAX_WORLD_SUMMARY_CHARS,
     },
@@ -2350,6 +2350,7 @@ impl NovelCommandHandler {
                 chapter.chapter_number = i32::try_from(index + 1)
                     .map_err(|_| anyhow::anyhow!("chapter number exceeds i32"))?;
             }
+            ensure_import_budget(&repaired)?;
             if !self
                 .novel_repo
                 .replace_import_chapters(claim.novel_id, claim.attempt, &repaired)
@@ -3224,6 +3225,10 @@ pub struct ProgressBoundCharacter {
     pub name: String,
     pub first_appearance_chapter: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter_chat_through: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter_chat_v1: Option<ChapterChatContextV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub aliases: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<CharacterRole>,
@@ -3251,6 +3256,15 @@ pub struct ProgressBoundCharacter {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
+const MAX_CHAPTER_CHAT_EXCERPT_CHARS: usize = 1_200;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChapterChatContextV1 {
+    pub through_chapter: i32,
+    pub source_chapter: i32,
+    pub excerpt: String,
+}
+
 impl ProgressBoundCharacter {
     fn partial(character: &Character, first_appearance_chapter: i32) -> Self {
         Self {
@@ -3258,6 +3272,8 @@ impl ProgressBoundCharacter {
             novel_id: character.novel_id,
             name: character.name.clone(),
             first_appearance_chapter,
+            chapter_chat_through: None,
+            chapter_chat_v1: None,
             aliases: None,
             role: None,
             description: None,
@@ -3285,6 +3301,8 @@ impl ProgressBoundCharacter {
             novel_id: character.novel_id,
             name: character.name.clone(),
             first_appearance_chapter,
+            chapter_chat_through: None,
+            chapter_chat_v1: None,
             aliases: Some(character.aliases.clone()),
             role: Some(character.role.clone()),
             description: character.description.clone(),
@@ -3354,10 +3372,45 @@ fn canonical_name_is_source_proven(
     known_names: &HashSet<&str>,
     source_chapters: &HashMap<i32, Chapter>,
 ) -> bool {
-    character
-        .first_appearance_chapter
-        .and_then(|chapter| source_chapters.get(&chapter))
-        .is_some_and(|chapter| text_contains_name(&chapter.content, &character.name, known_names))
+    canonical_name_source_match(character, known_names, source_chapters).is_some()
+}
+
+fn canonical_name_source_match<'a>(
+    character: &Character,
+    known_names: &HashSet<&str>,
+    source_chapters: &'a HashMap<i32, Chapter>,
+) -> Option<(&'a Chapter, usize)> {
+    let first = character.first_appearance_chapter?;
+    let chapter = source_chapters.get(&first)?;
+    if chapter.novel_id != character.novel_id || chapter.chapter_number != first {
+        return None;
+    }
+    let offset = source_name_offset(&chapter.content, &character.name, known_names)?;
+    Some((chapter, offset))
+}
+
+fn chapter_chat_checkpoint(novel: &Novel, progress: &ReadingProgressRecord) -> Option<i32> {
+    (novel.status == NovelStatus::Ready
+        && (1..novel.total_chapters).contains(&progress.current_chapter)
+        && progress.reader_identity_type == "self"
+        && progress.reader_character_id.is_none())
+    .then_some(progress.current_chapter)
+}
+
+fn chapter_chat_excerpt(source: &str, offset: usize, name: &str) -> Option<String> {
+    let name_chars = name.chars().count();
+    let surrounding = MAX_CHAPTER_CHAT_EXCERPT_CHARS.checked_sub(name_chars)?;
+    let start = source[..offset]
+        .char_indices()
+        .rev()
+        .nth(surrounding / 2)
+        .map_or(0, |(start, ch)| start + ch.len_utf8());
+    Some(
+        source[start..]
+            .chars()
+            .take(MAX_CHAPTER_CHAT_EXCERPT_CHARS)
+            .collect(),
+    )
 }
 
 fn validate_chapter_number(
@@ -3449,6 +3502,13 @@ pub struct ReadingProgressHandler {
     pub progress_repo: Arc<dyn ReadingProgressRepository>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgressRead {
+    Initialize,
+    Saved,
+    MonotonicAdvance,
+}
+
 impl ReadingProgressHandler {
     async fn owned_novel(
         &self,
@@ -3470,8 +3530,11 @@ impl ReadingProgressHandler {
         &self,
         user_id: Uuid,
         novel: &Novel,
+        read: ProgressRead,
     ) -> std::result::Result<ReadingProgressRecord, ReadingProgressError> {
-        let progress = self.persisted_progress_for_novel(user_id, novel).await?;
+        let progress = self
+            .persisted_progress_for_novel(user_id, novel, read)
+            .await?;
         if self
             .chapter_repo
             .find_by_number(novel.id, progress.current_chapter)
@@ -3490,17 +3553,25 @@ impl ReadingProgressHandler {
         &self,
         user_id: Uuid,
         novel: &Novel,
+        read: ProgressRead,
     ) -> std::result::Result<ReadingProgressRecord, ReadingProgressError> {
         if novel.total_chapters < 1 {
             return Err(ReadingProgressError::Validation(
                 "novel has no readable chapters".into(),
             ));
         }
-        let progress = self
-            .progress_repo
-            .get_or_create(user_id, novel.id, novel.deviation_mode.to_str())
-            .await
-            .map_err(ReadingProgressError::Internal)?;
+        let progress = if read == ProgressRead::Saved {
+            self.progress_repo
+                .get(user_id, novel.id)
+                .await
+                .map_err(ReadingProgressError::Internal)?
+                .ok_or(ReadingProgressError::NotFound)?
+        } else {
+            self.progress_repo
+                .get_or_create(user_id, novel.id, novel.deviation_mode.to_str())
+                .await
+                .map_err(ReadingProgressError::Internal)?
+        };
         validate_chapter_number(progress.current_chapter, novel.total_chapters).map_err(|_| {
             ReadingProgressError::Internal(anyhow::anyhow!(
                 "persisted reading progress points outside the novel"
@@ -3535,17 +3606,31 @@ impl ReadingProgressHandler {
         user_id: Uuid,
         novel_id: Uuid,
     ) -> std::result::Result<ReadingProgressRecord, ReadingProgressError> {
-        self.validated_progress(user_id, novel_id, false).await
+        self.validated_progress(user_id, novel_id, ProgressRead::Initialize)
+            .await
+    }
+
+    pub async fn get_saved(
+        &self,
+        user_id: Uuid,
+        novel_id: Uuid,
+    ) -> std::result::Result<ReadingProgressRecord, ReadingProgressError> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.validated_progress(user_id, novel_id, ProgressRead::Saved),
+        )
+        .await
+        .map_err(|_| ReadingProgressError::Internal(anyhow::anyhow!("saved progress deadline")))?
     }
 
     async fn validated_progress(
         &self,
         user_id: Uuid,
         novel_id: Uuid,
-        allow_self_advance: bool,
+        read: ProgressRead,
     ) -> std::result::Result<ReadingProgressRecord, ReadingProgressError> {
         let novel = self.owned_novel(user_id, novel_id).await?;
-        let initial_progress = self.progress_for_novel(user_id, &novel).await?;
+        let initial_progress = self.progress_for_novel(user_id, &novel, read).await?;
         let identity_source = if let Some(character_id) = initial_progress.reader_character_id {
             let characters = self
                 .character_repo
@@ -3571,11 +3656,13 @@ impl ReadingProgressHandler {
 
         // This is deliberately the final await. The response is projected only
         // from this persisted snapshot and the source evidence loaded above.
-        let progress = self.persisted_progress_for_novel(user_id, &novel).await?;
+        let progress = self
+            .persisted_progress_for_novel(user_id, &novel, read)
+            .await?;
         // Concurrent monotonic advances need no character source evidence in
         // self mode. Ordinary reads, rewinds and identity changes stay strict.
         if (progress.current_chapter != initial_progress.current_chapter
-            && !(allow_self_advance
+            && !(read == ProgressRead::MonotonicAdvance
                 && initial_progress.reader_identity_type == "self"
                 && progress.current_chapter > initial_progress.current_chapter))
             || progress.reader_identity != initial_progress.reader_identity
@@ -3646,7 +3733,8 @@ impl ReadingProgressHandler {
         chapter: i32,
     ) -> std::result::Result<(), ReadingProgressError> {
         let novel = self.owned_novel(user_id, novel_id).await?;
-        self.progress_for_novel(user_id, &novel).await?;
+        self.progress_for_novel(user_id, &novel, ProgressRead::Initialize)
+            .await?;
         validate_chapter_number(chapter, novel.total_chapters)?;
         if self
             .chapter_repo
@@ -3674,7 +3762,8 @@ impl ReadingProgressHandler {
         expected_current_chapter: Option<i32>,
     ) -> std::result::Result<ReadingProgressRecord, ReadingProgressError> {
         let novel = self.owned_novel(user_id, novel_id).await?;
-        self.validated_progress(user_id, novel_id, true).await?;
+        self.validated_progress(user_id, novel_id, ProgressRead::MonotonicAdvance)
+            .await?;
         validate_chapter_number(chapter, novel.total_chapters)?;
         if let Some(expected) = expected_current_chapter {
             validate_chapter_number(expected, novel.total_chapters)?;
@@ -3698,7 +3787,8 @@ impl ReadingProgressHandler {
         if !advanced {
             return Err(ReadingProgressError::Changed);
         }
-        self.validated_progress(user_id, novel_id, true).await
+        self.validated_progress(user_id, novel_id, ProgressRead::MonotonicAdvance)
+            .await
     }
 
     pub async fn world_source_delta(
@@ -3800,7 +3890,9 @@ impl ReadingProgressHandler {
     ) -> std::result::Result<Vec<LoreExcerpt>, ReadingProgressError> {
         let query = normalize_lore_query(query)?;
         let novel = self.owned_novel(user_id, novel_id).await?;
-        let progress = self.progress_for_novel(user_id, &novel).await?;
+        let progress = self
+            .progress_for_novel(user_id, &novel, ProgressRead::Initialize)
+            .await?;
         let max_chapter = lore_chapter_limit(requested_max_chapter, progress.current_chapter)?;
 
         self.chapter_repo
@@ -3825,7 +3917,9 @@ impl ReadingProgressHandler {
             .find_by_novel(novel_id)
             .await
             .map_err(ReadingProgressError::Internal)?;
-        let validated_progress = self.progress_for_novel(user_id, &novel).await?;
+        let validated_progress = self
+            .progress_for_novel(user_id, &novel, ProgressRead::Initialize)
+            .await?;
         let source_chapters = if persona_is_complete(&novel, validated_progress.current_chapter) {
             HashMap::new()
         } else {
@@ -3836,26 +3930,48 @@ impl ReadingProgressHandler {
                 .collect();
             self.source_chapters_for(novel_id, chapter_numbers).await?
         };
-        // Keep this as the final await so a concurrent rewind cannot reuse an
-        // earlier complete snapshot after persona/source IO finishes.
-        let progress = self.persisted_progress_for_novel(user_id, &novel).await?;
-        if progress.current_chapter != validated_progress.current_chapter {
-            return Err(ReadingProgressError::Internal(anyhow::anyhow!(
-                "persisted reading progress changed during character validation"
-            )));
-        }
+        let progress = self
+            .confirm_character_progress(user_id, &novel, validated_progress.current_chapter)
+            .await?;
+        let chapter_chat_through = chapter_chat_checkpoint(&novel, &progress);
         let known_names = known_character_names(&characters);
         Ok(characters
             .iter()
             .filter_map(|character| {
-                progress_bound_character(
+                let mut projected = progress_bound_character(
                     character,
                     &novel,
                     progress.current_chapter,
                     canonical_name_is_source_proven(character, &known_names, &source_chapters),
-                )
+                )?;
+                projected.chapter_chat_through = chapter_chat_through;
+                Some(projected)
             })
             .collect())
+    }
+
+    async fn confirm_character_progress(
+        &self,
+        user_id: Uuid,
+        initial_novel: &Novel,
+        initial_chapter: i32,
+    ) -> std::result::Result<ReadingProgressRecord, ReadingProgressError> {
+        // Recheck ownership and the persisted boundary after all source reads.
+        let novel = self.owned_novel(user_id, initial_novel.id).await?;
+        let progress = self
+            .persisted_progress_for_novel(user_id, &novel, ProgressRead::Initialize)
+            .await?;
+        if novel.status != initial_novel.status
+            || novel.total_chapters != initial_novel.total_chapters
+            || progress.user_id != user_id
+            || progress.novel_id != novel.id
+            || progress.current_chapter != initial_chapter
+        {
+            return Err(ReadingProgressError::Internal(anyhow::anyhow!(
+                "persisted reading boundary changed during character validation"
+            )));
+        }
+        Ok(progress)
     }
 
     pub async fn list_available_relationships(
@@ -3867,7 +3983,9 @@ impl ReadingProgressHandler {
         if novel.status != NovelStatus::Ready {
             return Ok(Vec::new());
         }
-        let validated_progress = self.progress_for_novel(user_id, &novel).await?;
+        let validated_progress = self
+            .progress_for_novel(user_id, &novel, ProgressRead::Initialize)
+            .await?;
         if !persona_is_complete(&novel, validated_progress.current_chapter) {
             return Ok(Vec::new());
         }
@@ -3879,7 +3997,9 @@ impl ReadingProgressHandler {
             .map_err(ReadingProgressError::Internal)?;
         // Relationship provenance is not persisted, so the whole-novel graph
         // is authorized only at exact completion. Recheck after its final I/O.
-        let progress = self.persisted_progress_for_novel(user_id, &novel).await?;
+        let progress = self
+            .persisted_progress_for_novel(user_id, &novel, ProgressRead::Initialize)
+            .await?;
         if progress.current_chapter != validated_progress.current_chapter
             || !persona_is_complete(&novel, progress.current_chapter)
         {
@@ -3904,7 +4024,9 @@ impl ReadingProgressHandler {
             {
                 return Err(ReadingProgressError::NotFound);
             }
-            let progress = self.progress_for_novel(user_id, &novel).await?;
+            let progress = self
+                .progress_for_novel(user_id, &novel, ProgressRead::Initialize)
+                .await?;
             if progress.user_id != user_id || progress.novel_id != novel_id {
                 return Err(ReadingProgressError::Internal(anyhow::anyhow!(
                     "source relationship progress scope is invalid"
@@ -3975,7 +4097,7 @@ impl ReadingProgressHandler {
             // All source I/O precedes the final shelf, status and progress reads.
             let final_novel = self.owned_novel(user_id, novel_id).await?;
             let final_progress = self
-                .persisted_progress_for_novel(user_id, &final_novel)
+                .persisted_progress_for_novel(user_id, &final_novel, ProgressRead::Initialize)
                 .await?;
             if final_novel.id != novel_id
                 || final_novel.status != NovelStatus::Ready
@@ -4012,7 +4134,9 @@ impl ReadingProgressHandler {
         {
             return Err(ReadingProgressError::NotFound);
         }
-        let initial_progress = self.progress_for_novel(user_id, &novel).await?;
+        let initial_progress = self
+            .progress_for_novel(user_id, &novel, ProgressRead::Initialize)
+            .await?;
         if initial_progress.current_chapter != requested_checkpoint {
             return Err(ReadingProgressError::NotFound);
         }
@@ -4037,7 +4161,7 @@ impl ReadingProgressHandler {
 
         let final_novel = self.owned_novel(user_id, novel_id).await?;
         let final_progress = self
-            .persisted_progress_for_novel(user_id, &final_novel)
+            .persisted_progress_for_novel(user_id, &final_novel, ProgressRead::Initialize)
             .await?;
         if final_novel.status != NovelStatus::Ready
             || final_novel.total_chapters != requested_checkpoint
@@ -4054,6 +4178,7 @@ impl ReadingProgressHandler {
         &self,
         user_id: Uuid,
         character_id: Uuid,
+        include_chapter_chat: bool,
     ) -> std::result::Result<ProgressBoundCharacter, ReadingProgressError> {
         let requested = self
             .character_repo
@@ -4071,7 +4196,9 @@ impl ReadingProgressHandler {
             .iter()
             .find(|character| character.id == character_id)
             .ok_or(ReadingProgressError::CharacterNotFound)?;
-        let validated_progress = self.progress_for_novel(user_id, &novel).await?;
+        let validated_progress = self
+            .progress_for_novel(user_id, &novel, ProgressRead::Initialize)
+            .await?;
         let source_chapters = if persona_is_complete(&novel, validated_progress.current_chapter) {
             HashMap::new()
         } else {
@@ -4082,22 +4209,32 @@ impl ReadingProgressHandler {
                 .collect();
             self.source_chapters_for(novel.id, chapter_numbers).await?
         };
-        // Character and source reads are complete; this persisted progress
-        // snapshot is the sole authority used by the pure response projection.
-        let progress = self.persisted_progress_for_novel(user_id, &novel).await?;
-        if progress.current_chapter != validated_progress.current_chapter {
-            return Err(ReadingProgressError::Internal(anyhow::anyhow!(
-                "persisted reading progress changed during character validation"
-            )));
-        }
+        let progress = self
+            .confirm_character_progress(user_id, &novel, validated_progress.current_chapter)
+            .await?;
         let known_names = known_character_names(&characters);
-        progress_bound_character(
+        let source_match = canonical_name_source_match(character, &known_names, &source_chapters);
+        let mut projected = progress_bound_character(
             character,
             &novel,
             progress.current_chapter,
-            canonical_name_is_source_proven(character, &known_names, &source_chapters),
+            source_match.is_some(),
         )
-        .ok_or(ReadingProgressError::CharacterNotFound)
+        .ok_or(ReadingProgressError::CharacterNotFound)?;
+        if let (Some(through_chapter), Some((chapter, offset))) = (
+            chapter_chat_checkpoint(&novel, &progress).filter(|_| include_chapter_chat),
+            source_match,
+        ) {
+            if let Some(excerpt) = chapter_chat_excerpt(&chapter.content, offset, &character.name) {
+                projected.chapter_chat_through = Some(through_chapter);
+                projected.chapter_chat_v1 = Some(ChapterChatContextV1 {
+                    through_chapter,
+                    source_chapter: chapter.chapter_number,
+                    excerpt,
+                });
+            }
+        }
+        Ok(projected)
     }
 
     pub async fn set_identity(
@@ -4109,7 +4246,9 @@ impl ReadingProgressHandler {
         character_id: Option<Uuid>,
     ) -> std::result::Result<(), ReadingProgressError> {
         let novel = self.owned_novel(user_id, novel_id).await?;
-        let progress = self.progress_for_novel(user_id, &novel).await?;
+        let progress = self
+            .progress_for_novel(user_id, &novel, ProgressRead::Initialize)
+            .await?;
         let identity_type = ReaderIdentityType::from_str(identity_type).ok_or_else(|| {
             ReadingProgressError::Validation(
                 "identity_type must be either self or character".into(),
@@ -4342,6 +4481,26 @@ mod reading_progress_validation_tests {
             &known_names,
             &alias_only
         ));
+    }
+
+    #[test]
+    fn chapter_chat_excerpt_preserves_a_complete_late_unicode_name() {
+        let name = "沈知".repeat(100);
+        let source = format!("{} {name}。{}", "夜".repeat(1_400), "行".repeat(1_400));
+        let offset = source_name_offset(&source, &name, &HashSet::from([name.as_str()])).unwrap();
+        let excerpt = chapter_chat_excerpt(&source, offset, &name).unwrap();
+        assert!(source.contains(&excerpt));
+        assert!(excerpt.contains(&name));
+        assert_eq!(excerpt.chars().count(), MAX_CHAPTER_CHAT_EXCERPT_CHARS);
+
+        let english = "Malice waits. ALICE spoke.";
+        let offset =
+            source_name_offset(english, "Alice", &HashSet::from(["Alice", "Malice"])).unwrap();
+        assert_eq!(&english[offset..], "ALICE spoke.");
+        assert_eq!(
+            chapter_chat_excerpt(english, offset, "Alice").unwrap(),
+            english
+        );
     }
 
     #[test]
@@ -4731,6 +4890,14 @@ mod reading_progress_handler_tests {
 
     #[async_trait::async_trait]
     impl ReadingProgressRepository for TestProgressRepository {
+        async fn get(
+            &self,
+            user_id: Uuid,
+            novel_id: Uuid,
+        ) -> Result<Option<ReadingProgressRecord>> {
+            self.get_or_create(user_id, novel_id, "").await.map(Some)
+        }
+
         async fn get_or_create(
             &self,
             user_id: Uuid,
@@ -4959,7 +5126,7 @@ mod reading_progress_handler_tests {
         repo.set_script(user_id, vec![before.clone(), after.clone()]);
         assert_eq!(
             handler
-                .validated_progress(user_id, novel_id, true)
+                .validated_progress(user_id, novel_id, ProgressRead::MonotonicAdvance)
                 .await
                 .unwrap()
                 .current_chapter,
@@ -4976,7 +5143,7 @@ mod reading_progress_handler_tests {
         ] {
             repo.set_script(user_id, vec![initial, final_progress]);
             assert!(handler
-                .validated_progress(user_id, novel_id, true)
+                .validated_progress(user_id, novel_id, ProgressRead::MonotonicAdvance)
                 .await
                 .is_err());
         }
@@ -5054,6 +5221,7 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:2",
             "chapter:2",
+            "novel",
             "progress:2",
         ]);
         let full_json = serde_json::to_value(
@@ -5079,6 +5247,7 @@ mod reading_progress_handler_tests {
             "progress:1",
             "chapter:1",
             "chapter:1",
+            "novel",
             "progress:1",
         ]);
         assert_eq!(partial_list.len(), 1);
@@ -5090,12 +5259,13 @@ mod reading_progress_handler_tests {
                 "novel_id": novel_id,
                 "name": "沈知微",
                 "first_appearance_chapter": 1,
+                "chapter_chat_through": 1,
             })
         );
 
         calls.clear();
         let partial_detail = handler
-            .get_available_character(partial_user, character.id)
+            .get_available_character(partial_user, character.id, true)
             .await
             .unwrap();
         calls.assert_eq(&[
@@ -5105,13 +5275,27 @@ mod reading_progress_handler_tests {
             "progress:1",
             "chapter:1",
             "chapter:1",
+            "novel",
             "progress:1",
         ]);
-        assert_eq!(serde_json::to_value(partial_detail).unwrap(), partial_json);
+        let mut detail_json = serde_json::to_value(partial_detail).unwrap();
+        let chapter_chat = detail_json
+            .as_object_mut()
+            .unwrap()
+            .remove("chapter_chat_v1");
+        assert_eq!(detail_json, partial_json);
+        assert_eq!(
+            chapter_chat.unwrap(),
+            serde_json::json!({
+                "through_chapter": 1,
+                "source_chapter": 1,
+                "excerpt": "沈知微在庭院里。",
+            })
+        );
 
         calls.clear();
         let full_detail = handler
-            .get_available_character(full_user, character.id)
+            .get_available_character(full_user, character.id, false)
             .await
             .unwrap();
         calls.assert_eq(&[
@@ -5120,6 +5304,7 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:2",
             "chapter:2",
+            "novel",
             "progress:2",
         ]);
         assert_eq!(serde_json::to_value(full_detail).unwrap(), full_json);
@@ -5459,13 +5644,16 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:2",
             "chapter:2",
+            "novel",
             "progress:1",
         ]);
 
         progress_repo.set_script(user_id, vec![full, rewound]);
         calls.clear();
         assert!(matches!(
-            handler.get_available_character(user_id, character.id).await,
+            handler
+                .get_available_character(user_id, character.id, true)
+                .await,
             Err(ReadingProgressError::Internal(_))
         ));
         calls.assert_eq(&[
@@ -5474,6 +5662,7 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:2",
             "chapter:2",
+            "novel",
             "progress:1",
         ]);
     }

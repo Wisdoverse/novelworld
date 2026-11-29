@@ -11,7 +11,7 @@ use crate::domain::ports::{
     LoreContextPort, LoreExcerpt, ReadinessProbe, ReadingContext, ReadingContextPort,
 };
 use crate::domain::repositories::{
-    CharacterCanonGrounding, CharacterInfo, CharacterInfoRepository,
+    ChapterChatContextV1, CharacterCanonGrounding, CharacterInfo, CharacterInfoRepository,
 };
 
 const NOVEL_SERVICE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -48,6 +48,10 @@ struct CharacterResponse {
     persona_source_chapter_high_water: Option<i32>,
     #[serde(default)]
     world_summary: Option<String>,
+    #[serde(default)]
+    chapter_chat_through: Option<i32>,
+    #[serde(default)]
+    chapter_chat_v1: Option<ChapterChatContextV1>,
     #[serde(default)]
     first_appearance_chapter: Option<i32>,
 }
@@ -92,7 +96,7 @@ impl NovelServiceClient {
 impl CharacterInfoRepository for NovelServiceClient {
     async fn find_by_id(&self, id: Uuid, user_id: Uuid) -> Result<Option<CharacterInfo>> {
         // Fetch character from novel-service API
-        let url = format!("{}/characters/{}", self.base_url, id);
+        let url = format!("{}/characters/{}?chapter_chat=true", self.base_url, id);
         let resp = self
             .client
             .get(&url)
@@ -115,6 +119,13 @@ impl CharacterInfoRepository for NovelServiceClient {
         }
 
         let ch: CharacterResponse = resp.json().await?;
+        if ch.id != id
+            || ch.chapter_chat_through != ch.chapter_chat_v1.as_ref().map(|ctx| ctx.through_chapter)
+        {
+            return Err(anyhow!(
+                "novel-service character scope or chat capability is inconsistent"
+            ));
+        }
 
         Ok(Some(CharacterInfo {
             id: ch.id,
@@ -128,6 +139,7 @@ impl CharacterInfoRepository for NovelServiceClient {
             speaking_style: ch.speaking_style,
             persona_source_chapter_high_water: ch.persona_source_chapter_high_water,
             world_summary: ch.world_summary,
+            chapter_chat_v1: ch.chapter_chat_v1,
             first_appearance_chapter: ch.first_appearance_chapter,
         }))
     }

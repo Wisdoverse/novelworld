@@ -4,6 +4,7 @@ pub use self::summary_window::*;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::domain::entities::memory::{ChatMessage, Memory, MemoryLayer};
@@ -22,6 +23,15 @@ pub struct ChatTurnClaim {
     pub reader_character_id: Option<Uuid>,
     pub deviation_mode: String,
     pub world_revision: [u8; 32],
+}
+
+/// Older agents recognize only the untagged message digest. The tag keeps them
+/// from reclaiming a turn that was admitted with chapter-excerpt context.
+pub fn chapter_chat_fingerprint(message_digest: &[u8]) -> Vec<u8> {
+    let mut digest = Sha256::new();
+    digest.update(b"novelworld/chapter-chat/v1\0");
+    digest.update(message_digest);
+    digest.finalize().to_vec()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +133,7 @@ pub trait ChatRepository: Send + Sync {
         max_chapter: i32,
         limit: i64,
         offset: i64,
+        include_chapter_chat: bool,
     ) -> Result<Vec<ChatMessage>>;
 }
 
@@ -147,7 +158,17 @@ pub struct CharacterInfo {
     /// Whole-novel context; accepted only at the exact source high-water.
     #[serde(default)]
     pub world_summary: Option<String>,
+    #[serde(default)]
+    pub chapter_chat_v1: Option<ChapterChatContextV1>,
     pub first_appearance_chapter: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChapterChatContextV1 {
+    pub through_chapter: i32,
+    pub source_chapter: i32,
+    pub excerpt: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

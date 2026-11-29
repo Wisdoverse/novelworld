@@ -8,6 +8,7 @@ export {
   splitNovelUploadBatches,
   novelTitleFromFile,
   novelKeys,
+  characterChatUnavailableReason,
   shouldPollNovelList,
   useAttachNovel,
   useChapter,

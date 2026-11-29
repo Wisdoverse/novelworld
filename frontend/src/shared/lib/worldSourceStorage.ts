@@ -4,10 +4,12 @@ export const worldSourceStoragePrefix = 'novelworld:pending-world-source:';
 export interface PendingWorldSource {
   idempotencyKey: string;
   request: WorldSourceAdvanceRequest;
+  originChapter?: number;
   synchronizedChapter?: number;
   result?: { operation_id: string; previous_source_chapter: number; source_chapter: number };
   terminal?: boolean;
   notDispatched?: boolean;
+  awaitingTurn?: boolean;
 }
 export function worldSourceStorageKey(userId: string, novelId: string) {
   return `${worldSourceStoragePrefix}${userId}:${novelId}`;
@@ -24,6 +26,8 @@ export function readPendingWorldSource(userId: string | undefined, novelId: stri
       || !Number.isSafeInteger(request.expected_turn_number) || request.expected_turn_number < 0
       || !Number.isSafeInteger(request.expected_source_chapter) || request.expected_source_chapter < 1
       || request.target_chapter !== request.expected_source_chapter + 1
+      || (parsed.originChapter !== undefined && (!Number.isSafeInteger(parsed.originChapter)
+        || parsed.originChapter < request.expected_source_chapter))
       || (parsed.synchronizedChapter !== undefined && (!Number.isSafeInteger(parsed.synchronizedChapter)
         || parsed.synchronizedChapter < request.target_chapter))) return null;
     return parsed;
