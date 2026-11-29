@@ -43,6 +43,7 @@ import { getApiErrorCode, getApiErrorMessage } from '@/shared/api/client';
 import { getReaderIdentityScope } from '@/shared/lib/readerIdentityScope';
 import { localWorldCharacterIds } from '@/shared/lib/localWorldCharacters';
 import { prefersReducedMotion } from '@/shared/lib/reducedMotion';
+import { readPendingWorldTurnRequest } from '@/shared/lib/worldTurnStorage';
 import type { NarrativeChoice } from '@/shared/types';
 
 export function splitChapterAtAnchor(content: string, anchorQuote?: string) {
@@ -154,9 +155,11 @@ export function ReaderPage() {
     data: cachedOpenWorld,
     isLoading: isOpenWorldLoading,
     isFetching: isOpenWorldFetching,
-    isError: isOpenWorldError,
+    isError: hasOpenWorldReadError,
     refetch: refetchOpenWorld,
-  } = useOpenWorld(novelId || '', openWorldEnabled);
+  } = useOpenWorld(novelId || '', isSelfMode ? playerEntry?.player?.user_id : undefined);
+  const isOpenWorldError = hasOpenWorldReadError
+    || (openWorldEnabled && !isOpenWorldLoading && cachedOpenWorld === undefined);
   const {
     data: worldState,
     refetch: refetchWorldState,
@@ -179,7 +182,8 @@ export function ReaderPage() {
     : undefined;
   const worldSourceVisible = worldSourceHighWater === undefined
     || visibleChapterBoundary >= worldSourceHighWater;
-  const derivedTimelineVisible = !timelineMutationLocked && worldSourceVisible;
+  const derivedTimelineVisible = !timelineMutationLocked && worldSourceVisible
+    && !(openWorldEnabled && isOpenWorldError && !cachedOpenWorld);
   const visibleEffectiveChapter = derivedTimelineVisible
     ? effectiveChapter
     : chapter
@@ -195,7 +199,8 @@ export function ReaderPage() {
     if (openWorld && novel && !isNovelError && !isProgressError && !isProgressSaveError
       && !isOpenWorldLoading && !isOpenWorldFetching && !isOpenWorldError
       && !timelineMutationLocked && !worldActionLocked
-      && openWorld.player?.id === playerEntry?.player?.id) {
+      && openWorld.player?.id === playerEntry?.player?.id
+      && !readPendingWorldTurnRequest(openWorld.player.user_id, openWorld.player.novel_id)) {
       sourceProgression.advanceIfReady(openWorld, novel.total_chapters);
     }
   }, [openWorld, novel, isNovelError, isProgressError, isProgressSaveError,
