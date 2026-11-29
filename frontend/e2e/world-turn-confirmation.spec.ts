@@ -38,18 +38,22 @@ test('a durable failed turn unlocks automatically without submitting the action 
   await page.locator('section[aria-labelledby="living-world-title"]').screenshot({ path: testInfo.outputPath('failed-action-confirmation.png') });
 });
 
-test('a direct validation rejection keeps deterministic guidance and unlocks the action form', async ({ page }) => {
+for (const rejection of [
+  { name: 'validation rejection', status: 422, code: 'validation_error',
+    en: 'The request was explicitly rejected. Update your action using the latest world state and try again.',
+    zh: '请求已被明确拒绝；请根据最新世界状态修改行动后重试。' },
+  { name: 'rate limit', status: 429, code: 'rate_limited',
+    en: 'Too many requests. Wait a moment and try again.', zh: '请求过于频繁，请稍后重试。' },
+]) test(`a direct ${rejection.name} gives specific localized guidance and unlocks the action form`, async ({ page }) => {
   await installStubs(page, { openWorld: true });
   await page.route('**/api/narrative/*/world/turns', route => route.fulfill({
-    status: 422, json: { error: { code: 'validation_error', message: 'Raw validation detail' } },
+    status: rejection.status, json: { error: { code: rejection.code, message: 'Raw rejection detail' } },
   }));
   await page.goto('/reader/novel-1/1');
   const intent = page.getByRole('textbox', { name: locale === 'en' ? 'Your intent' : '你的意图' });
   await intent.fill('寻找当前场景的线索');
   await page.getByRole('button', { name: locale === 'en' ? 'Execute action' : '执行行动', exact: true }).click();
-  await expect(page.getByRole('alert')).toHaveText(locale === 'en'
-    ? 'The request was explicitly rejected. Update your action using the latest world state and try again.'
-    : '请求已被明确拒绝；请根据最新世界状态修改行动后重试。');
+  await expect(page.getByRole('alert')).toHaveText(locale === 'en' ? rejection.en : rejection.zh);
   await expect(intent).toBeEnabled();
   await expect(page.getByRole('button', { name: locale === 'en' ? 'Check result' : '继续确认结果' })).toHaveCount(0);
 });

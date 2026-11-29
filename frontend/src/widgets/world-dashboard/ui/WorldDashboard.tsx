@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { BookOpen, Compass, Dices, GitBranch, History, Users } from 'lucide-react';
 import { isWorldTurnOutcomeUnknown, useSubmitWorldTurn, useWorldTurnConfirmation } from '@/entities/narrative';
 import { WorldActionForm, actionLabels } from '@/features/world-action';
+import { getApiErrorCode } from '@/shared/api/client';
 import { effectiveWorldContext } from '@/shared/lib/worldSourceContext';
 import { localWorldCharacterIds } from '@/shared/lib/localWorldCharacters';
 import {
@@ -234,7 +235,9 @@ export function WorldDashboard({
     } catch (requestError) {
       if (!isWorldTurnOutcomeUnknown(requestError)) {
         clearPendingRequest(request.idempotencyKey);
-        setError({ key: "The request was explicitly rejected. Update your action using the latest world state and try again." });
+        setError({ key: getApiErrorCode(requestError) === 'rate_limited'
+          ? "Too many requests. Wait a moment and try again."
+          : "The request was explicitly rejected. Update your action using the latest world state and try again." });
       }
       throw requestError;
     }
