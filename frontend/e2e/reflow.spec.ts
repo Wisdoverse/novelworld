@@ -132,10 +132,10 @@ test('a committed turn awaiting memory explains the lock and replays the origina
   await expect.poll(() => confirmationReads).toBeGreaterThan(readsBeforeConfirmation);
   expect(actionPosts).toBe(0);
   await page.getByRole('button', { name: '恢复原行动', exact: true }).click();
-  await expect(page.getByRole('alert')).toHaveCount(0);
-  expect(actionPosts).toBe(1);
   await page.locator('summary').filter({ hasText: '调整行动方式与目标' }).click();
   await expect(page.getByRole('combobox', { name: '行动', exact: true })).toBeEnabled();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(actionPosts).toBe(1);
 });
 
 for (const viewport of [{ width: 320, height: 720 }, { width: 568, height: 320 }, { width: 320, height: 256 }]) {

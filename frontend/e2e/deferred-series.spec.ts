@@ -179,9 +179,9 @@ test('recognize a second book, require confirmation, then share the confirmed ba
   await expect(page.getByText('D20 基础规则已从来源书固定到系列。')).toHaveCount(0);
   expect(seriesDraftCalls).toBe(0);
   await page.getByRole('button', { name: '汇总已关联小说并填入背景初稿（可能含后文）' }).click();
+  await expect(page.getByLabel('共享世界背景（最多 2000 字）')).toHaveValue(extractedBackground);
   expect(seriesDraftCalls).toBe(1);
   expect(sourceDraftCalls).toBe(0);
-  await expect(page.getByLabel('共享世界背景（最多 2000 字）')).toHaveValue(extractedBackground);
   await expect(page.getByText('2 本已关联小说的素材', { exact: false })).toBeVisible();
   await page.getByLabel('共享世界背景（最多 2000 字）').fill('读者整理后的系列背景');
   await page.getByRole('button', { name: '确认共享背景' }).click();
