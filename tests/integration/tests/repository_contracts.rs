@@ -1679,6 +1679,143 @@ async fn poll_import_state(
     .expect("import state did not reach the expected condition")
 }
 
+struct BoundaryRepairLlm(Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
+
+#[async_trait::async_trait]
+impl LlmPort for BoundaryRepairLlm {
+    async fn chat_json(
+        &self,
+        _user_id: Uuid,
+        task: NovelLlmTask,
+        _prompt: &str,
+    ) -> anyhow::Result<String> {
+        match task {
+            NovelLlmTask::ChapterBoundaryDetection => {
+                let resume = self.0.lock().unwrap().take().expect("one repair round");
+                resume.await?;
+                // Line 1 is the retained heading and line 2 starts the first part.
+                let boundaries = (3..=34)
+                    .map(|line| serde_json::json!({ "line": line }))
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({ "boundaries": boundaries }).to_string())
+            }
+            NovelLlmTask::CharacterExtraction => {
+                anyhow::bail!("synthetic test ends after the accepted repair")
+            }
+            _ => panic!("unexpected import task: {task:?}"),
+        }
+    }
+}
+
+async fn import_chapter_snapshot(pool: &PgPool, novel_id: Uuid) -> serde_json::Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object( \
+             'chapters', (SELECT jsonb_agg(to_jsonb(c) ORDER BY chapter_number) \
+                          FROM chapters AS c WHERE c.novel_id = $1), \
+             'chunks', (SELECT jsonb_agg(to_jsonb(chunk) ORDER BY c.chapter_number, chunk.chunk_index) \
+                        FROM chapter_chunks AS chunk JOIN chapters AS c ON c.id = chunk.chapter_id \
+                        WHERE c.novel_id = $1))",
+    )
+    .bind(novel_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn boundary_repair_budget_protects_durable_chapters_and_lore_chunks() {
+    use std::fmt::Write as _;
+
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&db_url())
+        .await
+        .unwrap();
+    let user_id = insert_test_user(&pool, "boundary-repair-budget").await;
+    let chapter_repo = ChapterPgRepository::new(pool.clone());
+    let prose = "The travelers share supplies as they cross the island. ";
+    let missing_headings = prose.repeat(38);
+    let short_chapter = prose.repeat(3);
+    for (chapter_count, allowed) in [(60, true), (571, false)] {
+        let mut raw = String::from("Chapter 1\n");
+        for part in 1..=33 {
+            writeln!(raw, "Scene {part}. {missing_headings}").unwrap();
+        }
+        for chapter in 2..=chapter_count {
+            writeln!(raw, "Chapter {chapter}\n{short_chapter}").unwrap();
+        }
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        let mut handler = blocking_import_handler(&pool, None);
+        Arc::get_mut(&mut handler).unwrap().llm =
+            Arc::new(BoundaryRepairLlm(Mutex::new(Some(paused))));
+        let novel_id = handler
+            .handle_import(ImportNovelCommand {
+                user_id,
+                title: "Synthetic boundary repair".into(),
+                author: None,
+                raw_content: Some(raw),
+                source_bytes: None,
+                deviation_mode: None,
+            })
+            .await
+            .expect("the original source must pass production import admission");
+        let original = chapter_repo.find_by_novel(novel_id).await.unwrap();
+        assert_eq!(original.len(), chapter_count);
+        assert!(original[0].content.len() > 60_000);
+        let before = import_chapter_snapshot(&pool, novel_id).await;
+        assert!(before["chunks"].as_array().unwrap().len() > chapter_count);
+        resume.send(()).unwrap();
+
+        let state = poll_import_state(&pool, novel_id, |state| state.2 == "failed").await;
+        let after = import_chapter_snapshot(&pool, novel_id).await;
+        assert_eq!(state.1, "chapters");
+        if allowed {
+            assert_eq!(state.3.as_deref(), Some("character_analysis_failed"));
+            let repaired = chapter_repo.find_by_novel(novel_id).await.unwrap();
+            assert_eq!(repaired.len(), chapter_count + 32);
+            assert!(repaired[0].content.starts_with("Chapter 1\nScene 1. "));
+            for (part, chapter) in (2..=33).zip(&repaired[1..33]) {
+                assert_eq!(chapter.chapter_number, part);
+                assert!(chapter.content.starts_with(&format!("Scene {part}. ")));
+            }
+            assert_eq!(repaired[33].chapter_number, 34);
+            assert_eq!(repaired[33].content, original[1].content);
+            let chunks = after["chunks"].as_array().unwrap();
+            assert!(chunks.len() > repaired.len());
+            let original_id = serde_json::json!(original[0].id);
+            assert!(chunks
+                .iter()
+                .all(|chunk| chunk["chapter_id"] != original_id));
+        } else {
+            assert_eq!(state.3.as_deref(), Some("processing_budget_exceeded"));
+            assert!(
+                before == after,
+                "an over-budget repair replaced the accepted chapter or lore snapshot"
+            );
+            let novel = handler
+                .novel_repo
+                .find_by_id(novel_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                novel.parse_error.as_deref(),
+                Some("Import exceeded the processing budget; re-upload a shorter source")
+            );
+        }
+        sqlx::query("DELETE FROM novels WHERE id = $1")
+            .bind(novel_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
 // Global claims must not consume another test's upload reservation.
 static SOURCE_DELETION_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
