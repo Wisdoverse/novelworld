@@ -35,9 +35,9 @@ use crate::domain::repositories::{
     BeginWorldTurn, ChapterInfo, ChapterReadRepository, CharacterBrief,
     CharacterContextSnapshotRepository, ChoiceCommit, GameRuleTemplateRequestError,
     MemoryProjectionStatus, NarrativeNodeRepository, NovelInfo, PlayerChapter, PlayerChapterOrigin,
-    PlayerChapterRepository, ReadingProgressSnapshot, RecoverableWorldTurn, UserChoiceRecord,
-    UserChoiceRepository, WorldStateRepository, WorldTurnClaim, WorldTurnConfirmation,
-    WorldTurnJournalEntry, WorldTurnRepository, WorldTurnResult,
+    PlayerChapterRepository, RecoverableWorldTurn, UserChoiceRecord, UserChoiceRepository,
+    WorldStateRepository, WorldTurnClaim, WorldTurnConfirmation, WorldTurnJournalEntry,
+    WorldTurnRepository, WorldTurnResult,
 };
 use crate::domain::services::narrative_engine::{
     build_branch_prompt, build_player_chapter_prompt, is_chinese_narrative, parse_generated_branch,
@@ -1411,19 +1411,20 @@ impl NarrativeCommandHandler {
     ) -> NarrativeResult<WorldTurnConfirmation> {
         tokio::time::timeout(WORLD_CONFIRMATION_TIMEOUT, async {
             self.owned_novel(novel_id, user_id).await?;
-            self.require_self_reader_identity(user_id, novel_id).await?;
+            self.require_saved_progress_visible(user_id, novel_id, None)
+                .await?;
             let confirmation = self
                 .world_turn_repo
                 .confirm_turn(user_id, novel_id, turn_id)
                 .await
                 .map_err(NarrativeError::Internal)?
                 .ok_or(NarrativeError::NotFound)?;
-            let progress = self
-                .chapter_repo
-                .get_reading_progress(novel_id, user_id)
-                .await
-                .map_err(NarrativeError::Unavailable)?;
-            Self::require_progress_visible(progress, confirmation.source_chapter_high_water)?;
+            self.require_saved_progress_visible(
+                user_id,
+                novel_id,
+                confirmation.source_chapter_high_water,
+            )
+            .await?;
             Ok(confirmation)
         })
         .await
@@ -1470,13 +1471,6 @@ impl NarrativeCommandHandler {
             .await
             .map_err(NarrativeError::Unavailable)?
             .ok_or(NarrativeError::NotFound)?;
-        Self::require_progress_visible(progress, source_chapter)
-    }
-
-    fn require_progress_visible(
-        progress: ReadingProgressSnapshot,
-        source_chapter: Option<i32>,
-    ) -> NarrativeResult<()> {
         if !progress.reader_identity_is_self {
             return Err(NarrativeError::Conflict(
                 "Player and open-world access require the self reader identity".into(),

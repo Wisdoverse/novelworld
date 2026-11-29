@@ -100,8 +100,10 @@ export function ReaderPage() {
     ? parsedChapter
     : undefined;
   const currentChapter = routeChapter ?? readingProgress?.current_chapter ?? 0;
+  const neutralEntry = chapterNum === undefined;
   const sourceProgression = useWorldSourceProgression({
-    novelId: novelId || '', userId: authenticatedUserId, progress: readingProgress, routeChapter, routeKey: locationKey, navigate,
+    novelId: novelId || '', userId: authenticatedUserId, progress: readingProgress, routeChapter, routeKey: locationKey,
+    neutralEntry, navigate: path => navigate(path, { replace: neutralEntry }),
   });
   const timelineMutationLocked = sourceProgression.locked || isProgressSaving
     || readingProgress?.current_chapter !== currentChapter;
@@ -294,10 +296,10 @@ export function ReaderPage() {
   const submitChoice = useSubmitNarrativeChoice(novelId || '');
 
   useEffect(() => {
-    if (routeChapter === undefined && readingProgress) {
+    if (routeChapter === undefined && readingProgress && !sourceProgression.isConfirming) {
       navigate(`/reader/${novelId}/${readingProgress.current_chapter}`, { replace: true });
     }
-  }, [navigate, novelId, readingProgress, routeChapter]);
+  }, [navigate, novelId, readingProgress, routeChapter, sourceProgression.isConfirming]);
 
   useLayoutEffect(() => {
     if (chatRecoveryLocation.current !== locationKey) chatRecoveryLocation.current = undefined;
@@ -550,7 +552,7 @@ export function ReaderPage() {
         <div className="absolute right-3 top-3">
           <LanguageSwitcher />
         </div>
-        <div role="status" className="h-8 w-8 animate-spin rounded-full border-2 border-[#0b57d0] border-t-transparent" aria-label={t("Restoring reading progress")} />
+        <div role="status" className="h-8 w-8 animate-spin rounded-full border-2 border-[#0b57d0] border-t-transparent" aria-label={sourceProgression.isConfirming ? t("Checking whether the next scene was admitted…") : t("Restoring reading progress")} />
       </main>
     );
   }

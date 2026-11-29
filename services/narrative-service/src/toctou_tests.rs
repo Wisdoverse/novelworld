@@ -968,6 +968,7 @@ struct ToctouFixture {
     self_identity: AtomicBool,
     progress_snapshot_calls: AtomicUsize,
     saved_progress_snapshot_calls: AtomicUsize,
+    saved_progress_missing: AtomicBool,
     block_saved_progress_on_call: AtomicUsize,
     block_progress_snapshot_on_call: AtomicUsize,
     progress_snapshot_entered: Notify,
@@ -1104,6 +1105,7 @@ impl ToctouFixture {
             self_identity: AtomicBool::new(true),
             progress_snapshot_calls: AtomicUsize::new(0),
             saved_progress_snapshot_calls: AtomicUsize::new(0),
+            saved_progress_missing: AtomicBool::new(false),
             block_saved_progress_on_call: AtomicUsize::new(0),
             block_progress_snapshot_on_call: AtomicUsize::new(0),
             progress_snapshot_entered: Notify::new(),
@@ -1846,10 +1848,14 @@ impl ChapterReadRepository for ToctouFixture {
             self.progress_snapshot_entered.notify_one();
             self.progress_snapshot_release.notified().await;
         }
-        Ok(Some(ReadingProgressSnapshot {
-            current_chapter: self.current_chapter.load(Ordering::SeqCst),
-            reader_identity_is_self: self.self_identity.load(Ordering::SeqCst),
-        }))
+        Ok(
+            (!self.saved_progress_missing.load(Ordering::SeqCst)).then(|| {
+                ReadingProgressSnapshot {
+                    current_chapter: self.current_chapter.load(Ordering::SeqCst),
+                    reader_identity_is_self: self.self_identity.load(Ordering::SeqCst),
+                }
+            }),
+        )
     }
 
     async fn list_characters(
@@ -3739,15 +3745,24 @@ async fn world_turn_confirmation_reports_projection_status_without_compensation(
 }
 
 #[tokio::test]
-async fn world_turn_confirmation_rechecks_identity_and_progress_in_the_final_snapshot() {
-    for rewind in [false, true] {
+async fn world_turn_confirmation_rechecks_identity_and_saved_progress_in_the_final_snapshot() {
+    enum ProgressChange {
+        SwitchIdentity,
+        Rewind,
+        Erasure,
+    }
+    for change in [
+        ProgressChange::SwitchIdentity,
+        ProgressChange::Rewind,
+        ProgressChange::Erasure,
+    ] {
         let fixture = Arc::new(ToctouFixture::new(false));
         let (turn_id, _) = fixture.prepare_pending_witnessed_turn();
         *fixture.memory_projection_status.lock().unwrap() = MemoryProjectionStatus::Saved;
         let before = fixture.world_state.lock().unwrap().clone();
         fixture
-            .block_progress_snapshot_on_call
-            .store(1, Ordering::SeqCst);
+            .block_saved_progress_on_call
+            .store(2, Ordering::SeqCst);
         let handler = fixture.handler();
         let user_id = fixture.user_id;
         let novel_id = fixture.novel_id;
@@ -3762,19 +3777,39 @@ async fn world_turn_confirmation_rechecks_identity_and_progress_in_the_final_sna
         )
         .await
         .expect("confirmation must fence its response with a fresh progress snapshot");
-        if rewind {
-            fixture.current_chapter.store(1, Ordering::SeqCst);
-        } else {
-            fixture.self_identity.store(false, Ordering::SeqCst);
+        match change {
+            ProgressChange::SwitchIdentity => fixture.self_identity.store(false, Ordering::SeqCst),
+            ProgressChange::Rewind => fixture.current_chapter.store(1, Ordering::SeqCst),
+            ProgressChange::Erasure => fixture.saved_progress_missing.store(true, Ordering::SeqCst),
         }
         fixture.progress_snapshot_release.notify_one();
         let error = in_flight.await.unwrap().unwrap_err();
-        if rewind {
-            assert!(matches!(error, NarrativeError::ReadingProgressBehindWorld));
-        } else {
-            assert!(matches!(error, NarrativeError::Conflict(_)));
+        match change {
+            ProgressChange::SwitchIdentity => assert!(matches!(error, NarrativeError::Conflict(_))),
+            ProgressChange::Rewind => {
+                assert!(matches!(error, NarrativeError::ReadingProgressBehindWorld))
+            }
+            ProgressChange::Erasure => {
+                assert!(matches!(error, NarrativeError::NotFound));
+                assert!(matches!(
+                    fixture
+                        .handler()
+                        .confirm_world_turn(user_id, novel_id, turn_id)
+                        .await,
+                    Err(NarrativeError::NotFound)
+                ));
+            }
         }
-        assert_eq!(fixture.progress_snapshot_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.progress_snapshot_calls.load(Ordering::SeqCst), 0);
+        let expected_reads = if matches!(change, ProgressChange::Erasure) {
+            3
+        } else {
+            2
+        };
+        assert_eq!(
+            fixture.saved_progress_snapshot_calls.load(Ordering::SeqCst),
+            expected_reads
+        );
         assert_eq!(*fixture.world_state.lock().unwrap(), before);
         assert_eq!(
             *fixture.memory_projection_status.lock().unwrap(),

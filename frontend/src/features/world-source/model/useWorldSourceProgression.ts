@@ -29,12 +29,13 @@ function sourceErrorMessage(failure: unknown, fallback: MessageKey): UiMessage {
     : getApiErrorMessage(failure, '') || { key: fallback };
 }
 
-export function useWorldSourceProgression({ novelId, userId, progress, routeChapter, routeKey, navigate }: {
+export function useWorldSourceProgression({ novelId, userId, progress, routeChapter, routeKey, neutralEntry = false, navigate }: {
   novelId: string;
   userId?: string;
   progress?: ReadingProgress;
   routeChapter?: number;
   routeKey?: string;
+  neutralEntry?: boolean;
   navigate: (path: string) => void;
 }) {
   useLocale();
@@ -114,19 +115,22 @@ export function useWorldSourceProgression({ novelId, userId, progress, routeChap
   const originChapter = pending?.originChapter ?? pending?.request.expected_source_chapter;
   const confirmationLocation = pending ? `${scope}:${pending.idempotencyKey}:${location}` : undefined;
   const manualConfirmation = confirmationLocation !== undefined && confirmationLocation === requestedConfirmation;
-  const originalLocation = (routeChapter === originChapter || routeChapter === pending?.synchronizedChapter)
+  // The shelf opens a chapterless route. Confirm there before choosing a chapter.
+  const originalLocation = (neutralEntry || routeChapter === originChapter || routeChapter === pending?.synchronizedChapter)
     && (admissionLocation.current?.key !== pending?.idempotencyKey || admissionLocation.current?.location === location);
+  const isSynchronizing = Boolean(pending && synchronizedKey.current === pending.idempotencyKey);
   const checkKey = pending && !pending.terminal && !pending.notDispatched && !pending.awaitingTurn
-    && synchronizedKey.current !== pending.idempotencyKey
-    && progress?.reader_identity_type === 'self' && progress.novel_id === novelId
-    && routeChapter !== undefined && (originalLocation || manualConfirmation)
+    && !isSynchronizing && progress?.reader_identity_type === 'self' && progress.novel_id === novelId
+    && (neutralEntry || routeChapter !== undefined) && (originalLocation || manualConfirmation)
     ? confirmationLocation : undefined;
-  const isConfirming = Boolean(checkKey && checkKey !== checkedConfirmation && !isPending);
+  const isConfirming = Boolean((checkKey && checkKey !== checkedConfirmation && !isPending)
+    || (neutralEntry && isSynchronizing));
 
   useEffect(() => {
-    if (!checkKey || !isConfirming || !pending || !progress || originChapter === undefined || routeChapter === undefined) return;
+    if (!checkKey || !isConfirming || !pending || !progress || originChapter === undefined) return;
     const operation = pending;
     const userId = progress.user_id;
+    const entryChapter = routeChapter ?? progress.current_chapter;
     const controller = new AbortController();
     const { signal } = controller;
     let wake: (() => void) | undefined;
@@ -187,7 +191,8 @@ export function useWorldSourceProgression({ novelId, userId, progress, routeChap
         const cachedProgress = queryClient.getQueryData<ReadingProgress>(progressKey);
         if (cachedProgress?.user_id === userId && cachedProgress.novel_id === novelId
           && Date.parse(cachedProgress.last_read_at) > Date.parse(fresh.last_read_at)) return;
-        if (fresh.reader_identity_type !== 'self' || fresh.current_chapter < Math.max(manualConfirmation ? routeChapter : originChapter, source, routeChapter)) {
+        if (fresh.reader_identity_type !== 'self'
+          || fresh.current_chapter < Math.max(manualConfirmation ? entryChapter : originChapter, source, entryChapter)) {
           queryClient.setQueryData(progressKey, fresh);
           return;
         }

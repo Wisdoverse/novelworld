@@ -402,6 +402,32 @@ describe('automatic world source progression', () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
+  it('keeps a neutral entry locked when saved progress rewinds during confirmation', async () => {
+    const idempotencyKey = 'a733c562-44d3-4ae0-83b8-33a28c7be35a';
+    storePendingWorldSource('user', 'novel', {
+      idempotencyKey,
+      request: { expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 },
+    });
+    api.confirm.mockResolvedValue({
+      operation_id: idempotencyKey, expected_turn_number: 19, previous_source_chapter: 1, source_chapter: 2,
+    });
+    api.world.mockResolvedValue({
+      ...terminalTurn, session: expanded.session,
+      world_state: { user_id: 'user', novel_id: 'novel', updated_at: '2026-11-29T11:00:00Z' },
+    });
+    const navigate = vi.fn();
+    const hook = renderHook(() => useWorldSourceProgression({
+      novelId: 'novel', progress: { ...progress, current_chapter: 3 }, neutralEntry: true, navigate,
+    }), { wrapper });
+    await waitFor(() => expect(hook.result.current.isConfirming).toBe(false));
+    expect(api.savedProgress).toHaveBeenCalledWith('novel', expect.any(AbortSignal));
+    expect(hook.result.current.locked).toBe(true);
+    expect(hook.result.current.pending?.idempotencyKey).toBe(idempotencyKey);
+    expect(api.advance).not.toHaveBeenCalled();
+    expect(api.source).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
   it('cancels a stale bootstrap read before releasing the source lock', async () => {
     const idempotencyKey = 'a733c562-44d3-4ae0-83b8-33a28c7be35a';
     storePendingWorldSource('user', 'novel', {

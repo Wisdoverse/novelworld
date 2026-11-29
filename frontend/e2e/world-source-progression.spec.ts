@@ -288,6 +288,20 @@ test('a committed source with a 502 reconciles on reload without replaying the m
   expectOneSourceAdmission(server);
 });
 
+test('reopening the book from the shelf confirms the retained source at later saved progress', async ({ page }) => {
+  const server = await sourceWorld(page, { loseResponse: true, progressAfter: 3, holdFirstConfirmation: true });
+  await page.goto('/reader/novel-1/1');
+  await expect.poll(() => server.confirmations.length).toBe(1);
+  await page.goto('/shelf');
+  await page.getByRole('button', { name: '星海拾遗', exact: true }).click();
+  server.releaseConfirmation();
+  await expect(page).toHaveURL(/\/reader\/novel-1\/3#latest-world-narrative$/);
+  await expect(page.locator('li').filter({ hasText: '第二幕的商船靠岸' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '继续确认下一幕' })).toHaveCount(0);
+  expect(server.confirmations).toHaveLength(2);
+  expectOneSourceAdmission(server);
+});
+
 test('confirmation retries each rate-limited read without fetching the receipt again', async ({ page }) => {
   const server = await sourceWorld(page, { loseResponse: true, rateLimitRecoveryReads: true });
   await page.goto('/reader/novel-1/1');
