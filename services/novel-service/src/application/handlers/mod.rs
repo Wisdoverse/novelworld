@@ -50,7 +50,7 @@ use crate::domain::services::{
         build_chunk_extraction_prompt, build_extraction_prompt,
         build_representative_sample_with_limit, build_scan_plan, chunk_response_schema,
         find_first_appearance, json_object_payload, merge_extractions, needs_chunk_scan,
-        summary_response_schema, text_contains_name, validate_chunk_extraction,
+        source_name_offset, summary_response_schema, validate_chunk_extraction,
         validate_extraction, ChunkExtractionResult, ExtractionResult, ScanChunk,
         CHARACTER_CHUNK_SCHEMA_VERSION, CHARACTER_SUMMARY_SCHEMA_VERSION, MAX_WORLD_SUMMARY_CHARS,
     },
@@ -3225,6 +3225,10 @@ pub struct ProgressBoundCharacter {
     pub name: String,
     pub first_appearance_chapter: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter_chat_through: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter_chat_v1: Option<ChapterChatContextV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub aliases: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<CharacterRole>,
@@ -3252,6 +3256,15 @@ pub struct ProgressBoundCharacter {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
+const MAX_CHAPTER_CHAT_EXCERPT_CHARS: usize = 1_200;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChapterChatContextV1 {
+    pub through_chapter: i32,
+    pub source_chapter: i32,
+    pub excerpt: String,
+}
+
 impl ProgressBoundCharacter {
     fn partial(character: &Character, first_appearance_chapter: i32) -> Self {
         Self {
@@ -3259,6 +3272,8 @@ impl ProgressBoundCharacter {
             novel_id: character.novel_id,
             name: character.name.clone(),
             first_appearance_chapter,
+            chapter_chat_through: None,
+            chapter_chat_v1: None,
             aliases: None,
             role: None,
             description: None,
@@ -3286,6 +3301,8 @@ impl ProgressBoundCharacter {
             novel_id: character.novel_id,
             name: character.name.clone(),
             first_appearance_chapter,
+            chapter_chat_through: None,
+            chapter_chat_v1: None,
             aliases: Some(character.aliases.clone()),
             role: Some(character.role.clone()),
             description: character.description.clone(),
@@ -3355,10 +3372,45 @@ fn canonical_name_is_source_proven(
     known_names: &HashSet<&str>,
     source_chapters: &HashMap<i32, Chapter>,
 ) -> bool {
-    character
-        .first_appearance_chapter
-        .and_then(|chapter| source_chapters.get(&chapter))
-        .is_some_and(|chapter| text_contains_name(&chapter.content, &character.name, known_names))
+    canonical_name_source_match(character, known_names, source_chapters).is_some()
+}
+
+fn canonical_name_source_match<'a>(
+    character: &Character,
+    known_names: &HashSet<&str>,
+    source_chapters: &'a HashMap<i32, Chapter>,
+) -> Option<(&'a Chapter, usize)> {
+    let first = character.first_appearance_chapter?;
+    let chapter = source_chapters.get(&first)?;
+    if chapter.novel_id != character.novel_id || chapter.chapter_number != first {
+        return None;
+    }
+    let offset = source_name_offset(&chapter.content, &character.name, known_names)?;
+    Some((chapter, offset))
+}
+
+fn chapter_chat_checkpoint(novel: &Novel, progress: &ReadingProgressRecord) -> Option<i32> {
+    (novel.status == NovelStatus::Ready
+        && (1..novel.total_chapters).contains(&progress.current_chapter)
+        && progress.reader_identity_type == "self"
+        && progress.reader_character_id.is_none())
+    .then_some(progress.current_chapter)
+}
+
+fn chapter_chat_excerpt(source: &str, offset: usize, name: &str) -> Option<String> {
+    let name_chars = name.chars().count();
+    let surrounding = MAX_CHAPTER_CHAT_EXCERPT_CHARS.checked_sub(name_chars)?;
+    let start = source[..offset]
+        .char_indices()
+        .rev()
+        .nth(surrounding / 2)
+        .map_or(0, |(start, ch)| start + ch.len_utf8());
+    Some(
+        source[start..]
+            .chars()
+            .take(MAX_CHAPTER_CHAT_EXCERPT_CHARS)
+            .collect(),
+    )
 }
 
 fn validate_chapter_number(
@@ -3837,26 +3889,46 @@ impl ReadingProgressHandler {
                 .collect();
             self.source_chapters_for(novel_id, chapter_numbers).await?
         };
-        // Keep this as the final await so a concurrent rewind cannot reuse an
-        // earlier complete snapshot after persona/source IO finishes.
-        let progress = self.persisted_progress_for_novel(user_id, &novel).await?;
-        if progress.current_chapter != validated_progress.current_chapter {
-            return Err(ReadingProgressError::Internal(anyhow::anyhow!(
-                "persisted reading progress changed during character validation"
-            )));
-        }
+        let progress = self
+            .confirm_character_progress(user_id, &novel, validated_progress.current_chapter)
+            .await?;
+        let chapter_chat_through = chapter_chat_checkpoint(&novel, &progress);
         let known_names = known_character_names(&characters);
         Ok(characters
             .iter()
             .filter_map(|character| {
-                progress_bound_character(
+                let mut projected = progress_bound_character(
                     character,
                     &novel,
                     progress.current_chapter,
                     canonical_name_is_source_proven(character, &known_names, &source_chapters),
-                )
+                )?;
+                projected.chapter_chat_through = chapter_chat_through;
+                Some(projected)
             })
             .collect())
+    }
+
+    async fn confirm_character_progress(
+        &self,
+        user_id: Uuid,
+        initial_novel: &Novel,
+        initial_chapter: i32,
+    ) -> std::result::Result<ReadingProgressRecord, ReadingProgressError> {
+        // Recheck ownership and the persisted boundary after all source reads.
+        let novel = self.owned_novel(user_id, initial_novel.id).await?;
+        let progress = self.persisted_progress_for_novel(user_id, &novel).await?;
+        if novel.status != initial_novel.status
+            || novel.total_chapters != initial_novel.total_chapters
+            || progress.user_id != user_id
+            || progress.novel_id != novel.id
+            || progress.current_chapter != initial_chapter
+        {
+            return Err(ReadingProgressError::Internal(anyhow::anyhow!(
+                "persisted reading boundary changed during character validation"
+            )));
+        }
+        Ok(progress)
     }
 
     pub async fn list_available_relationships(
@@ -4055,6 +4127,7 @@ impl ReadingProgressHandler {
         &self,
         user_id: Uuid,
         character_id: Uuid,
+        include_chapter_chat: bool,
     ) -> std::result::Result<ProgressBoundCharacter, ReadingProgressError> {
         let requested = self
             .character_repo
@@ -4083,22 +4156,32 @@ impl ReadingProgressHandler {
                 .collect();
             self.source_chapters_for(novel.id, chapter_numbers).await?
         };
-        // Character and source reads are complete; this persisted progress
-        // snapshot is the sole authority used by the pure response projection.
-        let progress = self.persisted_progress_for_novel(user_id, &novel).await?;
-        if progress.current_chapter != validated_progress.current_chapter {
-            return Err(ReadingProgressError::Internal(anyhow::anyhow!(
-                "persisted reading progress changed during character validation"
-            )));
-        }
+        let progress = self
+            .confirm_character_progress(user_id, &novel, validated_progress.current_chapter)
+            .await?;
         let known_names = known_character_names(&characters);
-        progress_bound_character(
+        let source_match = canonical_name_source_match(character, &known_names, &source_chapters);
+        let mut projected = progress_bound_character(
             character,
             &novel,
             progress.current_chapter,
-            canonical_name_is_source_proven(character, &known_names, &source_chapters),
+            source_match.is_some(),
         )
-        .ok_or(ReadingProgressError::CharacterNotFound)
+        .ok_or(ReadingProgressError::CharacterNotFound)?;
+        if let (Some(through_chapter), Some((chapter, offset))) = (
+            chapter_chat_checkpoint(&novel, &progress).filter(|_| include_chapter_chat),
+            source_match,
+        ) {
+            if let Some(excerpt) = chapter_chat_excerpt(&chapter.content, offset, &character.name) {
+                projected.chapter_chat_through = Some(through_chapter);
+                projected.chapter_chat_v1 = Some(ChapterChatContextV1 {
+                    through_chapter,
+                    source_chapter: chapter.chapter_number,
+                    excerpt,
+                });
+            }
+        }
+        Ok(projected)
     }
 
     pub async fn set_identity(
@@ -4343,6 +4426,26 @@ mod reading_progress_validation_tests {
             &known_names,
             &alias_only
         ));
+    }
+
+    #[test]
+    fn chapter_chat_excerpt_preserves_a_complete_late_unicode_name() {
+        let name = "沈知".repeat(100);
+        let source = format!("{} {name}。{}", "夜".repeat(1_400), "行".repeat(1_400));
+        let offset = source_name_offset(&source, &name, &HashSet::from([name.as_str()])).unwrap();
+        let excerpt = chapter_chat_excerpt(&source, offset, &name).unwrap();
+        assert!(source.contains(&excerpt));
+        assert!(excerpt.contains(&name));
+        assert_eq!(excerpt.chars().count(), MAX_CHAPTER_CHAT_EXCERPT_CHARS);
+
+        let english = "Malice waits. ALICE spoke.";
+        let offset =
+            source_name_offset(english, "Alice", &HashSet::from(["Alice", "Malice"])).unwrap();
+        assert_eq!(&english[offset..], "ALICE spoke.");
+        assert_eq!(
+            chapter_chat_excerpt(english, offset, "Alice").unwrap(),
+            english
+        );
     }
 
     #[test]
@@ -5055,6 +5158,7 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:2",
             "chapter:2",
+            "novel",
             "progress:2",
         ]);
         let full_json = serde_json::to_value(
@@ -5080,6 +5184,7 @@ mod reading_progress_handler_tests {
             "progress:1",
             "chapter:1",
             "chapter:1",
+            "novel",
             "progress:1",
         ]);
         assert_eq!(partial_list.len(), 1);
@@ -5091,12 +5196,13 @@ mod reading_progress_handler_tests {
                 "novel_id": novel_id,
                 "name": "沈知微",
                 "first_appearance_chapter": 1,
+                "chapter_chat_through": 1,
             })
         );
 
         calls.clear();
         let partial_detail = handler
-            .get_available_character(partial_user, character.id)
+            .get_available_character(partial_user, character.id, true)
             .await
             .unwrap();
         calls.assert_eq(&[
@@ -5106,13 +5212,27 @@ mod reading_progress_handler_tests {
             "progress:1",
             "chapter:1",
             "chapter:1",
+            "novel",
             "progress:1",
         ]);
-        assert_eq!(serde_json::to_value(partial_detail).unwrap(), partial_json);
+        let mut detail_json = serde_json::to_value(partial_detail).unwrap();
+        let chapter_chat = detail_json
+            .as_object_mut()
+            .unwrap()
+            .remove("chapter_chat_v1");
+        assert_eq!(detail_json, partial_json);
+        assert_eq!(
+            chapter_chat.unwrap(),
+            serde_json::json!({
+                "through_chapter": 1,
+                "source_chapter": 1,
+                "excerpt": "沈知微在庭院里。",
+            })
+        );
 
         calls.clear();
         let full_detail = handler
-            .get_available_character(full_user, character.id)
+            .get_available_character(full_user, character.id, false)
             .await
             .unwrap();
         calls.assert_eq(&[
@@ -5121,6 +5241,7 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:2",
             "chapter:2",
+            "novel",
             "progress:2",
         ]);
         assert_eq!(serde_json::to_value(full_detail).unwrap(), full_json);
@@ -5460,13 +5581,16 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:2",
             "chapter:2",
+            "novel",
             "progress:1",
         ]);
 
         progress_repo.set_script(user_id, vec![full, rewound]);
         calls.clear();
         assert!(matches!(
-            handler.get_available_character(user_id, character.id).await,
+            handler
+                .get_available_character(user_id, character.id, true)
+                .await,
             Err(ReadingProgressError::Internal(_))
         ));
         calls.assert_eq(&[
@@ -5475,6 +5599,7 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:2",
             "chapter:2",
+            "novel",
             "progress:1",
         ]);
     }

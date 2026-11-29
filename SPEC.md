@@ -698,8 +698,15 @@ qualification:
 
 ### 6.1 Agent Identity
 
-Each character agent derives its identity from the Character entity. The agent system prompt MUST
-include:
+Novel owns character identity and the saved reading boundary. Before the final
+chapter of a Ready novel, a reader using the self identity MAY chat with a
+character whose canonical name occurs in the recorded first-appearance chapter.
+Novel MUST verify the name in that chapter and recheck the reader's boundary.
+Agent MUST use a bounded literal excerpt with its chapter number. It MUST quote
+the excerpt as data and exclude whole-book character fields and the world
+summary. A missing or mismatched source MUST prevent model dispatch.
+
+At exact full-book progress, the character prompt MUST include these fields:
 
 - The character's `name` and `aliases`.
 - The character's `role` in the story.
@@ -852,8 +859,14 @@ Steps:
 
 ### 6.4 Prompt Construction
 
-Before invoking the LLM for a conversation turn, the Agent Service MUST construct the prompt as
-follows:
+For a chapter-excerpt turn, Agent MUST scope committed chat history to the
+reader, novel, character, identity and saved chapter. It MUST use only the
+authorized character name, source excerpt, reading context, visible recent
+transcript and reader message. The Narrative revision still fences the turn.
+Before model dispatch and before committing the response, Agent MUST verify
+the chapter and identity with Novel.
+
+For a full-book conversation turn, Agent MUST construct the prompt as follows:
 
 1. **System prompt**: character identity block (§6.1).
 2. **Memory data blocks**: in `self` mode, bounded JSON explicitly labeled as
@@ -968,6 +981,13 @@ generation without claiming cross-service linearizability. A completed key
 with a qualified revision is replayed without another LLM call. An active key
 returns `409 turn_in_progress` with `Retry-After`; a failed or expired attempt
 may be reclaimed with a higher fencing attempt and a refreshed revision.
+
+For a chapter-excerpt turn or a request with a reading precondition, Agent
+MUST buffer provider text until the messages commit and the final reading
+check succeeds. An observed rewind or identity change MUST prevent disclosure of a
+response outside the new boundary. The same request can replay a completed
+response at a later visible chapter under the same identity. An unfinished
+request MUST NOT switch its source mode or use a later chapter to regenerate.
 
 Redis and memory-compression updates are derived, best-effort projections after
 the PostgreSQL commit. Prompt history MUST be read from committed PostgreSQL
@@ -2195,7 +2215,18 @@ the new protocol: once a named v2 event is observed, a structured commit
 acknowledgement is required.
 
 The Agent Service MUST derive the user, current chapter, and reader identity from authenticated
-server-side state. Browser-supplied context is never authoritative. Requests containing the retired
+server-side state. The browser MUST send `expected_chapter` on chat sends
+and history reads. At that chapter, an absent `expected_reader_character_id`
+means self. An adopted identity MUST supply its UUID. Agent MUST compare
+these values with Novel before it accepts a turn or returns history. A stale
+view of a readable character MUST receive `409 reading_context_changed` if
+the stream has not started. A character outside the saved boundary returns
+404. A reading change detected after streaming starts MUST end a guarded
+stream with a `reading_context_changed` error event and no reply text.
+Clients that omit both fields can read their original visible transcript
+and send at full-book progress. Sending or replaying a chapter-excerpt turn
+requires the reading precondition.
+Requests containing the retired
 body `user_id` marker MUST fail before LLM invocation with HTTP 426 and error code
 `client_upgrade_required`; the client must refresh before retrying.
 

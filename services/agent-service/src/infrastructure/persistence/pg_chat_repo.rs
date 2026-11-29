@@ -6,7 +6,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::domain::entities::memory::ChatMessage;
-use crate::domain::repositories::{BeginChatTurn, ChatRepository, ChatTurnClaim};
+use crate::domain::repositories::{
+    chapter_chat_fingerprint, BeginChatTurn, ChatRepository, ChatTurnClaim,
+};
 
 const ACTIVE_TURN_INDEX: &str = "idx_chat_turns_one_in_progress";
 
@@ -69,10 +71,23 @@ struct ChatTurnRow {
 
 impl ChatTurnRow {
     fn matches_request(&self, claim: &ChatTurnClaim) -> bool {
-        self.user_id == claim.user_id
-            && self.character_id == claim.character_id
-            && self.novel_id == claim.novel_id
-            && self.request_fingerprint == claim.request_fingerprint
+        if self.user_id != claim.user_id
+            || self.character_id != claim.character_id
+            || self.novel_id != claim.novel_id
+            || self.reader_identity_type != claim.reader_identity_type
+            || self.reader_character_id != claim.reader_character_id
+        {
+            return false;
+        }
+        if self.status == "completed" {
+            return self.request_fingerprint == claim.request_fingerprint
+                || self.request_fingerprint
+                    == chapter_chat_fingerprint(&claim.request_fingerprint);
+        }
+        self.request_fingerprint == claim.request_fingerprint
+            && self.chapter_context == claim.chapter_context
+            && self.reader_identity == claim.reader_identity
+            && self.deviation_mode == claim.deviation_mode
     }
 
     fn claim(&self, id: Uuid) -> Result<ChatTurnClaim> {
@@ -569,6 +584,7 @@ impl ChatRepository for PgChatRepository {
         max_chapter: i32,
         limit: i64,
         offset: i64,
+        include_chapter_chat: bool,
     ) -> Result<Vec<ChatMessage>> {
         let rows = sqlx::query_as::<_, ChatMessageRow>(
             r#"
@@ -597,6 +613,12 @@ impl ChatRepository for PgChatRepository {
               AND message.chapter_context IS NOT NULL
               AND message.chapter_context = turn.chapter_context
               AND message.chapter_context <= $5
+              -- Unguarded clients can read only the original plain-digest turns.
+              AND ($8 OR EXISTS (
+                  SELECT 1 FROM chat_messages AS input
+                  WHERE input.turn_id = turn.id AND input.role = 'user'
+                    AND turn.request_fingerprint = sha256(convert_to(input.content, 'UTF8'))
+              ))
             ORDER BY message.created_at DESC,
                      message.turn_id DESC NULLS LAST,
                      CASE message.role
@@ -615,6 +637,7 @@ impl ChatRepository for PgChatRepository {
         .bind(max_chapter)
         .bind(limit)
         .bind(offset)
+        .bind(include_chapter_chat)
         .fetch_all(&self.pool)
         .await?;
 

@@ -40,7 +40,7 @@ function streamChat() {
       payload: {
         novel_id: 'novel',
         message: 'hello',
-        current_chapter: 1,
+        current_chapter: 1, expected_chapter: 1,
       },
       onChunk: chunk => content.push(chunk),
       onDone: done => resolve({ content: content.join(''), done }),
@@ -87,7 +87,7 @@ describe('createChatStream', () => {
     expect(JSON.parse(init.body as string)).toEqual({
       novel_id: 'novel',
       message: 'hello',
-      current_chapter: 1,
+      current_chapter: 1, expected_chapter: 1,
     });
     expect(init.body).not.toContain('turn_id');
   });
@@ -115,7 +115,7 @@ describe('createChatStream', () => {
       createChatStream({
         characterId: 'character',
         turnId: '11111111-1111-4111-8111-111111111111',
-        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1 },
+        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1, expected_chapter: 1 },
         onChunk: vi.fn(),
         onDone,
         onError: resolve,
@@ -133,7 +133,7 @@ describe('createChatStream', () => {
       createChatStream({
         characterId: 'character',
         turnId: '11111111-1111-4111-8111-111111111111',
-        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1 },
+        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1, expected_chapter: 1 },
         onChunk: vi.fn(),
         onDone,
         onError: resolve,
@@ -156,7 +156,7 @@ describe('createChatStream', () => {
       createChatStream({
         characterId: 'character',
         turnId,
-        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1 },
+        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1, expected_chapter: 1 },
         onChunk: vi.fn(),
         onDone: () => resolve(),
         onError: error => reject(new Error(error.message)),
@@ -212,7 +212,7 @@ describe('createChatStream', () => {
       createChatStream({
         characterId: 'character',
         turnId: '11111111-1111-4111-8111-111111111111',
-        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1 },
+        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1, expected_chapter: 1 },
         onChunk: vi.fn(),
         onDone: vi.fn(),
         onError: resolve,
@@ -243,7 +243,7 @@ describe('createChatStream', () => {
       createChatStream({
         characterId: 'character',
         turnId: '11111111-1111-4111-8111-111111111111',
-        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1 },
+        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1, expected_chapter: 1 },
         onChunk: vi.fn(),
         onDone: vi.fn(),
         onError: resolve,
@@ -386,7 +386,7 @@ describe('createChatStream', () => {
       createChatStream({
         characterId: 'character',
         turnId: '11111111-1111-4111-8111-111111111111',
-        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1 },
+        payload: { novel_id: 'novel', message: 'hello', current_chapter: 1, expected_chapter: 1 },
         onChunk: vi.fn(),
         onDone: vi.fn(),
         onError: resolve,

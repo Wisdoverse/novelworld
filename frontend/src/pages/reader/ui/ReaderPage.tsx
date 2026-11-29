@@ -1,13 +1,13 @@
 import { displayMessage, translate as t, useLocale, type UiMessage } from '@/shared/lib/i18n';
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useLocation, useParams, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
   AlertCircle, ChevronLeft, ChevronRight, MessageCircle, Users,
   BookOpen, MapPin, Sparkles, X
 } from 'lucide-react';
-import { useChapter, useCharacters, useNovel } from '@/entities/novel';
+import { characterChatUnavailableReason, useChapter, useCharacters, useNovel } from '@/entities/novel';
 import {
   useReadingProgress,
   useResetReaderIdentity,
@@ -40,7 +40,7 @@ import {
   useChapterTranslation,
 } from '@/features/chapter-translation';
 import { getApiErrorCode, getApiErrorMessage } from '@/shared/api/client';
-import { getReaderIdentityScope } from '@/shared/lib/readerIdentityScope';
+import { getReaderIdentityScope, isReaderCharacterId } from '@/shared/lib/readerIdentityScope';
 import { localWorldCharacterIds } from '@/shared/lib/localWorldCharacters';
 import { prefersReducedMotion } from '@/shared/lib/reducedMotion';
 import { readPendingWorldTurnRequest } from '@/shared/lib/worldTurnStorage';
@@ -68,9 +68,11 @@ export function ReaderPage() {
   const locale = useLocale();
   const { novelId, chapterNum } = useParams<{ novelId: string; chapterNum: string }>();
   const navigate = useNavigate();
+  const { key: locationKey } = useLocation();
   const {
     data: readingProgress,
     isLoading: isProgressLoading,
+    isFetching: isProgressFetching,
     isError: isProgressError,
     error: progressError,
     refetch: refetchProgress,
@@ -102,6 +104,10 @@ export function ReaderPage() {
   );
   const isSelfMode = readingProgress?.reader_identity_type === 'self';
   const readerIdentityScope = getReaderIdentityScope(readingProgress);
+  const readerCharacterId = readingProgress?.reader_identity_type === 'character'
+    && isReaderCharacterId(readingProgress.reader_character_id)
+    ? readingProgress.reader_character_id
+    : undefined;
   const progressBoundary = readingProgress?.current_chapter ?? 0;
 
   const {
@@ -127,10 +133,12 @@ export function ReaderPage() {
     progressBoundary,
     Boolean(chapter && readingProgress && !timelineMutationLocked),
   );
-  const { data: loadedCharacters } = useCharacters(
+  const { data: loadedCharacters, refetch: refetchCharacters } = useCharacters(
     novelId || '',
     visibleChapterBoundary,
     Boolean(routeChapter !== undefined && readingProgress && !timelineMutationLocked),
+    readingProgress?.reader_identity_type,
+    readerIdentityScope,
   );
   const characters = timelineMutationLocked ? undefined : loadedCharacters;
   const [entryCheckpoint, setEntryCheckpoint] = useState<number>();
@@ -221,6 +229,7 @@ export function ReaderPage() {
   const [chapterView, setChapterView] = useState<'timeline' | 'canon'>('timeline');
   const [translationEnabled, setTranslationEnabled] = useState(false);
   const lastProgressAttempt = useRef<string | undefined>(undefined);
+  const chatRecoveryLocation = useRef<string | undefined>(undefined);
   const hasBranch = Boolean(chapter?.is_key_node && chapter.key_node_description);
   const branchIsWithinPlayerCheckpoint = !isSelfMode
     || !playerEntry?.player
@@ -277,10 +286,21 @@ export function ReaderPage() {
     }
   }, [navigate, novelId, readingProgress, routeChapter]);
 
+  useLayoutEffect(() => {
+    if (chatRecoveryLocation.current !== locationKey) chatRecoveryLocation.current = undefined;
+  }, [locationKey]);
+
   useEffect(() => {
-    if (routeChapter === undefined || !chapter || !readingProgress || !novelId) return;
+    if (routeChapter === undefined || !readingProgress || !novelId) return;
     if (isProgressSaving || sourceProgression.locked) return;
     if (readingProgress.current_chapter === currentChapter) return;
+    if (chatRecoveryLocation.current === locationKey) {
+      if (!isProgressFetching && !isProgressError) {
+        navigate(`/reader/${novelId}/${readingProgress.current_chapter}`, { replace: true });
+      }
+      return;
+    }
+    if (!chapter) return;
     const attemptKey = `${novelId}:${currentChapter}`;
     if (lastProgressAttempt.current === attemptKey) return;
     lastProgressAttempt.current = attemptKey;
@@ -288,7 +308,11 @@ export function ReaderPage() {
   }, [
     chapter,
     currentChapter,
+    isProgressError,
+    isProgressFetching,
     isProgressSaving,
+    locationKey,
+    navigate,
     sourceProgression.locked,
     novelId,
     readingProgress,
@@ -297,7 +321,8 @@ export function ReaderPage() {
   ]);
 
   const retryProgressUpdate = () => {
-    if (!novelId || routeChapter === undefined || sourceProgression.locked) return;
+    if (!novelId || routeChapter === undefined || sourceProgression.locked
+      || chatRecoveryLocation.current === locationKey) return;
     lastProgressAttempt.current = `${novelId}:${currentChapter}`;
     resetProgressUpdate();
     updateCurrentChapter(currentChapter);
@@ -310,6 +335,18 @@ export function ReaderPage() {
       && readingProgress.current_chapter === currentChapter
       && (!openWorldEnabled || (worldSourceVisible && !isOpenWorldLoading && !isOpenWorldError))
       && !isProgressSaving && !sourceProgression.locked,
+  );
+  const canReadChatHistory = Boolean(
+    routeChapter !== undefined
+      && readingProgress
+      && !isProgressLoading
+      && !isProgressFetching
+      && !isProgressError
+      && readerIdentityScope !== 'unresolved'
+      && readingProgress.current_chapter === currentChapter
+      && !isProgressSaving
+      && !sourceProgression.locked
+      && (isSelfMode || readerCharacterId !== undefined),
   );
   const localCharacterIds = openWorld ? localWorldCharacterIds(openWorld) : null;
   const visibleCharacters = openWorldEnabled && (!worldSourceVisible || isOpenWorldLoading || isOpenWorldError)
@@ -324,6 +361,13 @@ export function ReaderPage() {
     activeChatCharacter
       && !openWorld?.session.dead_character_ids.includes(activeChatCharacter.id),
   );
+  const activeChatUnavailableReason = activeChatCharacter
+    ? characterChatUnavailableReason(
+      activeChatCharacter,
+      currentChapter,
+      readingProgress?.reader_identity_type,
+    )
+    : undefined;
 
   useEffect(() => {
     if (activeChatCharacterId && visibleCharacters && !activeCharacterIsAvailable) {
@@ -987,7 +1031,22 @@ export function ReaderPage() {
           currentChapter={currentChapter}
           readerIdentity={readingProgress?.reader_identity}
           readerIdentityScope={readerIdentityScope}
-          canChat={isChatReady && activeCharacterIsAvailable}
+          canChat={isChatReady && activeCharacterIsAvailable && !activeChatUnavailableReason
+            && (isSelfMode || readerCharacterId !== undefined)}
+          canReadHistory={canReadChatHistory}
+          chatUnavailableReason={activeChatUnavailableReason}
+          onRefreshReadingContext={async () => {
+            // The recovery read can update the query before this handler resumes.
+            chatRecoveryLocation.current = locationKey;
+            const refreshed = await refetchProgress();
+            if (refreshed.isError || !refreshed.data) return false;
+            const contextChanged = refreshed.data.current_chapter !== readingProgress?.current_chapter
+              || refreshed.data.reader_identity_type !== readingProgress?.reader_identity_type
+              || refreshed.data.reader_character_id !== readingProgress?.reader_character_id;
+            if (contextChanged) return 'changed';
+            const refreshedCharacterResult = await refetchCharacters();
+            return refreshedCharacterResult.isError ? false : 'unchanged';
+          }}
           isOpen={isChatOpen}
           returnFocusRef={characterTriggerRef}
           onClose={() => setIsChatOpen(false)}

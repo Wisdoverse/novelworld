@@ -40,7 +40,10 @@ async fn request(
         None => Body::empty(),
     };
     let response = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
-    if path.ends_with("/relationships/source-v1") {
+    if path.ends_with("/relationships/source-v1")
+        || path.starts_with("/characters/")
+        || path.split('?').next().unwrap().ends_with("/characters")
+    {
         assert_eq!(response.headers()["cache-control"], "private, no-store");
     }
     let status = response.status();
@@ -75,7 +78,7 @@ async fn source_relationship_routes_use_owned_chapters_and_independent_reader_pr
             .unwrap();
     }
     let novel = Uuid::new_v4();
-    sqlx::query("INSERT INTO novels (id,user_id,title,total_chapters,status) VALUES ($1,$2,'Synthetic relationships',3,'ready'::novel_status)")
+    sqlx::query("INSERT INTO novels (id,user_id,title,total_chapters,status,world_summary) VALUES ($1,$2,'Synthetic relationships',3,'ready'::novel_status,'private future world summary')")
         .bind(novel).bind(owner).execute(&pool).await.unwrap();
     for user in [owner, reader] {
         sqlx::query("INSERT INTO user_novels (user_id,novel_id) VALUES ($1,$2)")
@@ -172,6 +175,102 @@ async fn source_relationship_routes_use_owned_chapters_and_independent_reader_pr
             "unexpected source graph field: {hidden}"
         );
     }
+    let alice_detail_path = format!("/characters/{alice}?chapter_chat=true");
+    for bad_query in [
+        format!("/characters/{alice}?chapter_chat=invalid"),
+        format!("/novels/{novel}/characters?chapter_chat=invalid"),
+    ] {
+        assert_eq!(
+            request(&app, "GET", &bad_query, Some(reader), false, None)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let alice_detail = request(&app, "GET", &alice_detail_path, Some(reader), false, None).await;
+    assert_eq!(alice_detail.0, StatusCode::OK);
+    assert_eq!(
+        alice_detail.1,
+        json!({
+            "id": alice, "novel_id": novel, "name": "Alice", "first_appearance_chapter": 1,
+            "chapter_chat_through": 1,
+            "chapter_chat_v1": {"through_chapter": 1, "source_chapter": 1, "excerpt": sources[0]},
+        })
+    );
+    let legacy_shape =
+        json!({"id": alice, "novel_id": novel, "name": "Alice", "first_appearance_chapter": 1});
+    assert_eq!(
+        request(
+            &app,
+            "GET",
+            &format!("/characters/{alice}"),
+            Some(reader),
+            false,
+            None
+        )
+        .await
+        .1,
+        legacy_shape
+    );
+    let legacy_list = request(
+        &app,
+        "GET",
+        &format!("/novels/{novel}/characters"),
+        Some(reader),
+        false,
+        None,
+    )
+    .await
+    .1;
+    assert!(legacy_list.as_array().unwrap().contains(&legacy_shape));
+    assert!(legacy_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|character| character.as_object().unwrap().len() == 4));
+    let partial_list = request(
+        &app,
+        "GET",
+        &format!("/novels/{novel}/characters?chapter_chat=true"),
+        Some(reader),
+        false,
+        None,
+    )
+    .await
+    .1;
+    assert_eq!(partial_list.as_array().unwrap().len(), 2);
+    for character in partial_list.as_array().unwrap() {
+        assert_eq!(character["chapter_chat_through"], 1);
+        assert!(character.get("chapter_chat_v1").is_none());
+    }
+    for (character, principal) in [(alice, outsider), (cora, reader), (unproven, reader)] {
+        assert_eq!(
+            request(
+                &app,
+                "GET",
+                &format!("/characters/{character}"),
+                Some(principal),
+                false,
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let progress_repo = PgReadingProgressRepository::new(pool.clone());
+    progress_repo
+        .set_identity(reader, novel, "character", Some("Bob"), Some(bob))
+        .await
+        .unwrap();
+    let adopted_detail = request(&app, "GET", &alice_detail_path, Some(reader), false, None).await;
+    assert_eq!(adopted_detail.0, StatusCode::OK);
+    assert!(adopted_detail.1.get("chapter_chat_v1").is_none());
+    assert!(adopted_detail.1.get("chapter_chat_through").is_none());
+    progress_repo
+        .set_identity(reader, novel, "self", None, None)
+        .await
+        .unwrap();
     let legacy = format!("/novels/{novel}/relationships");
     assert_eq!(
         request(&app, "GET", &legacy, Some(reader), false, None)
@@ -196,6 +295,14 @@ async fn source_relationship_routes_use_owned_chapters_and_independent_reader_pr
     assert_eq!(completed.0, StatusCode::OK);
     assert_eq!(completed.1["checkpoint_chapter"], 3);
     assert_eq!(completed.1["relationships"].as_array().unwrap().len(), 3);
+    let full_detail = request(&app, "GET", &alice_detail_path, Some(owner), false, None).await;
+    assert_eq!(full_detail.0, StatusCode::OK);
+    assert_eq!(full_detail.1["persona_source_chapter_high_water"], 3);
+    assert_eq!(
+        full_detail.1["world_summary"],
+        "private future world summary"
+    );
+    assert!(full_detail.1.get("chapter_chat_v1").is_none());
     let full_legacy = request(&app, "GET", &legacy, Some(owner), false, None).await;
     assert_eq!(full_legacy.1[0]["id"], legacy_id.to_string());
     assert_eq!(full_legacy.1[0]["strength"], 88);

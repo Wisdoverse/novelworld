@@ -8,8 +8,8 @@ use agent_service::{
             TextSummarizer, WorldContextPort,
         },
         repositories::{
-            BeginChatTurn, CharacterCanonGrounding, CharacterInfo, CharacterInfoRepository,
-            ChatRepository, ChatTurnClaim, MemoryRepository,
+            chapter_chat_fingerprint, BeginChatTurn, CharacterCanonGrounding, CharacterInfo,
+            CharacterInfoRepository, ChatRepository, ChatTurnClaim, MemoryRepository,
         },
         services::memory_manager::MemoryManager,
     },
@@ -268,6 +268,7 @@ fn causal_chat_handler(
                 speaking_style: None,
                 persona_source_chapter_high_water: Some(1),
                 world_summary: Some("A bounded test world.".into()),
+                chapter_chat_v1: None,
                 first_appearance_chapter: Some(1),
             },
         }),
@@ -3962,12 +3963,21 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
         (4, Some(reader_a), 1, "CHARACTER-A-CONTINUITY-MARKER"),
         (5, None, 2, "SELF-FUTURE-CHAPTER-MARKER"),
     ] {
+        let message_digest: Vec<u8> = sqlx::query_scalar("SELECT sha256(convert_to($1, 'UTF8'))")
+            .bind(marker)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         let claim = ChatTurnClaim {
             id: Uuid::new_v4(),
             user_id,
             character_id: conversation_character_id,
             novel_id,
-            request_fingerprint: vec![index; 32],
+            request_fingerprint: if index == 5 {
+                chapter_chat_fingerprint(&message_digest)
+            } else {
+                message_digest.clone()
+            },
             chapter_context,
             persona_source_chapter_high_water: Some(chapter_context),
             reader_identity: Some(match reader_character_id {
@@ -3988,6 +3998,17 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             BeginChatTurn::Acquired { attempt, .. } => attempt,
             result => panic!("unexpected turn reservation: {result:?}"),
         };
+        let mut full_request = claim.clone();
+        full_request.request_fingerprint = message_digest;
+        full_request.chapter_context = 3;
+        full_request.persona_source_chapter_high_water = Some(3);
+        if index == 5 {
+            assert_ne!(full_request.request_fingerprint, claim.request_fingerprint);
+            assert!(matches!(
+                chat_repo.begin_turn(&full_request).await.unwrap(),
+                BeginChatTurn::Conflict
+            ));
+        }
         let mut user_message = ChatMessage::new(
             user_id,
             conversation_character_id,
@@ -4014,6 +4035,77 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             .complete_turn(&claim, attempt, &user_message, &character_message)
             .await
             .unwrap();
+        if index == 5 {
+            full_request.reader_identity = Some("Updated display name".into());
+            full_request.deviation_mode = "creative".into();
+            for request in [&claim, &full_request] {
+                assert!(matches!(
+                    chat_repo.begin_turn(request).await.unwrap(),
+                    BeginChatTurn::Completed {claim: stored, response}
+                        if stored == claim && response == character_message.content
+                ));
+            }
+            full_request.reader_identity_type = "character".into();
+            full_request.reader_character_id = Some(reader_a);
+            full_request.reader_identity = Some("Reader A".into());
+            assert!(matches!(
+                chat_repo.begin_turn(&full_request).await.unwrap(),
+                BeginChatTurn::Conflict
+            ));
+
+            let retry = ChatTurnClaim {
+                id: Uuid::new_v4(),
+                ..claim
+            };
+            assert!(matches!(
+                chat_repo.begin_turn(&retry).await.unwrap(),
+                BeginChatTurn::Acquired { attempt: 1, .. }
+            ));
+            assert!(chat_repo
+                .fail_turn(retry.id, 1, "provider_unavailable")
+                .await
+                .unwrap());
+            let later_chapter = ChatTurnClaim {
+                chapter_context: 3,
+                persona_source_chapter_high_water: Some(3),
+                ..retry.clone()
+            };
+            assert!(matches!(
+                chat_repo.begin_turn(&later_chapter).await.unwrap(),
+                BeginChatTurn::Conflict
+            ));
+            assert!(
+                matches!(chat_repo.begin_turn(&retry).await.unwrap(), BeginChatTurn::Acquired { attempt: 2, claim } if claim == retry)
+            );
+            assert!(chat_repo
+                .fail_turn(retry.id, 2, "test_cleanup")
+                .await
+                .unwrap());
+        }
+    }
+    for chapter in [2, 3] {
+        for (include_chapter_chat, count) in [(false, 2), (true, 4)] {
+            let history = chat_repo
+                .find_by_character_user(
+                    conversation_character_id,
+                    user_id,
+                    novel_id,
+                    None,
+                    chapter,
+                    20,
+                    0,
+                    include_chapter_chat,
+                )
+                .await
+                .unwrap();
+            assert_eq!(history.len(), count);
+            assert_eq!(
+                history
+                    .iter()
+                    .any(|message| message.chapter_context == Some(2)),
+                include_chapter_chat
+            );
+        }
     }
     sqlx::query(
         "INSERT INTO chat_messages (character_id, user_id, novel_id, role, content, chapter_context) VALUES ($1, $2, $3, 'user', $4, 1)",
@@ -4130,7 +4222,16 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
     assert!(!self_prompt.contains("CHARACTER-A-FIRST-MARKER"));
     assert!(!self_prompt.contains("CHARACTER-B-MARKER"));
     let self_direct_history = chat_repo
-        .find_by_character_user(conversation_character_id, user_id, novel_id, None, 1, 20, 0)
+        .find_by_character_user(
+            conversation_character_id,
+            user_id,
+            novel_id,
+            None,
+            1,
+            20,
+            0,
+            true,
+        )
         .await
         .unwrap();
     assert!(self_direct_history
@@ -4188,6 +4289,7 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             1,
             2,
             0,
+            true,
         )
         .await
         .unwrap();
@@ -4200,6 +4302,7 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             1,
             2,
             0,
+            true,
         )
         .await
         .unwrap();
@@ -4212,6 +4315,7 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             1,
             2,
             2,
+            true,
         )
         .await
         .unwrap();
@@ -4798,7 +4902,7 @@ async fn production_repositories_match_fresh_schema() {
     assert_eq!(messages[1].chapter_context, Some(1));
     assert_eq!(
         chat_repo
-            .find_by_character_user(character_id, user_id, novel_id, None, 1, 10, 0)
+            .find_by_character_user(character_id, user_id, novel_id, None, 1, 10, 0, true)
             .await
             .unwrap()
             .len(),

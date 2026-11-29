@@ -54,6 +54,8 @@ const mocks = vi.hoisted(() => ({
   characters: [] as Array<Record<string, unknown>>,
   charactersChapter: 0,
   charactersEnabled: false,
+  charactersIdentityType: undefined as string | undefined,
+  chatPanelProps: {} as Record<string, unknown>,
   effectiveContent: 'Chapter two',
   effectiveGenerated: false,
   effectiveError: false,
@@ -98,11 +100,15 @@ vi.mock('@/features/world-source', () => ({
 }));
 
 vi.mock('react-router-dom', () => ({
+  useLocation: () => ({ key: `${mocks.novelId}:${mocks.routeChapter}` }),
   useNavigate: () => mocks.navigate,
   useParams: () => ({ novelId: mocks.novelId, chapterNum: mocks.routeChapter }),
 }));
 
-vi.mock('@/entities/novel', () => ({
+vi.mock('@/entities/novel', async () => {
+  const actual = await vi.importActual<typeof import('@/entities/novel')>('@/entities/novel');
+  return {
+  ...actual,
   useNovel: () => ({
     data: mocks.novelError && !mocks.novelCachedOnError
       ? undefined
@@ -124,9 +130,10 @@ vi.mock('@/entities/novel', () => ({
     isError: mocks.chapterError,
     refetch: mocks.refetchChapter,
   }),
-  useCharacters: (_novelId: string, chapter: number, enabled = true) => {
+  useCharacters: (_novelId: string, chapter: number, enabled = true, identityType?: string) => {
     mocks.charactersChapter = chapter;
     mocks.charactersEnabled = enabled;
+    mocks.charactersIdentityType = identityType;
     return {
       // Disabled TanStack queries may still expose an existing cache entry.
       data: mocks.characters.filter(character => (
@@ -135,7 +142,8 @@ vi.mock('@/entities/novel', () => ({
       )),
     };
   },
-}));
+  };
+});
 
 vi.mock('@/entities/reading-progress', () => ({
   useReadingProgress: () => ({
@@ -304,13 +312,17 @@ vi.mock('@/entities/narrative', () => ({
 }));
 
 vi.mock('@/widgets/chat-panel', () => ({
-  ChatPanel: ({ character }: {
+  ChatPanel: ({ character, canChat, canReadHistory, chatUnavailableReason }: {
     character: { name: string; role?: string; avatar_url?: string };
-  }) => (
-    <div data-testid="chat-panel">
+    canChat: boolean;
+    canReadHistory?: boolean;
+    chatUnavailableReason?: string;
+  }) => {
+    mocks.chatPanelProps = { canChat, canReadHistory, chatUnavailableReason };
+    return <div data-testid="chat-panel">
       {character.name}|{character.role ?? '角色'}|{character.avatar_url ?? 'no-avatar'}
-    </div>
-  ),
+    </div>;
+  },
 }));
 vi.mock('@/widgets/branch-choice', () => ({
   BranchChoice: ({
@@ -404,6 +416,8 @@ describe('ReaderPage progress gate', () => {
     mocks.characters = [];
     mocks.charactersChapter = 0;
     mocks.charactersEnabled = false;
+    mocks.charactersIdentityType = undefined;
+    mocks.chatPanelProps = {};
     mocks.effectiveContent = 'Chapter two';
     mocks.effectiveGenerated = false;
     mocks.effectiveError = false;
@@ -585,6 +599,12 @@ describe('ReaderPage progress gate', () => {
     fireEvent.click(screen.getByRole('button', { name: '角色' }));
     fireEvent.click(screen.getByRole('button', { name: /Future/ }));
     expect((await screen.findByTestId('chat-panel')).textContent).toContain('Future');
+    expect(mocks.charactersIdentityType).toBe('self');
+    expect(mocks.chatPanelProps).toEqual({
+      canChat: false,
+      canReadHistory: true,
+      chatUnavailableReason: 'read_more',
+    });
 
     mocks.characters = [];
     view.rerender(<ReaderPage />);

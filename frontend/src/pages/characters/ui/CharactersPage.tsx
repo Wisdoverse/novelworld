@@ -1,13 +1,13 @@
 import { translate as t, useLocale } from '@/shared/lib/i18n';
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { useCharacters, useSourceRelationships } from '@/entities/novel';
+import { characterChatUnavailableReason, useCharacters, useSourceRelationships } from '@/entities/novel';
 import { useReadingProgress, useResetReaderIdentity } from '@/entities/reading-progress';
 import { CharacterCard } from '@/widgets/character-card';
 import { ChatPanel } from '@/widgets/chat-panel';
 import { useAuthStore } from '@/features/auth';
 import { getApiErrorCode } from '@/shared/api/client';
-import { getReaderIdentityScope } from '@/shared/lib/readerIdentityScope';
+import { getReaderIdentityScope, isReaderCharacterId } from '@/shared/lib/readerIdentityScope';
 import { LanguageSwitcher } from '@/shared/ui/LanguageSwitcher';
 import { SourceRelationships } from '@/widgets/source-relationships';
 import { AlertCircle, ArrowLeft, Users } from 'lucide-react';
@@ -26,6 +26,12 @@ export function CharactersPage() {
     refetch: refetchProgress,
   } = useReadingProgress(novelId || '');
   const resetReaderIdentity = useResetReaderIdentity(novelId || '');
+  const identityType = readingProgress?.reader_identity_type;
+  const readerCharacterId = identityType === 'character'
+    && isReaderCharacterId(readingProgress?.reader_character_id)
+    ? readingProgress.reader_character_id
+    : undefined;
+  const readerIdentityScope = getReaderIdentityScope(readingProgress);
   const readerIdentityUnavailable = getApiErrorCode(progressError)
     === 'reader_identity_unavailable';
   const {
@@ -36,6 +42,9 @@ export function CharactersPage() {
   } = useCharacters(
     novelId || '',
     readingProgress?.current_chapter ?? 0,
+    true,
+    identityType,
+    readerIdentityScope,
   );
   const canReadSourceRelationships = Boolean(
     user?.id
@@ -59,7 +68,17 @@ export function CharactersPage() {
     ? characters?.find(character => character.id === chatCharacterId) ?? null
     : null;
   const chatCharacterIsAvailable = Boolean(chatCharacter);
-  const readerIdentityScope = getReaderIdentityScope(readingProgress);
+  const canReadChatHistory = Boolean(
+    readingProgress
+      && !isProgressLoading
+      && !isProgressFetching
+      && !isProgressError
+      && readerIdentityScope !== 'unresolved'
+      && (identityType === 'self' || readerCharacterId !== undefined),
+  );
+  const chatUnavailableReason = chatCharacter
+    ? characterChatUnavailableReason(chatCharacter, readingProgress?.current_chapter ?? 0, identityType)
+    : undefined;
 
   useEffect(() => {
     if (chatCharacterId && characters && !chatCharacterIsAvailable) {
@@ -164,7 +183,20 @@ export function CharactersPage() {
           currentChapter={readingProgress?.current_chapter || 1}
           readerIdentity={readingProgress?.reader_identity}
           readerIdentityScope={readerIdentityScope}
-          canChat={readerIdentityScope !== 'unresolved' && chatCharacterIsAvailable}
+          canChat={chatCharacterIsAvailable && !chatUnavailableReason
+            && (identityType === 'self' || readerCharacterId !== undefined)}
+          canReadHistory={canReadChatHistory}
+          chatUnavailableReason={chatUnavailableReason}
+          onRefreshReadingContext={async () => {
+            const refreshed = await refetchProgress();
+            if (!refreshed.data || refreshed.isError) return false;
+            const contextUnchanged = refreshed.data.current_chapter === readingProgress?.current_chapter
+              && refreshed.data.reader_identity_type === identityType
+              && refreshed.data.reader_character_id === readingProgress?.reader_character_id;
+            if (!contextUnchanged) return 'changed';
+            const freshCharacters = await refetchCharacters();
+            return freshCharacters.isError ? false : 'unchanged';
+          }}
           isOpen={isChatOpen}
           onClose={() => setIsChatOpen(false)}
         />
