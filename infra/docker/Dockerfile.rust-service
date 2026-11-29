@@ -35,6 +35,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl libssl3=3.0.22-1~deb12u2 openssl=3.0.22-1~deb12u2 \
     libssh2-1=1.10.0-3+deb12u1 libpcre2-8-0=10.42-1+deb12u2 perl-base=5.36.0-7+deb12u4 \
     libbrotli1=1.0.9-2+deb12u1 liblzma5=5.4.1-1+deb12u2 tzdata=2026f-0+deb12u1 \
+    apt=2.6.2 libapt-pkg6.0=2.6.2 \
+    libpam-modules=1.5.2-6+deb12u3 libpam-modules-bin=1.5.2-6+deb12u3 \
+    libpam-runtime=1.5.2-6+deb12u3 libpam0g=1.5.2-6+deb12u3 \
+    libzstd1=1.5.4+dfsg2-5+deb12u1 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --shell /usr/sbin/nologin appuser
 
