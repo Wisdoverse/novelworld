@@ -19,7 +19,7 @@ use crate::domain::entities::game_rules::{
     BASIC_GAME_RULE_PROMPT_VERSION, GAME_RULE_PROMPT_VERSION,
 };
 use crate::domain::entities::world_source::{
-    WorldSourceCommand, WorldSourceDelta, WorldSourceOperation,
+    WorldSourceCommand, WorldSourceDelta, WorldSourceOperation, WorldSourceReceipt,
 };
 use crate::domain::entities::{
     narrative_node::{NarrativeChoice, NarrativeNode, WorldState},
@@ -967,6 +967,9 @@ struct ToctouFixture {
     current_chapter: AtomicI32,
     self_identity: AtomicBool,
     progress_snapshot_calls: AtomicUsize,
+    saved_progress_snapshot_calls: AtomicUsize,
+    saved_progress_missing: AtomicBool,
+    block_saved_progress_on_call: AtomicUsize,
     block_progress_snapshot_on_call: AtomicUsize,
     progress_snapshot_entered: Notify,
     progress_snapshot_release: Notify,
@@ -979,7 +982,7 @@ struct ToctouFixture {
     rewind_after_source_commit: AtomicBool,
     world_state: Mutex<WorldState>,
     other_world_state: Mutex<WorldState>,
-    world_state_read_sequence: Mutex<VecDeque<WorldState>>,
+    world_state_read_sequence: Mutex<VecDeque<Option<WorldState>>>,
     nodes: Mutex<Vec<NarrativeNode>>,
     choice: Mutex<Option<UserChoiceRecord>>,
     player_chapter: Mutex<Option<PlayerChapter>>,
@@ -1101,6 +1104,9 @@ impl ToctouFixture {
             current_chapter: AtomicI32::new(source_chapter),
             self_identity: AtomicBool::new(true),
             progress_snapshot_calls: AtomicUsize::new(0),
+            saved_progress_snapshot_calls: AtomicUsize::new(0),
+            saved_progress_missing: AtomicBool::new(false),
+            block_saved_progress_on_call: AtomicUsize::new(0),
             block_progress_snapshot_on_call: AtomicUsize::new(0),
             progress_snapshot_entered: Notify::new(),
             progress_snapshot_release: Notify::new(),
@@ -1569,18 +1575,43 @@ impl WorldStateRepository for ToctouFixture {
         }
         Ok(op)
     }
-    async fn get_or_create(&self, user_id: Uuid, novel_id: Uuid) -> Result<WorldState> {
+    async fn confirm_source_operation(
+        &self,
+        user_id: Uuid,
+        novel_id: Uuid,
+        operation_id: Uuid,
+    ) -> Result<Option<WorldSourceReceipt>> {
+        Ok(self
+            .find_source_operation(operation_id)
+            .await?
+            .filter(|op| op.user_id == user_id && op.novel_id == novel_id)
+            .map(|op| WorldSourceReceipt {
+                operation_id,
+                expected_turn_number: op.command.expected_turn_number,
+                previous_source_chapter: op.command.expected_source_chapter,
+                source_chapter: op.command.target_chapter,
+            }))
+    }
+
+    async fn get(&self, user_id: Uuid, novel_id: Uuid) -> Result<Option<WorldState>> {
         ensure!(novel_id == self.novel_id);
         if user_id == self.user_id {
             if let Some(state) = self.world_state_read_sequence.lock().unwrap().pop_front() {
                 return Ok(state);
             }
-            Ok(self.world_state.lock().unwrap().clone())
+            Ok(Some(self.world_state.lock().unwrap().clone()))
         } else if user_id == self.other_user_id {
-            Ok(self.other_world_state.lock().unwrap().clone())
+            Ok(Some(self.other_world_state.lock().unwrap().clone()))
         } else {
             bail!("unknown test user")
         }
+    }
+
+    async fn get_or_create(&self, user_id: Uuid, novel_id: Uuid) -> Result<WorldState> {
+        Ok(self
+            .get(user_id, novel_id)
+            .await?
+            .unwrap_or_else(|| WorldState::new(user_id, novel_id)))
     }
 
     async fn create_player_entity(&self, player: &PlayerEntity) -> Result<PlayerEntity> {
@@ -1802,6 +1833,29 @@ impl ChapterReadRepository for ToctouFixture {
             current_chapter: self.current_chapter.load(Ordering::SeqCst),
             reader_identity_is_self: self.self_identity.load(Ordering::SeqCst),
         })
+    }
+
+    async fn get_saved_reading_progress(
+        &self,
+        _novel_id: Uuid,
+        _user_id: Uuid,
+    ) -> Result<Option<ReadingProgressSnapshot>> {
+        let call = self
+            .saved_progress_snapshot_calls
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        if self.block_saved_progress_on_call.load(Ordering::SeqCst) == call {
+            self.progress_snapshot_entered.notify_one();
+            self.progress_snapshot_release.notified().await;
+        }
+        Ok(
+            (!self.saved_progress_missing.load(Ordering::SeqCst)).then(|| {
+                ReadingProgressSnapshot {
+                    current_chapter: self.current_chapter.load(Ordering::SeqCst),
+                    reader_identity_is_self: self.self_identity.load(Ordering::SeqCst),
+                }
+            }),
+        )
     }
 
     async fn list_characters(
@@ -3691,15 +3745,24 @@ async fn world_turn_confirmation_reports_projection_status_without_compensation(
 }
 
 #[tokio::test]
-async fn world_turn_confirmation_rechecks_identity_and_progress_in_the_final_snapshot() {
-    for rewind in [false, true] {
+async fn world_turn_confirmation_rechecks_identity_and_saved_progress_in_the_final_snapshot() {
+    enum ProgressChange {
+        SwitchIdentity,
+        Rewind,
+        Erasure,
+    }
+    for change in [
+        ProgressChange::SwitchIdentity,
+        ProgressChange::Rewind,
+        ProgressChange::Erasure,
+    ] {
         let fixture = Arc::new(ToctouFixture::new(false));
         let (turn_id, _) = fixture.prepare_pending_witnessed_turn();
         *fixture.memory_projection_status.lock().unwrap() = MemoryProjectionStatus::Saved;
         let before = fixture.world_state.lock().unwrap().clone();
         fixture
-            .block_progress_snapshot_on_call
-            .store(1, Ordering::SeqCst);
+            .block_saved_progress_on_call
+            .store(2, Ordering::SeqCst);
         let handler = fixture.handler();
         let user_id = fixture.user_id;
         let novel_id = fixture.novel_id;
@@ -3714,19 +3777,39 @@ async fn world_turn_confirmation_rechecks_identity_and_progress_in_the_final_sna
         )
         .await
         .expect("confirmation must fence its response with a fresh progress snapshot");
-        if rewind {
-            fixture.current_chapter.store(1, Ordering::SeqCst);
-        } else {
-            fixture.self_identity.store(false, Ordering::SeqCst);
+        match change {
+            ProgressChange::SwitchIdentity => fixture.self_identity.store(false, Ordering::SeqCst),
+            ProgressChange::Rewind => fixture.current_chapter.store(1, Ordering::SeqCst),
+            ProgressChange::Erasure => fixture.saved_progress_missing.store(true, Ordering::SeqCst),
         }
         fixture.progress_snapshot_release.notify_one();
         let error = in_flight.await.unwrap().unwrap_err();
-        if rewind {
-            assert!(matches!(error, NarrativeError::ReadingProgressBehindWorld));
-        } else {
-            assert!(matches!(error, NarrativeError::Conflict(_)));
+        match change {
+            ProgressChange::SwitchIdentity => assert!(matches!(error, NarrativeError::Conflict(_))),
+            ProgressChange::Rewind => {
+                assert!(matches!(error, NarrativeError::ReadingProgressBehindWorld))
+            }
+            ProgressChange::Erasure => {
+                assert!(matches!(error, NarrativeError::NotFound));
+                assert!(matches!(
+                    fixture
+                        .handler()
+                        .confirm_world_turn(user_id, novel_id, turn_id)
+                        .await,
+                    Err(NarrativeError::NotFound)
+                ));
+            }
         }
-        assert_eq!(fixture.progress_snapshot_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.progress_snapshot_calls.load(Ordering::SeqCst), 0);
+        let expected_reads = if matches!(change, ProgressChange::Erasure) {
+            3
+        } else {
+            2
+        };
+        assert_eq!(
+            fixture.saved_progress_snapshot_calls.load(Ordering::SeqCst),
+            expected_reads
+        );
         assert_eq!(*fixture.world_state.lock().unwrap(), before);
         assert_eq!(
             *fixture.memory_projection_status.lock().unwrap(),
@@ -3738,6 +3821,121 @@ async fn world_turn_confirmation_rechecks_identity_and_progress_in_the_final_sna
         assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn world_source_receipt_is_scoped_and_fenced_by_fresh_progress() {
+    let fixture = Arc::new(ToctouFixture::new(false));
+    let chapter = fixture.source_chapter;
+    fixture
+        .world_state
+        .lock()
+        .unwrap()
+        .start_open_world(&fixture.entry_context(chapter, None))
+        .unwrap();
+    let handler = fixture.handler();
+    let key = Uuid::new_v4();
+    let user = fixture.user_id;
+    let novel = fixture.novel_id;
+    fixture.current_chapter.store(chapter + 1, Ordering::SeqCst);
+    handler
+        .advance_world_source(
+            key,
+            user,
+            novel,
+            WorldSourceCommand {
+                expected_turn_number: 0,
+                expected_source_chapter: chapter,
+                target_chapter: chapter + 1,
+            },
+        )
+        .await
+        .unwrap();
+    let state = fixture.world_state.lock().unwrap().clone();
+    for (user, novel, key) in [
+        (user, novel, Uuid::new_v4()),
+        (fixture.other_user_id, novel, key),
+        (user, Uuid::new_v4(), key),
+    ] {
+        assert!(matches!(
+            handler.confirm_world_source(user, novel, key).await,
+            Err(NarrativeError::NotFound)
+        ));
+    }
+    assert_eq!(fixture.progress_snapshot_calls.load(Ordering::SeqCst), 0);
+    fixture.current_chapter.store(chapter + 2, Ordering::SeqCst);
+    let receipt = handler
+        .confirm_world_source(user, novel, key)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(receipt).unwrap(),
+        serde_json::json!({
+            "operation_id": key,
+            "expected_turn_number": 0,
+            "previous_source_chapter": chapter,
+            "source_chapter": chapter + 1,
+        }),
+    );
+
+    for rewind in [true, false] {
+        let reads = fixture.saved_progress_snapshot_calls.load(Ordering::SeqCst);
+        fixture
+            .block_saved_progress_on_call
+            .store(reads + 2, Ordering::SeqCst);
+        let handler = fixture.handler();
+        let in_flight =
+            tokio::spawn(async move { handler.confirm_world_source(user, novel, key).await });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.progress_snapshot_entered.notified(),
+        )
+        .await
+        .expect("receipt must fence its response with fresh progress");
+        if rewind {
+            fixture.current_chapter.store(chapter, Ordering::SeqCst);
+        } else {
+            fixture.self_identity.store(false, Ordering::SeqCst);
+        }
+        fixture.progress_snapshot_release.notify_one();
+        let error = in_flight.await.unwrap().unwrap_err();
+        if rewind {
+            assert!(matches!(error, NarrativeError::ReadingProgressBehindWorld));
+            fixture.current_chapter.store(chapter + 1, Ordering::SeqCst);
+        } else {
+            assert!(matches!(error, NarrativeError::Conflict(_)));
+        }
+    }
+    assert_eq!(*fixture.world_state.lock().unwrap(), state);
+    assert_eq!(fixture.source_operations.lock().unwrap().len(), 1);
+    assert_eq!(fixture.journal_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.begin_turn_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn open_world_view_returns_not_found_when_the_world_is_missing_or_erased() {
+    let fixture = Arc::new(ToctouFixture::new(false));
+    let mut initial = fixture.world_state.lock().unwrap().clone();
+    initial
+        .start_open_world(&fixture.entry_context(fixture.source_chapter, None))
+        .unwrap();
+    let handler = fixture.handler();
+    for reads in [vec![None], vec![Some(initial), None]] {
+        fixture
+            .world_state_read_sequence
+            .lock()
+            .unwrap()
+            .extend(reads);
+        assert!(matches!(
+            handler
+                .get_open_world(fixture.user_id, fixture.novel_id)
+                .await,
+            Err(NarrativeError::NotFound)
+        ));
+    }
+    assert_eq!(fixture.journal_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -3955,9 +4153,9 @@ async fn open_world_view_fails_closed_after_repeated_state_drift() {
         .unwrap();
     let initial = fixture.world_state.lock().unwrap().clone();
     fixture.world_state_read_sequence.lock().unwrap().extend([
-        initial.clone(),
-        ToctouFixture::with_turn_number(initial.clone(), 1),
-        ToctouFixture::with_turn_number(initial, 2),
+        Some(initial.clone()),
+        Some(ToctouFixture::with_turn_number(initial.clone(), 1)),
+        Some(ToctouFixture::with_turn_number(initial, 2)),
     ]);
 
     let error = fixture

@@ -417,6 +417,7 @@ pub struct ReadingProgressRecord {
 
 #[async_trait]
 pub trait ReadingProgressRepository: Send + Sync {
+    async fn get(&self, user_id: Uuid, novel_id: Uuid) -> Result<Option<ReadingProgressRecord>>;
     async fn get_or_create(
         &self,
         user_id: Uuid,

@@ -457,6 +457,13 @@ export interface WorldSourceAdvanceRequest {
   target_chapter: number;
 }
 
+export interface WorldSourceConfirmation {
+  operation_id: string;
+  expected_turn_number: number;
+  previous_source_chapter: number;
+  source_chapter: number;
+}
+
 export interface WorldSourceAdvanceResult {
   operation_id: string;
   previous_source_chapter: number;

@@ -40,7 +40,8 @@ async fn request(
         None => Body::empty(),
     };
     let response = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
-    if path.ends_with("/relationships/source-v1")
+    if path.ends_with("/saved")
+        || path.ends_with("/relationships/source-v1")
         || path.starts_with("/characters/")
         || path.split('?').next().unwrap().ends_with("/characters")
     {
@@ -406,6 +407,44 @@ async fn next_source_routes_pin_canon_and_never_rewind_progress_or_expose_future
         sqlx::query("INSERT INTO canon_story_models (id,novel_id,model_version,schema_version,prompt_version,content) VALUES ($1,$2,$3,1,'canon-extraction-v1',$4)").bind(Uuid::new_v4()).bind(novel).bind(version).bind(version_content).execute(&pool).await.unwrap();
     }
     let app = router(http_state::state_with_pool(pool.clone()));
+    let read_only_pool = PgPoolOptions::new()
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET default_transaction_read_only = on")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let saved_app = router(http_state::state_with_pool(read_only_pool));
+    let saved = format!("/progress/{novel}/saved");
+    assert_eq!(
+        request(&saved_app, "GET", &saved, None, false, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let absent = request(&saved_app, "GET", &saved, Some(reader), false, None).await;
+    assert_eq!(absent.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        request(&saved_app, "GET", &saved, Some(outsider), false, None).await,
+        absent
+    );
+    let progress_repo = PgReadingProgressRepository::new(pool.clone());
+    assert!(progress_repo.get(reader, novel).await.unwrap().is_none());
+
+    let progress = format!("/progress/{novel}");
+    let initialized = request(&app, "GET", &progress, Some(reader), false, None).await;
+    assert_eq!(initialized.0, StatusCode::OK);
+    assert_eq!(initialized.1["current_chapter"], 1);
+    assert_eq!(
+        request(&saved_app, "GET", &saved, Some(reader), false, None).await,
+        initialized
+    );
+
     let advance = format!("/progress/{novel}/advance");
     assert_eq!(
         request(
@@ -492,7 +531,10 @@ async fn next_source_routes_pin_canon_and_never_rewind_progress_or_expose_future
     .await
     .unwrap();
 
-    let progress_repo = PgReadingProgressRepository::new(pool.clone());
+    assert_eq!(
+        request(&saved_app, "GET", &saved, Some(reader), false, None).await,
+        first
+    );
     assert!(progress_repo
         .advance_chapter(reader, novel, 4, Some(3))
         .await

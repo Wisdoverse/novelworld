@@ -156,6 +156,7 @@ fn routes() -> Router<AppState> {
         )
         .route("/novels/{id}/status", get(get_parse_status))
         .route("/progress/{novel_id}", get(get_progress))
+        .route("/progress/{novel_id}/saved", get(get_saved_progress))
         .route("/progress/{novel_id}", put(update_progress))
         .route("/progress/{novel_id}/advance", post(advance_progress))
         .route("/progress/{novel_id}/identity", put(set_identity))
@@ -2085,6 +2086,30 @@ async fn get_progress(
         Ok(progress) => (StatusCode::OK, Json(progress)).into_response(),
         Err(error) => progress_error_response(error),
     }
+}
+
+async fn get_saved_progress(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(novel_id): Path<Uuid>,
+) -> Response {
+    let Some(user_id) = extract_user_id(&headers) else {
+        return private_no_store(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ApiError {
+                    error: "Missing user ID".into(),
+                }),
+            )
+                .into_response(),
+        );
+    };
+    private_no_store(
+        match state.progress_handler.get_saved(user_id, novel_id).await {
+            Ok(progress) => (StatusCode::OK, Json(progress)).into_response(),
+            Err(error) => progress_error_response(error),
+        },
+    )
 }
 
 async fn update_progress(

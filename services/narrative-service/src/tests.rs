@@ -278,6 +278,14 @@ impl ChapterReadRepository for FixedChapterRepo {
         })
     }
 
+    async fn get_saved_reading_progress(
+        &self,
+        novel_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<ReadingProgressSnapshot>> {
+        self.get_reading_progress(novel_id, user_id).await.map(Some)
+    }
+
     async fn list_characters(
         &self,
         _novel_id: Uuid,

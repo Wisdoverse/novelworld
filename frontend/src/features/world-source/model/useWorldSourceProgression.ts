@@ -1,34 +1,53 @@
 import { displayMessage, UiMessageError, useLocale, type MessageKey, type UiMessage } from '@/shared/lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { advanceReadingProgress, fetchReadingProgress, readingProgressKeys } from '@/entities/reading-progress';
-import { advanceWorldSource, fetchOpenWorld, narrativeKeys } from '@/entities/narrative';
+import { isAxiosError } from 'axios';
+import { advanceReadingProgress, fetchReadingProgress, fetchSavedReadingProgress, readingProgressKeys } from '@/entities/reading-progress';
+import { advanceWorldSource, confirmWorldSource, fetchOpenWorld, isOpenWorldInScope, narrativeKeys } from '@/entities/narrative';
 import { getApiErrorCode, getApiErrorMessage } from '@/shared/api/client';
 import { effectiveWorldContext } from '@/shared/lib/worldSourceContext';
 import { worldTurnPendingStorageKey } from '@/shared/lib/worldTurnStorage';
 import { readPendingWorldSource, storePendingWorldSource, type PendingWorldSource } from '@/shared/lib/worldSourceStorage';
 import type { OpenWorldView, ReadingProgress } from '@/shared/types';
 
+const confirmationRetryDelaysMs = [1_000, 2_000, 5_000];
+const confirmationDeadlineMs = 20_000;
+
+function confirmationRetryDelay(failure: unknown, backoff: number, checkForCommit: boolean) {
+  if (!isAxiosError(failure)) return;
+  const status = failure.response?.status;
+  if (status === 429) {
+    const retryAfter = Number(failure.response?.headers?.['retry-after']);
+    return Math.max(backoff, Number.isFinite(retryAfter) ? retryAfter * 1_000 : 0);
+  }
+  if (status === undefined || status === 408 || status >= 500
+    || (status === 404 && checkForCommit && getApiErrorCode(failure) === 'not_found')) return backoff;
+}
+
 function sourceErrorMessage(failure: unknown, fallback: MessageKey): UiMessage {
   return failure instanceof UiMessageError ? failure.uiMessage
     : getApiErrorMessage(failure, '') || { key: fallback };
 }
 
-export function useWorldSourceProgression({ novelId, progress, routeChapter, navigate }: {
+export function useWorldSourceProgression({ novelId, userId, progress, routeChapter, routeKey, neutralEntry = false, navigate }: {
   novelId: string;
+  userId?: string;
   progress?: ReadingProgress;
   routeChapter?: number;
+  routeKey?: string;
+  neutralEntry?: boolean;
   navigate: (path: string) => void;
 }) {
   useLocale();
   const queryClient = useQueryClient();
-  const scope = `${progress?.user_id}:${novelId}`;
+  const ownerId = userId ?? progress?.user_id;
+  const scope = `${ownerId}:${novelId}`;
   const [state, setState] = useState<{ scope: string; pending: PendingWorldSource | null }>(() => ({
-    scope, pending: readPendingWorldSource(progress?.user_id, novelId),
+    scope, pending: readPendingWorldSource(ownerId, novelId),
   }));
   // Resolve storage synchronously before ReaderPage's absolute progress-save effect,
   // including the render where the authenticated progress first becomes available.
-  const pending = state.scope === scope ? state.pending : readPendingWorldSource(progress?.user_id, novelId);
+  const pending = state.scope === scope ? state.pending : readPendingWorldSource(ownerId, novelId);
   const [status, setStatus] = useState<{ scope: string; pending: boolean; error?: UiMessage }>({ scope, pending: false });
   const isPending = status.scope === scope && status.pending;
   const errorNotice = status.scope === scope ? status.error : undefined;
@@ -47,6 +66,11 @@ export function useWorldSourceProgression({ novelId, progress, routeChapter, nav
   }, []);
   const currentScope = useRef(scope);
   currentScope.current = scope;
+  const location = `${routeChapter}:${routeKey ?? ''}`;
+  const reader = useRef({ location, identity: progress?.reader_identity_type, pendingKey: pending?.idempotencyKey });
+  reader.current = { location, identity: progress?.reader_identity_type, pendingKey: pending?.idempotencyKey };
+  const admissionLocation = useRef<{ key: string; location: string } | undefined>(undefined);
+  const synchronizedKey = useRef<string | undefined>(undefined);
   const finishFlight = () => {
     flight.current = false;
     // Wake the current book and retire the old book's busy status on navigation.
@@ -54,8 +78,8 @@ export function useWorldSourceProgression({ novelId, progress, routeChapter, nav
     if (mounted.current) setStatus(current => ({ ...current, pending: false }));
   };
   const remember = (next: PendingWorldSource | null) => {
-    if (!mounted.current || !progress?.user_id || currentScope.current !== scope) return;
-    storePendingWorldSource(progress.user_id, novelId, next);
+    if (!mounted.current || !ownerId || currentScope.current !== scope) return;
+    storePendingWorldSource(ownerId, novelId, next);
     setState({ scope, pending: next });
   };
   useEffect(() => {
@@ -69,20 +93,16 @@ export function useWorldSourceProgression({ novelId, progress, routeChapter, nav
       remember(null);
       return;
     }
-    if (pending?.synchronizedChapter && routeChapter !== undefined && routeChapter === progress?.current_chapter
+    if (pending?.synchronizedChapter && synchronizedKey.current === pending.idempotencyKey
+      && progress?.reader_identity_type === 'self'
+      && routeChapter !== undefined && routeChapter === progress.current_chapter
       && routeChapter >= pending.synchronizedChapter) remember(null);
   }, [pending, routeChapter, progress?.current_chapter, progress?.reader_identity_type, scope]);
 
-  const synchronize = async (operation: PendingWorldSource, view: OpenWorldView, admittedChapter: number) => {
-    if (!mounted.current || currentScope.current !== scope) return;
-    const freshProgress = await fetchReadingProgress(novelId);
-    if (!mounted.current || currentScope.current !== scope || freshProgress.user_id !== progress?.user_id
-      || freshProgress.reader_identity_type !== 'self') throw new UiMessageError({ key: "Your reading identity changed. Reload the page." });
+  const publishSynchronization = (operation: PendingWorldSource, view: OpenWorldView, freshProgress: ReadingProgress, admittedChapter: number) => {
     const source = effectiveWorldContext(view.session).unlocked_through_chapter;
-    // A rewind after commit hides source content. Keep the exact key until the
-    // reader explicitly restores progress; do not silently undo the rewind.
-    if (freshProgress.current_chapter < source) throw new UiMessageError({ key: "Reading progress is behind the world's current source. Restore progress before confirming." });
     const chapter = Math.max(source, admittedChapter, freshProgress.current_chapter);
+    synchronizedKey.current = operation.idempotencyKey;
     remember({ ...operation, synchronizedChapter: chapter });
     queryClient.setQueryData(readingProgressKeys.detail(novelId), freshProgress);
     queryClient.setQueryData(narrativeKeys.openWorld(novelId), view);
@@ -90,17 +110,141 @@ export function useWorldSourceProgression({ novelId, progress, routeChapter, nav
     navigate(`/reader/${novelId}/${chapter}#latest-world-narrative`);
   };
 
+  const [checkedConfirmation, setCheckedConfirmation] = useState<string>();
+  const [requestedConfirmation, setRequestedConfirmation] = useState<string>();
+  const originChapter = pending?.originChapter ?? pending?.request.expected_source_chapter;
+  const confirmationLocation = pending ? `${scope}:${pending.idempotencyKey}:${location}` : undefined;
+  const manualConfirmation = confirmationLocation !== undefined && confirmationLocation === requestedConfirmation;
+  // The shelf opens a chapterless route. Confirm there before choosing a chapter.
+  const originalLocation = (neutralEntry || routeChapter === originChapter || routeChapter === pending?.synchronizedChapter)
+    && (admissionLocation.current?.key !== pending?.idempotencyKey || admissionLocation.current?.location === location);
+  const isSynchronizing = Boolean(pending && synchronizedKey.current === pending.idempotencyKey);
+  const checkKey = pending && !pending.terminal && !pending.notDispatched && !pending.awaitingTurn
+    && !isSynchronizing && progress?.reader_identity_type === 'self' && progress.novel_id === novelId
+    && (neutralEntry || routeChapter !== undefined) && (originalLocation || manualConfirmation)
+    ? confirmationLocation : undefined;
+  const isConfirming = Boolean((checkKey && checkKey !== checkedConfirmation && !isPending)
+    || (neutralEntry && isSynchronizing));
+
+  useEffect(() => {
+    if (!checkKey || !isConfirming || !pending || !progress || originChapter === undefined) return;
+    const operation = pending;
+    const userId = progress.user_id;
+    const entryChapter = routeChapter ?? progress.current_chapter;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let wake: (() => void) | undefined;
+    const abort = () => { controller.abort(); wake?.(); };
+    const deadlineAt = Date.now() + confirmationDeadlineMs;
+    admissionLocation.current = { key: operation.idempotencyKey, location };
+    const isCurrent = () => !signal.aborted && mounted.current && currentScope.current === scope
+      && reader.current.location === location && reader.current.identity === 'self'
+      && reader.current.pendingKey === operation.idempotencyKey;
+    const deadline = window.setTimeout(() => {
+      if (isCurrent()) setCheckedConfirmation(checkKey);
+      abort();
+    }, confirmationDeadlineMs);
+    const read = async <Result>(request: () => Promise<Result>, checkForCommit = false) => {
+      for (const backoff of confirmationRetryDelaysMs) {
+        try {
+          return await request();
+        } catch (failure) {
+          const delay = confirmationRetryDelay(failure, backoff, checkForCommit);
+          if (!isCurrent() || delay === undefined || Date.now() + delay >= deadlineAt) throw failure;
+          await new Promise<void>(resolve => {
+            const timer = window.setTimeout(resolve, delay);
+            wake = () => { window.clearTimeout(timer); resolve(); };
+          });
+          wake = undefined;
+          if (!isCurrent()) throw failure;
+        }
+      }
+      return request();
+    };
+    const check = async () => {
+      try {
+        const receipt = await read(() => confirmWorldSource(novelId, operation.idempotencyKey, signal), true);
+        const { expected_turn_number, expected_source_chapter, target_chapter } = operation.request;
+        if (!isCurrent() || receipt?.operation_id !== operation.idempotencyKey
+          || receipt.expected_turn_number !== expected_turn_number
+          || receipt.previous_source_chapter !== expected_source_chapter || receipt.source_chapter !== target_chapter) return;
+        // This hint selects a read-only fallback. Every retry validates the receipt again.
+        const confirmed = { ...operation, result: { operation_id: receipt.operation_id,
+          previous_source_chapter: receipt.previous_source_chapter, source_chapter: receipt.source_chapter } };
+        remember(confirmed);
+        const view = await read(() => fetchOpenWorld(novelId, signal));
+        if (!isCurrent() || !isOpenWorldInScope(view, userId, novelId)) return;
+        const source = effectiveWorldContext(view.session).unlocked_through_chapter;
+        if (!Number.isSafeInteger(source) || source < target_chapter
+          || !Number.isSafeInteger(view.session.turn_number) || view.session.turn_number < expected_turn_number) return;
+        const fresh = await read(() => fetchSavedReadingProgress(novelId, signal));
+        if (!isCurrent() || fresh.user_id !== userId || fresh.novel_id !== novelId
+          || !Number.isSafeInteger(fresh.current_chapter)) return;
+        const progressKey = readingProgressKeys.detail(novelId);
+        const worldKey = narrativeKeys.openWorld(novelId);
+        const worldStateKey = narrativeKeys.worldState(novelId);
+        // An older bootstrap read must not replace these snapshots after paging unlocks.
+        await Promise.all([progressKey, worldKey, worldStateKey].map(queryKey =>
+          queryClient.cancelQueries({ queryKey, exact: true }),
+        ));
+        if (!isCurrent()) return;
+        const cachedProgress = queryClient.getQueryData<ReadingProgress>(progressKey);
+        if (cachedProgress?.user_id === userId && cachedProgress.novel_id === novelId
+          && Date.parse(cachedProgress.last_read_at) > Date.parse(fresh.last_read_at)) return;
+        if (fresh.reader_identity_type !== 'self'
+          || fresh.current_chapter < Math.max(manualConfirmation ? entryChapter : originChapter, source, entryChapter)) {
+          queryClient.setQueryData(progressKey, fresh);
+          return;
+        }
+        const cachedWorldState = queryClient.getQueryData<OpenWorldView['world_state']>(worldStateKey);
+        if (cachedWorldState?.user_id === userId && cachedWorldState.novel_id === novelId
+          && Date.parse(cachedWorldState.updated_at) > Date.parse(view.world_state.updated_at)) return;
+        const cachedWorld = queryClient.getQueryData<OpenWorldView>(worldKey);
+        if (isOpenWorldInScope(cachedWorld, userId, novelId)
+          && (cachedWorld.session.turn_number > view.session.turn_number
+            || effectiveWorldContext(cachedWorld.session).unlocked_through_chapter > source
+            || Date.parse(cachedWorld.world_state.updated_at) > Date.parse(view.world_state.updated_at))) return;
+        publishSynchronization(confirmed, view, fresh, receipt.source_chapter);
+        setError(undefined);
+      } catch {
+        // Keep the exact key for explicit recovery after these reads stop.
+      } finally {
+        window.clearTimeout(deadline);
+        if (isCurrent()) setCheckedConfirmation(checkKey);
+      }
+    };
+    void check();
+    return () => { window.clearTimeout(deadline); abort(); };
+  }, [checkKey, isConfirming]);
+
+  const synchronize = async (operation: PendingWorldSource, view: OpenWorldView, admittedChapter: number, automatic = false) => {
+    if (!mounted.current || currentScope.current !== scope) return;
+    const freshProgress = await fetchSavedReadingProgress(novelId);
+    if (automatic && (reader.current.location !== location || reader.current.identity !== 'self')) return;
+    if (!mounted.current || currentScope.current !== scope || freshProgress.user_id !== progress?.user_id
+      || freshProgress.novel_id !== novelId || freshProgress.reader_identity_type !== 'self') throw new UiMessageError({ key: "Your reading identity changed. Reload the page." });
+    const source = effectiveWorldContext(view.session).unlocked_through_chapter;
+    // A rewind after commit hides source content. Keep the exact key until the
+    // reader explicitly restores progress; do not silently undo the rewind.
+    if (freshProgress.current_chapter < Math.max(source, automatic ? operation.originChapter ?? source : source)) {
+      throw new UiMessageError({ key: "Reading progress is behind the world's current source. Restore progress before confirming." });
+    }
+    publishSynchronization(operation, view, freshProgress, admittedChapter);
+  };
+
   const run = async (operation: PendingWorldSource, automatic = false) => {
     if (flight.current || !progress?.user_id) return;
     flight.current = true;
     setIsPending(true);
     setError(undefined);
-    remember({ ...operation, notDispatched: undefined });
-    let confirmed = operation;
+    const dispatched = { ...operation, notDispatched: undefined, awaitingTurn: undefined };
+    remember(dispatched);
+    let confirmed = dispatched;
     let sourceRequested = false;
     try {
-      const fresh = await fetchReadingProgress(novelId);
-      if (!mounted.current || currentScope.current !== scope) return;
+      const fresh = automatic ? await fetchSavedReadingProgress(novelId) : await fetchReadingProgress(novelId);
+      if (!mounted.current || currentScope.current !== scope
+        || (automatic && reader.current.location !== location)) return;
       if (fresh.user_id !== progress.user_id || fresh.novel_id !== novelId
         || fresh.reader_identity_type !== 'self' || fresh.current_chapter < operation.request.expected_source_chapter
         || (automatic && fresh.current_chapter < progress.current_chapter)) {
@@ -115,13 +259,14 @@ export function useWorldSourceProgression({ novelId, progress, routeChapter, nav
       // The owner atomically checks this fresh snapshot and self identity so a
       // concurrent rewind or identity switch cannot be overwritten by this call.
       await advanceReadingProgress(novelId, operation.request.target_chapter, fresh.current_chapter);
-      if (!mounted.current || currentScope.current !== scope) return;
+      if (!mounted.current || currentScope.current !== scope
+        || (automatic && reader.current.location !== location)) return;
       sourceRequested = true;
       const result = await advanceWorldSource(novelId, operation.request, operation.idempotencyKey);
-      confirmed = { ...operation, result: { operation_id: result.operation_id,
+      confirmed = { ...dispatched, result: { operation_id: result.operation_id,
         previous_source_chapter: result.previous_source_chapter, source_chapter: result.source_chapter } };
       remember(confirmed);
-      await synchronize(confirmed, result.view, result.source_chapter);
+      await synchronize(confirmed, result.view, result.source_chapter, automatic);
     } catch (failure) {
       if (!mounted.current || currentScope.current !== scope) return;
       const code = getApiErrorCode(failure);
@@ -130,10 +275,13 @@ export function useWorldSourceProgression({ novelId, progress, routeChapter, nav
         const notDispatched = automatic && !sourceRequested;
         remember({ ...confirmed, terminal: notDispatched, notDispatched });
       }
-      if (code === 'world_source_changed' || code === 'world_source_order_conflict'
-        || code === 'world_source_unavailable' || code === 'invalid_request'
-        || code === 'idempotency_conflict') remember({ ...confirmed, terminal: true });
+      const terminal = code === 'world_source_changed' || code === 'world_source_order_conflict'
+        || code === 'world_source_unavailable' || code === 'invalid_request' || code === 'idempotency_conflict';
+      if (terminal) remember({ ...confirmed, terminal: true });
+      if (automatic && sourceRequested && !terminal && code !== 'world_source_busy'
+        && code !== 'reading_progress_changed' && code !== 'reader_identity_unavailable') return;
       if (code === 'world_source_busy') {
+        remember({ ...confirmed, awaitingTurn: true });
         // The unresolved turn can belong to a closed tab. Keep this source key,
         // but recover the server's exact turn instead of waiting forever.
         try {
@@ -163,7 +311,9 @@ export function useWorldSourceProgression({ novelId, progress, routeChapter, nav
   const start = (view: OpenWorldView, automatic = false) => {
     if (pending || flight.current) return;
     const source = effectiveWorldContext(view.session).unlocked_through_chapter;
-    void run({ idempotencyKey: crypto.randomUUID(), request: {
+    const idempotencyKey = crypto.randomUUID();
+    if (automatic) admissionLocation.current = { key: idempotencyKey, location };
+    void run({ idempotencyKey, ...(automatic && { originChapter: routeChapter }), request: {
       expected_turn_number: view.session.turn_number,
       expected_source_chapter: source,
       target_chapter: source + 1,
@@ -188,8 +338,17 @@ export function useWorldSourceProgression({ novelId, progress, routeChapter, nav
     start(view, true);
   };
   const recover = async () => {
-    if (!pending || flight.current) return;
-    if (!pending.terminal) { await run(pending); return; }
+    if (!pending || flight.current || isConfirming) return;
+    if (!pending.terminal) {
+      if (pending.result) {
+        setError(undefined);
+        setRequestedConfirmation(confirmationLocation);
+        setCheckedConfirmation(undefined);
+      } else {
+        await run(pending);
+      }
+      return;
+    }
     flight.current = true;
     setIsPending(true);
     try {
@@ -201,7 +360,7 @@ export function useWorldSourceProgression({ novelId, progress, routeChapter, nav
     } finally { finishFlight(); }
   };
   const continueOriginalReading = async (totalChapters: number) => {
-    if (!pending || flight.current || !progress?.user_id) return;
+    if (!pending || flight.current || isConfirming || !progress?.user_id) return;
     flight.current = true; setIsPending(true); setError(undefined);
     try {
       const fresh = await fetchReadingProgress(novelId);
@@ -220,5 +379,5 @@ export function useWorldSourceProgression({ novelId, progress, routeChapter, nav
       finishFlight();
     }
   };
-  return { continueOriginalReading, locked: Boolean(pending) || isPending, pending, isPending, error, errorNotice, start, advanceIfReady, recover };
+  return { continueOriginalReading, locked: Boolean(pending) || isPending, pending, isPending, isConfirming, error, errorNotice, start, advanceIfReady, recover };
 }

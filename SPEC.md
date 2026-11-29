@@ -1224,6 +1224,19 @@ MUST retain original metadata and return a freshly guarded current view, never
 restore a historical world. A postcommit progress rewind MUST return a
 content-free unknown outcome and retain the original retry key.
 
+`GET /narrative/{novel_id}/world/source/{operation_id}` MUST only read the
+committed receipt for this user, novel and key. The response MUST contain only
+`operation_id`, `expected_turn_number`, `previous_source_chapter` and
+`source_chapter`. The current self identity and saved progress MUST permit
+reading the admitted chapter. A missing or foreign key MUST return 404.
+After response loss or reload, the reader MUST use bounded read-only checks
+to confirm the saved command. Before navigation it MUST match the receipt,
+refresh the visible world and read the saved progress. For a readable novel,
+`GET /progress/{novel_id}/saved` MUST return 404 if no saved row exists.
+This endpoint MUST preserve normal identity and chapter validation. It MUST NOT
+initialize progress. Automatic confirmation MUST NOT submit the command again
+or write progress.
+
 The browser MUST persist a bounded user/novel-scoped source command and key
 before either owner's write. It MUST suppress automatic absolute progress
 writes while preparing, pending, recovering or resolving a partial outcome.
@@ -1784,6 +1797,8 @@ and exact-full chat boundary remain unchanged. See
 | GET | `/api/narrative/:novelId/world-state` | Narrative | JWT | Reader's world state |
 | GET | `/api/narrative/:novelId/world` | Narrative | JWT | Read the current open-world session |
 | POST | `/api/narrative/:novelId/world` | Narrative | JWT | Start the open-world session |
+| POST | `/api/narrative/:novelId/world/source` | Narrative | JWT | Admit the next source chapter with an idempotency key |
+| GET | `/api/narrative/:novelId/world/source/:operationId` | Narrative | JWT | Read the original chapter admission receipt |
 | POST | `/api/narrative/:novelId/world/turns` | Narrative | JWT | Commit an idempotent player action |
 | POST | `/api/narrative/:novelId/world/action-suggestion` | Narrative | JWT | Optional non-authoritative action-type hint for an owned, source-visible open world |
 
@@ -1791,7 +1806,8 @@ and exact-full chat boundary remain unchanged. See
 
 | Method | Path | Service | Auth | Description |
 |---|---|---|---|---|
-| GET | `/api/progress/:novelId` | Novel | JWT | Reading progress |
+| GET | `/api/progress/:novelId` | Novel | JWT | Read or initialize reading progress |
+| GET | `/api/progress/:novelId/saved` | Novel | JWT | Read existing progress without creating a row |
 | PUT | `/api/progress/:novelId` | Novel | JWT | Update chapter position |
 | PUT | `/api/progress/:novelId/identity` | Novel | JWT | Set reader identity |
 

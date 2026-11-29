@@ -1,6 +1,7 @@
 export {
   advanceReadingProgress,
   fetchReadingProgress,
+  fetchSavedReadingProgress,
   readingProgressKeys,
   useReadingProgress,
   useResetReaderIdentity,
