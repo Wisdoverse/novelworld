@@ -314,6 +314,13 @@ multi-replica correctness, horizontal scaling, or public-cloud readiness. The
 supported topology remains one instance of each process in private
 `single-node-v1` Compose.
 
+In a disposable PostgreSQL 18.6 run, the longest uncontended import repository
+call for either admitted fixture took 10.455 seconds. A lease renewal queued
+behind a stage writer completed after the writer committed. The measurement
+covers the tested workloads. The session lock timeout and lease policy remain
+open in [#670](https://github.com/Wisdoverse/novelworld/issues/670). See the
+[measurements and reproduction steps](https://github.com/Wisdoverse/novelworld/issues/690).
+
 The frontend follows Feature-Sliced Design:
 
 ```text
