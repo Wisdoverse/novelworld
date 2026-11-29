@@ -324,6 +324,8 @@ test('a pending chapter read leaves original prose hidden until the exact arriva
 });
 
 test('arrival and previous-turn links survive a held background world refresh', async ({ page }) => {
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
   await sourceWorld(page);
   await page.goto('/reader/novel-1/1');
   const arrival = page.locator('#latest-world-narrative');
@@ -331,22 +333,23 @@ test('arrival and previous-turn links survive a held background world refresh', 
   await expect(arrival).toBeFocused();
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
-  let started!: () => void;
-  const requested = new Promise<void>(resolve => { started = resolve; });
+  let refreshRequested = false;
   await page.route('**/api/narrative/novel-1/world', async route => {
-    started();
+    refreshRequested = true;
     await held;
     await route.fallback();
   }, { times: 1 });
-  await page.evaluate(() => {
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
-    window.dispatchEvent(new Event('visibilitychange'));
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-    window.dispatchEvent(new Event('visibilitychange'));
-    Reflect.deleteProperty(document, 'visibilityState');
-  });
   try {
-    await requested;
+    // The production QueryClient treats data as fresh for 30 seconds.
+    await page.clock.setFixedTime(now + 31_000);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      window.dispatchEvent(new Event('visibilitychange'));
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      window.dispatchEvent(new Event('visibilitychange'));
+      Reflect.deleteProperty(document, 'visibilityState');
+    });
+    await expect.poll(() => refreshRequested).toBe(true);
     await expect(arrival.getByRole('heading', { name: '新场景 · 第 2 章' })).toBeVisible();
     await expect(arrival).toBeFocused();
     await expect(arrival).not.toContainText('第 2 章的开场正文。');
