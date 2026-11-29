@@ -191,6 +191,7 @@ grep -Fq '"committed":true' <<<"$stream"
 pause
 legacy_history=$("${curl_cmd[@]}" "${auth[@]}" "$api/chat/$character_id/history")
 python3 -c 'import json,sys; value=json.load(sys.stdin); assert value["count"]==2; assert all(m["chapter_context"]==2 for m in value["messages"])' <<<"$legacy_history"
+pause
 history=$("${curl_cmd[@]}" "${auth[@]}" "$api/chat/$character_id/history?expected_chapter=2")
 python3 -c "import json,sys; value=json.load(sys.stdin); assert value['count']==4; assert {(m['role'],m['chapter_context']) for m in value['messages']}=={(role,chapter) for role in ('user','character') for chapter in (1,2)}" <<<"$history"
 
