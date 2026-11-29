@@ -175,12 +175,14 @@ the reader pauses new actions and automatically retries the world read.
 The reader automatically confirms an unresolved key through the read-only
 `GET /narrative/{novel_id}/world/turns/{turn_id}` endpoint. It returns only owned
 status metadata with a five-second deadline and private, no-store caching.
-Durable failure releases the lock only after the fresh world is visible;
-completed turns also require a terminal memory projection and the committed
-revision. Missing records, read errors, active turns, and pending projections
-keep the key. Confirmation never reserves a turn or calls a provider. A separate
-explicit same-key resume preserves recovery for crashed or unreserved actions
-and remains subject to mutation/progress locks.
+While confirmation is pending, the reader shows localized recovery status.
+Durable failure releases the lock only after the fresh world is visible. The
+reader then explains that the action left the world unchanged. Completed turns
+also require a terminal memory projection and the committed revision. Missing
+records, read errors, active turns, and pending projections keep the key.
+Confirmation never reserves a turn or calls a provider. A separate explicit
+same-key resume preserves recovery for crashed or unreserved actions and
+remains subject to mutation/progress locks.
 
 For H4, server-authoritative checks are the ones the runtime can execute:
 identity/ownership, membership of supported targets, death,

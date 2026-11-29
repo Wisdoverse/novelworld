@@ -1,9 +1,8 @@
-import { displayMessage, translate as t, UiMessageError, useLocale, type UiMessage } from '@/shared/lib/i18n';
+import { displayMessage, translate as t, useLocale, type UiMessage } from '@/shared/lib/i18n';
 import { useEffect, useState, type ReactNode } from 'react';
 import { BookOpen, Compass, Dices, GitBranch, History, Users } from 'lucide-react';
 import { isWorldTurnOutcomeUnknown, useSubmitWorldTurn, useWorldTurnConfirmation } from '@/entities/narrative';
 import { WorldActionForm, actionLabels } from '@/features/world-action';
-import { getApiErrorMessage } from '@/shared/api/client';
 import { effectiveWorldContext } from '@/shared/lib/worldSourceContext';
 import { localWorldCharacterIds } from '@/shared/lib/localWorldCharacters';
 import {
@@ -233,12 +232,10 @@ export function WorldDashboard({
       await turn.mutateAsync(request);
       clearPendingRequest(request.idempotencyKey);
     } catch (requestError) {
-      const outcomeUnknown = isWorldTurnOutcomeUnknown(requestError);
-      if (!outcomeUnknown) clearPendingRequest(request.idempotencyKey);
-      setError(requestError instanceof UiMessageError ? requestError.uiMessage
-        : getApiErrorMessage(requestError, '')
-          || (outcomeUnknown && requestError instanceof Error ? requestError.message : undefined)
-          || { key: "World action submission failed" });
+      if (!isWorldTurnOutcomeUnknown(requestError)) {
+        clearPendingRequest(request.idempotencyKey);
+        setError({ key: "The request was explicitly rejected. Update your action using the latest world state and try again." });
+      }
       throw requestError;
     }
   };
@@ -323,9 +320,7 @@ export function WorldDashboard({
         </p>
         {!turn.isPending && (error || pendingRequest) ? (
           <div role="alert" className="mt-4 text-sm text-[#b3261e]">
-            {error ? `${error} ` : ''}{pendingRequest
-              ? pendingReason
-              : t("The request was explicitly rejected. Update your action using the latest world state and try again.")}
+            {pendingRequest ? pendingReason : error}
             {pendingRequest ? (
               <button className="ml-2 underline" disabled={confirmation.isFetching} onClick={() => void confirmation.refetch()}>
                 {t("Check result")}
