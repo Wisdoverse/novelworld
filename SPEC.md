@@ -538,6 +538,10 @@ Provider-backed enrichment runs asynchronously after file acceptance. It MUST:
 7. Start bounded avatar generation for eligible characters (see §5.7) as a non-authoritative
    projection that cannot block readiness.
 
+Before committing a chapter-boundary repair round, the pipeline MUST validate the candidate
+against the full import planning budget. A rejected round MUST preserve the previously committed
+chapters and lore chunks.
+
 On an unrecoverable current-attempt error, the pipeline MUST atomically set the job to `failed` and
 the Novel to `error`, store an actionable public message in `parse_error`, and keep detailed
 provider/internal errors in logs rather than exposing them to readers. Pending or expired

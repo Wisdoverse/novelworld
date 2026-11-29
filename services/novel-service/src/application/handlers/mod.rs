@@ -2350,6 +2350,7 @@ impl NovelCommandHandler {
                 chapter.chapter_number = i32::try_from(index + 1)
                     .map_err(|_| anyhow::anyhow!("chapter number exceeds i32"))?;
             }
+            ensure_import_budget(&repaired)?;
             if !self
                 .novel_repo
                 .replace_import_chapters(claim.novel_id, claim.attempt, &repaired)
