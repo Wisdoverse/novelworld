@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { isAxiosError } from 'axios';
 import { apiClient } from '@/shared/api/client';
 import type { ReadingProgress } from '@/shared/types';
 
@@ -6,11 +7,18 @@ export const readingProgressKeys = {
   detail: (novelId: string) => ['reading-progress', novelId] as const,
 };
 
-export function useReadingProgress(novelId: string) {
+export function useReadingProgress(novelId: string, savedOnly = false) {
   return useQuery({
     queryKey: readingProgressKeys.detail(novelId),
-    queryFn: () => apiClient.get<ReadingProgress>(`/progress/${novelId}`).then((response) => response.data),
+    queryFn: ({ signal }) => savedOnly
+      ? fetchSavedReadingProgress(novelId, signal)
+      : apiClient.get<ReadingProgress>(`/progress/${novelId}`, { signal }).then((response) => response.data),
     enabled: !!novelId,
+    ...(savedOnly && { retry: (count: number, failure: unknown) => {
+      if (!isAxiosError(failure) || count >= 2) return false;
+      const status = failure.response?.status;
+      return status === undefined || status === 429 || status >= 500;
+    } }),
   });
 }
 
@@ -43,6 +51,10 @@ export function useResetReaderIdentity(novelId: string) {
 
 export async function fetchReadingProgress(novelId: string) {
   return (await apiClient.get<ReadingProgress>(`/progress/${novelId}`)).data;
+}
+
+export async function fetchSavedReadingProgress(novelId: string, signal?: AbortSignal) {
+  return (await apiClient.get<ReadingProgress>(`/progress/${novelId}/saved`, { signal, timeout: 5_000 })).data;
 }
 
 export async function advanceReadingProgress(novelId: string, currentChapter: number, expectedCurrentChapter?: number) {

@@ -6,16 +6,17 @@ import { useEffect, type PropsWithChildren } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OpenWorldView, ReadingProgress } from '@/shared/types';
 import { useWorldSourceProgression } from './useWorldSourceProgression';
-import { readPendingWorldSource } from '@/shared/lib/worldSourceStorage';
+import { readPendingWorldSource, storePendingWorldSource } from '@/shared/lib/worldSourceStorage';
 import { worldTurnPendingStorageKey } from '@/shared/lib/worldTurnStorage';
 
-const api = vi.hoisted(() => ({ advance: vi.fn(), progress: vi.fn(), source: vi.fn(), world: vi.fn() }));
+const api = vi.hoisted(() => ({ advance: vi.fn(), progress: vi.fn(), source: vi.fn(), world: vi.fn(), confirm: vi.fn(), savedProgress: vi.fn() }));
 vi.mock('@/entities/reading-progress', () => ({
-  advanceReadingProgress: api.advance, fetchReadingProgress: api.progress,
+  advanceReadingProgress: api.advance, fetchReadingProgress: api.progress, fetchSavedReadingProgress: api.savedProgress,
   readingProgressKeys: { detail: (id: string) => ['reading-progress', id] },
 }));
-vi.mock('@/entities/narrative', () => ({
-  advanceWorldSource: api.source, fetchOpenWorld: api.world,
+vi.mock('@/entities/narrative', async importOriginal => ({
+  ...await importOriginal<typeof import('@/entities/narrative')>(),
+  advanceWorldSource: api.source, fetchOpenWorld: api.world, confirmWorldSource: api.confirm,
   narrativeKeys: { openWorld: (id: string) => ['narrative', id, 'open-world'], worldState: (id: string) => ['narrative', id, 'world-state'] },
 }));
 const progress = { user_id: 'user', novel_id: 'novel', current_chapter: 1, reader_identity_type: 'self' } as ReadingProgress;
@@ -41,25 +42,30 @@ describe('world source authority recovery', () => {
     api.advance.mockResolvedValue({ ...progress, current_chapter: 2 });
     api.source.mockResolvedValue({ operation_id: 'operation', previous_source_chapter: 1, source_chapter: 2, view: expanded });
     api.progress.mockResolvedValue({ ...progress, current_chapter: 2 });
+    api.savedProgress.mockResolvedValue({ ...progress, current_chapter: 2 });
   });
-  it('keeps exact identity and committed metadata when authoritative progress is unavailable', async () => {
-    api.progress
-      .mockResolvedValueOnce(progress)
-      .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValue({ ...progress, current_chapter: 3 });
+  it('keeps committed metadata and retries the current world with read-only confirmation', async () => {
+    api.savedProgress.mockRejectedValueOnce(new Error('offline'));
     const navigate = vi.fn();
     const hook = renderHook(() => useWorldSourceProgression({ novelId: 'novel', progress, routeChapter: 1, navigate }), { wrapper });
     act(() => hook.result.current.start(view));
-    await waitFor(() => expect(hook.result.current.isPending).toBe(false));
+    await waitFor(() => expect(hook.result.current.isConfirming || hook.result.current.isPending).toBe(false));
     expect(hook.result.current.locked).toBe(true);
     expect(navigate).not.toHaveBeenCalled();
     const stored = readPendingWorldSource('user', 'novel');
     expect(stored?.request).toEqual({ expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 });
     expect(stored?.result).toEqual({ operation_id: 'operation', previous_source_chapter: 1, source_chapter: 2 });
-    api.progress.mockResolvedValue({ ...progress, current_chapter: 3 });
+    api.confirm.mockResolvedValue({
+      operation_id: stored?.idempotencyKey, expected_turn_number: 19, previous_source_chapter: 1, source_chapter: 2,
+    });
+    api.world.mockResolvedValue({
+      ...terminalTurn, session: expanded.session,
+      world_state: { user_id: 'user', novel_id: 'novel', updated_at: '2026-11-29T11:00:00Z' },
+    });
+    api.savedProgress.mockResolvedValue({ ...progress, current_chapter: 3 });
     await act(async () => hook.result.current.recover());
-    expect(api.source.mock.calls[1]).toEqual(api.source.mock.calls[0]);
-    expect(api.advance.mock.calls[1]).toEqual(['novel', 2, 3]);
+    expect(api.source).toHaveBeenCalledOnce();
+    expect(api.advance).toHaveBeenCalledOnce();
     expect(navigate).toHaveBeenCalledWith('/reader/novel/3#latest-world-narrative');
   });
   it('refreshes authoritative turn recovery after busy without discarding the source request', async () => {
@@ -77,12 +83,12 @@ describe('world source authority recovery', () => {
   });
 
   it('stops before source admission when the fresh progress snapshot shows an other-tab rewind', async () => {
-    api.progress.mockResolvedValue({ ...progress, current_chapter: 1 });
+    api.savedProgress.mockResolvedValue({ ...progress, current_chapter: 1 });
     const cached = { ...progress, current_chapter: 2 };
     const hook = renderHook(() => useWorldSourceProgression({ novelId: 'novel', progress: cached, routeChapter: 2, navigate: vi.fn() }), { wrapper });
     act(() => hook.result.current.advanceIfReady(terminalTurn, 5));
     await waitFor(() => expect(hook.result.current.isPending).toBe(false));
-    expect(api.progress).toHaveBeenCalledWith('novel');
+    expect(api.savedProgress).toHaveBeenCalledWith('novel');
     expect(api.advance).not.toHaveBeenCalled();
     expect(api.source).not.toHaveBeenCalled();
     expect(readPendingWorldSource('user', 'novel')?.terminal).toBe(true);
@@ -90,7 +96,7 @@ describe('world source authority recovery', () => {
   });
 
   it('switches a saved local source error without repeating the operation or changing its key', async () => {
-    api.progress.mockResolvedValue({ ...progress, current_chapter: 1 });
+    api.savedProgress.mockResolvedValue({ ...progress, current_chapter: 1 });
     const hook = renderHook(() => useWorldSourceProgression({ novelId: 'novel', progress: { ...progress, current_chapter: 2 }, routeChapter: 2, navigate: vi.fn() }), { wrapper });
     act(() => hook.result.current.advanceIfReady(terminalTurn, 5));
     await waitFor(() => expect(hook.result.current.isPending).toBe(false));
@@ -100,7 +106,7 @@ describe('world source authority recovery', () => {
     expect(hook.result.current.error).toContain('Automatic continuation paused');
     expect(readPendingWorldSource('user', 'novel')).toEqual(saved);
     expect(hook.result.current.locked).toBe(true);
-    expect(api.progress).toHaveBeenCalledOnce();
+    expect(api.savedProgress).toHaveBeenCalledOnce();
     expect(api.advance).not.toHaveBeenCalled();
     expect(api.source).not.toHaveBeenCalled();
   });
@@ -120,7 +126,7 @@ describe('world source authority recovery', () => {
 
   it('stops before source admission when fresh progress has switched to a character identity', async () => {
     const characterProgress = { ...progress, reader_identity_type: 'character' as const, reader_character_id: 'character' };
-    api.progress.mockResolvedValue(characterProgress);
+    api.savedProgress.mockResolvedValue(characterProgress);
     const navigate = vi.fn();
     const hook = renderHook(({ current }) => useWorldSourceProgression({ novelId: 'novel', progress: current, routeChapter: 1, navigate }), { wrapper, initialProps: { current: progress } });
     act(() => hook.result.current.advanceIfReady(terminalTurn, 5));
@@ -137,7 +143,7 @@ describe('world source authority recovery', () => {
 
   it('keeps the unsent lock until a character rewind route has actually synchronized', async () => {
     const characterProgress = { ...progress, reader_identity_type: 'character' as const, reader_character_id: 'character' };
-    api.progress.mockResolvedValue(characterProgress);
+    api.savedProgress.mockResolvedValue(characterProgress);
     const navigate = vi.fn();
     const hook = renderHook(({ current, route }) => useWorldSourceProgression({ novelId: 'novel', progress: current, routeChapter: route, navigate }), {
       wrapper, initialProps: { current: { ...progress, current_chapter: 3 }, route: 3 },
@@ -192,7 +198,7 @@ describe('world source authority recovery', () => {
   it('wakes a cached book after the previous flight ends and keeps the previous book recoverable', async () => {
     const unlock = deferred();
     api.advance.mockReturnValueOnce(unlock.promise);
-    api.progress.mockImplementation(async (id: string) => ({ ...progress, novel_id: id, current_chapter: 2 }));
+    api.savedProgress.mockImplementation(async (id: string) => ({ ...progress, novel_id: id, current_chapter: 2 }));
     api.source.mockImplementation(async (id: string) => ({ operation_id: id, previous_source_chapter: 1, source_chapter: 2,
       view: { ...expanded, player: { ...terminalTurn.player, novel_id: id } },
     }));
@@ -214,6 +220,7 @@ describe('world source authority recovery', () => {
     await waitFor(() => expect(hook.result.current.isPending).toBe(false));
     hook.rerender({ id: 'novel' });
     expect(hook.result.current.locked).toBe(true);
+    await waitFor(() => expect(hook.result.current.isConfirming).toBe(false));
     expect(hook.result.current.isPending).toBe(false);
     await act(async () => hook.result.current.recover());
     expect(api.source.mock.calls[1]).toEqual(['novel', original?.request, original?.idempotencyKey]);
@@ -260,7 +267,8 @@ describe('world source authority recovery', () => {
     await waitFor(() => expect(api.source).toHaveBeenCalledOnce());
     hook.unmount(); client.clear();
     await act(async () => commit.resolve({ operation_id: 'operation', previous_source_chapter: 1, source_chapter: 2, view: expanded }));
-    expect(api.progress).toHaveBeenCalledOnce(); // pre-admission read only; no post-commit cache refill after unmount.
+    expect(api.progress).toHaveBeenCalledOnce();
+    expect(api.savedProgress).not.toHaveBeenCalled();
     expect(client.getQueryData(['narrative', 'novel', 'open-world'])).toBeUndefined();
   });
 });
@@ -272,6 +280,7 @@ describe('automatic world source progression', () => {
     api.advance.mockResolvedValue({ ...progress, current_chapter: 2 });
     api.source.mockResolvedValue({ operation_id: 'operation', previous_source_chapter: 1, source_chapter: 2, view: expanded });
     api.progress.mockResolvedValue({ ...progress, current_chapter: 2 });
+    api.savedProgress.mockResolvedValue({ ...progress, current_chapter: 2 });
   });
 
   it('admits once for the current terminal turn and does not repeat it after expansion or remount', async () => {
@@ -300,7 +309,7 @@ describe('automatic world source progression', () => {
       journal: [{ ...terminalTurn.journal[0], turn_number: 20, expected_source_chapter: 2 }],
     } as OpenWorldView;
     api.advance.mockResolvedValue({ ...progress, current_chapter: 3 });
-    api.progress.mockResolvedValue({ ...progress, current_chapter: 3 });
+    api.savedProgress.mockResolvedValue({ ...progress, current_chapter: 3 });
     api.source.mockResolvedValue({ operation_id: 'operation', previous_source_chapter: 2, source_chapter: 3,
       view: { ...next, session: { ...next.session, source_context: { ...next.session.source_context, unlocked_through_chapter: 3 } } } });
     act(() => hook.result.current.advanceIfReady(next, 5));
@@ -341,6 +350,111 @@ describe('automatic world source progression', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(api.advance, reason).not.toHaveBeenCalled();
     expect(api.source, reason).not.toHaveBeenCalled();
+  });
+
+  it('keeps a legacy pending key despite an unconfirmed stored result', async () => {
+    const idempotencyKey = 'a733c562-44d3-4ae0-83b8-33a28c7be35a';
+    const operation = {
+      idempotencyKey,
+      request: { expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 },
+      result: { operation_id: idempotencyKey, previous_source_chapter: 1, source_chapter: 2 },
+      synchronizedChapter: 2,
+    };
+    storePendingWorldSource('user', 'novel', operation);
+    const navigate = vi.fn();
+    api.confirm.mockRejectedValue({ isAxiosError: true, response: { status: 404 } });
+    const hook = renderHook(() => useWorldSourceProgression({
+      novelId: 'novel', progress: { ...progress, current_chapter: 2 }, routeChapter: 2, navigate,
+    }), { wrapper });
+    await waitFor(() => expect(api.confirm).toHaveBeenCalledWith('novel', idempotencyKey, expect.any(AbortSignal)));
+    expect(hook.result.current.locked).toBe(true);
+    expect(readPendingWorldSource('user', 'novel')).toEqual(operation);
+    expect(api.world).not.toHaveBeenCalled();
+    expect(api.advance).not.toHaveBeenCalled();
+    expect(api.source).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it.each(['old principal', 'other book', 'older source'])('keeps the key if the current-world response has %s', async mismatch => {
+    const idempotencyKey = 'a733c562-44d3-4ae0-83b8-33a28c7be35a';
+    storePendingWorldSource('user', 'novel', {
+      idempotencyKey,
+      request: { expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 },
+    });
+    api.confirm.mockResolvedValue({
+      operation_id: idempotencyKey, expected_turn_number: 19, previous_source_chapter: 1, source_chapter: 2,
+    });
+    api.world.mockResolvedValue({
+      ...terminalTurn,
+      session: mismatch === 'older source' ? view.session : expanded.session,
+      player: { ...terminalTurn.player, user_id: mismatch === 'old principal' ? 'old-user' : 'user' },
+      world_state: { user_id: 'user', novel_id: mismatch === 'other book' ? 'other-novel' : 'novel' },
+    });
+    const navigate = vi.fn();
+    const hook = renderHook(() => useWorldSourceProgression({ novelId: 'novel', progress, routeChapter: 1, navigate }), { wrapper });
+    await waitFor(() => expect(hook.result.current.isConfirming).toBe(false));
+    expect(api.world).toHaveBeenCalledOnce();
+    expect(hook.result.current.locked).toBe(true);
+    expect(readPendingWorldSource('user', 'novel')?.idempotencyKey).toBe(idempotencyKey);
+    expect(client.getQueryData(['narrative', 'novel', 'open-world'])).toBeUndefined();
+    expect(api.advance).not.toHaveBeenCalled();
+    expect(api.source).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('keeps a neutral entry locked when saved progress rewinds during confirmation', async () => {
+    const idempotencyKey = 'a733c562-44d3-4ae0-83b8-33a28c7be35a';
+    storePendingWorldSource('user', 'novel', {
+      idempotencyKey,
+      request: { expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 },
+    });
+    api.confirm.mockResolvedValue({
+      operation_id: idempotencyKey, expected_turn_number: 19, previous_source_chapter: 1, source_chapter: 2,
+    });
+    api.world.mockResolvedValue({
+      ...terminalTurn, session: expanded.session,
+      world_state: { user_id: 'user', novel_id: 'novel', updated_at: '2026-11-29T11:00:00Z' },
+    });
+    const navigate = vi.fn();
+    const hook = renderHook(() => useWorldSourceProgression({
+      novelId: 'novel', progress: { ...progress, current_chapter: 3 }, neutralEntry: true, navigate,
+    }), { wrapper });
+    await waitFor(() => expect(hook.result.current.isConfirming).toBe(false));
+    expect(api.savedProgress).toHaveBeenCalledWith('novel', expect.any(AbortSignal));
+    expect(hook.result.current.locked).toBe(true);
+    expect(hook.result.current.pending?.idempotencyKey).toBe(idempotencyKey);
+    expect(api.advance).not.toHaveBeenCalled();
+    expect(api.source).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('cancels a stale bootstrap read before releasing the source lock', async () => {
+    const idempotencyKey = 'a733c562-44d3-4ae0-83b8-33a28c7be35a';
+    storePendingWorldSource('user', 'novel', {
+      idempotencyKey,
+      request: { expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 },
+    });
+    api.confirm.mockResolvedValue({
+      operation_id: idempotencyKey, expected_turn_number: 19, previous_source_chapter: 1, source_chapter: 2,
+    });
+    api.world.mockResolvedValue({
+      ...terminalTurn, session: expanded.session,
+      world_state: { user_id: 'user', novel_id: 'novel', updated_at: '2026-11-29T11:00:00Z' },
+    });
+    const newest = { ...progress, current_chapter: 3, last_read_at: '2026-11-29T11:00:00Z' };
+    api.savedProgress.mockResolvedValue(newest);
+    const stale = deferred();
+    const progressKey = ['reading-progress', 'novel'];
+    client.setQueryData(progressKey, progress);
+    const staleRead = client.fetchQuery({ queryKey: progressKey, queryFn: () => stale.promise }).catch(() => undefined);
+    const navigate = vi.fn();
+    renderHook(() => useWorldSourceProgression({ novelId: 'novel', progress, routeChapter: 1, navigate }), { wrapper });
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/reader/novel/3#latest-world-narrative'));
+    stale.resolve(progress);
+    await staleRead;
+    expect(client.getQueryData(progressKey)).toEqual(newest);
+    expect(api.advance).not.toHaveBeenCalled();
+    expect(api.source).not.toHaveBeenCalled();
   });
 
   it('uses the immutable entry source for legacy turns without chaining after extension', async () => {

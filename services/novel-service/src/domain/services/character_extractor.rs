@@ -803,8 +803,16 @@ fn first_chapter_containing(
 }
 
 pub(crate) fn text_contains_name(text: &str, name: &str, known_names: &HashSet<&str>) -> bool {
+    source_name_offset(text, name, known_names).is_some()
+}
+
+pub(crate) fn source_name_offset(
+    text: &str,
+    name: &str,
+    known_names: &HashSet<&str>,
+) -> Option<usize> {
     if name.is_empty() {
-        return false;
+        return None;
     }
     let ascii = name.is_ascii();
     // A single non-ASCII scalar has no reliable lexical boundary. Treating it
@@ -812,7 +820,7 @@ pub(crate) fn text_contains_name(text: &str, name: &str, known_names: &HashSet<&
     // word `平安`. Keep the pre-completion proof fail-closed;
     // the complete-novel projection can still publish the canonical record.
     if !ascii && name.chars().count() < 2 {
-        return false;
+        return None;
     }
     let text = if ascii {
         Cow::Owned(text.to_ascii_lowercase())
@@ -835,7 +843,7 @@ pub(crate) fn text_contains_name(text: &str, name: &str, known_names: &HashSet<&
         })
         .collect::<Vec<_>>();
 
-    text.match_indices(name.as_ref()).any(|(start, _)| {
+    text.match_indices(name.as_ref()).find_map(|(start, _)| {
         let end = start + name.len();
         if known_names
             .iter()
@@ -846,15 +854,16 @@ pub(crate) fn text_contains_name(text: &str, name: &str, known_names: &HashSet<&
                 })
             })
         {
-            return false;
+            return None;
         }
         if !ascii {
-            return true;
+            return Some(start);
         }
         let before = text[..start].chars().next_back();
         let after = text[end..].chars().next();
-        !before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            && !after.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        (!before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && !after.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+        .then_some(start)
     })
 }
 

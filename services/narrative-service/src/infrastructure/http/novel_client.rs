@@ -51,14 +51,19 @@ impl NovelServiceClient {
         &self,
         novel_id: Uuid,
         user_id: Uuid,
-    ) -> Result<ReadingProgressSnapshot> {
+        saved_only: bool,
+    ) -> Result<Option<ReadingProgressSnapshot>> {
+        let suffix = if saved_only { "/saved" } else { "" };
         let response = self
             .client
-            .get(format!("{}/progress/{}", self.base_url, novel_id))
+            .get(format!("{}/progress/{}{}", self.base_url, novel_id, suffix))
             .with_trace_context()
             .header("X-User-Id", user_id.to_string())
             .send()
             .await?;
+        if saved_only && response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !response.status().is_success() {
             return Err(anyhow!("Novel service returned {}", response.status()));
         }
@@ -66,7 +71,7 @@ impl NovelServiceClient {
             .json::<ReadingProgressResponse>()
             .await
             .map_err(anyhow::Error::from)?;
-        validate_reading_progress(progress, novel_id, user_id)
+        validate_reading_progress(progress, novel_id, user_id).map(Some)
     }
 }
 
@@ -262,7 +267,7 @@ impl ChapterReadRepository for NovelServiceClient {
 
     async fn get_current_chapter(&self, novel_id: Uuid, user_id: Uuid) -> Result<i32> {
         Ok(self
-            .reading_progress(novel_id, user_id)
+            .get_reading_progress(novel_id, user_id)
             .await?
             .current_chapter)
     }
@@ -272,7 +277,17 @@ impl ChapterReadRepository for NovelServiceClient {
         novel_id: Uuid,
         user_id: Uuid,
     ) -> Result<ReadingProgressSnapshot> {
-        self.reading_progress(novel_id, user_id).await
+        self.reading_progress(novel_id, user_id, false)
+            .await?
+            .ok_or_else(|| anyhow!("Novel service returned no reading progress"))
+    }
+
+    async fn get_saved_reading_progress(
+        &self,
+        novel_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<ReadingProgressSnapshot>> {
+        self.reading_progress(novel_id, user_id, true).await
     }
 
     async fn get_player_entry_context(
@@ -325,7 +340,7 @@ impl ChapterReadRepository for NovelServiceClient {
 
     async fn reader_identity_is_self(&self, novel_id: Uuid, user_id: Uuid) -> Result<bool> {
         Ok(self
-            .reading_progress(novel_id, user_id)
+            .get_reading_progress(novel_id, user_id)
             .await?
             .reader_identity_is_self)
     }

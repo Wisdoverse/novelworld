@@ -538,6 +538,10 @@ Provider-backed enrichment runs asynchronously after file acceptance. It MUST:
 7. Start bounded avatar generation for eligible characters (see §5.7) as a non-authoritative
    projection that cannot block readiness.
 
+Before committing a chapter-boundary repair round, the pipeline MUST validate the candidate
+against the full import planning budget. A rejected round MUST preserve the previously committed
+chapters and lore chunks.
+
 On an unrecoverable current-attempt error, the pipeline MUST atomically set the job to `failed` and
 the Novel to `error`, store an actionable public message in `parse_error`, and keep detailed
 provider/internal errors in logs rather than exposing them to readers. Pending or expired
@@ -694,8 +698,15 @@ qualification:
 
 ### 6.1 Agent Identity
 
-Each character agent derives its identity from the Character entity. The agent system prompt MUST
-include:
+Novel owns character identity and the saved reading boundary. Before the final
+chapter of a Ready novel, a reader using the self identity MAY chat with a
+character whose canonical name occurs in the recorded first-appearance chapter.
+Novel MUST verify the name in that chapter and recheck the reader's boundary.
+Agent MUST use a bounded literal excerpt with its chapter number. It MUST quote
+the excerpt as data and exclude whole-book character fields and the world
+summary. A missing or mismatched source MUST prevent model dispatch.
+
+At exact full-book progress, the character prompt MUST include these fields:
 
 - The character's `name` and `aliases`.
 - The character's `role` in the story.
@@ -848,8 +859,14 @@ Steps:
 
 ### 6.4 Prompt Construction
 
-Before invoking the LLM for a conversation turn, the Agent Service MUST construct the prompt as
-follows:
+For a chapter-excerpt turn, Agent MUST scope committed chat history to the
+reader, novel, character, identity and saved chapter. It MUST use only the
+authorized character name, source excerpt, reading context, visible recent
+transcript and reader message. The Narrative revision still fences the turn.
+Before model dispatch and before committing the response, Agent MUST verify
+the chapter and identity with Novel.
+
+For a full-book conversation turn, Agent MUST construct the prompt as follows:
 
 1. **System prompt**: character identity block (§6.1).
 2. **Memory data blocks**: in `self` mode, bounded JSON explicitly labeled as
@@ -964,6 +981,13 @@ generation without claiming cross-service linearizability. A completed key
 with a qualified revision is replayed without another LLM call. An active key
 returns `409 turn_in_progress` with `Retry-After`; a failed or expired attempt
 may be reclaimed with a higher fencing attempt and a refreshed revision.
+
+For a chapter-excerpt turn or a request with a reading precondition, Agent
+MUST buffer provider text until the messages commit and the final reading
+check succeeds. An observed rewind or identity change MUST prevent disclosure of a
+response outside the new boundary. The same request can replay a completed
+response at a later visible chapter under the same identity. An unfinished
+request MUST NOT switch its source mode or use a later chapter to regenerate.
 
 Redis and memory-compression updates are derived, best-effort projections after
 the PostgreSQL commit. Prompt history MUST be read from committed PostgreSQL
@@ -1199,6 +1223,19 @@ their original fingerprint and exact-result replay. Source-operation replay
 MUST retain original metadata and return a freshly guarded current view, never
 restore a historical world. A postcommit progress rewind MUST return a
 content-free unknown outcome and retain the original retry key.
+
+`GET /narrative/{novel_id}/world/source/{operation_id}` MUST only read the
+committed receipt for this user, novel and key. The response MUST contain only
+`operation_id`, `expected_turn_number`, `previous_source_chapter` and
+`source_chapter`. The current self identity and saved progress MUST permit
+reading the admitted chapter. A missing or foreign key MUST return 404.
+After response loss or reload, the reader MUST use bounded read-only checks
+to confirm the saved command. Before navigation it MUST match the receipt,
+refresh the visible world and read the saved progress. For a readable novel,
+`GET /progress/{novel_id}/saved` MUST return 404 if no saved row exists.
+This endpoint MUST preserve normal identity and chapter validation. It MUST NOT
+initialize progress. Automatic confirmation MUST NOT submit the command again
+or write progress.
 
 The browser MUST persist a bounded user/novel-scoped source command and key
 before either owner's write. It MUST suppress automatic absolute progress
@@ -1760,6 +1797,8 @@ and exact-full chat boundary remain unchanged. See
 | GET | `/api/narrative/:novelId/world-state` | Narrative | JWT | Reader's world state |
 | GET | `/api/narrative/:novelId/world` | Narrative | JWT | Read the current open-world session |
 | POST | `/api/narrative/:novelId/world` | Narrative | JWT | Start the open-world session |
+| POST | `/api/narrative/:novelId/world/source` | Narrative | JWT | Admit the next source chapter with an idempotency key |
+| GET | `/api/narrative/:novelId/world/source/:operationId` | Narrative | JWT | Read the original chapter admission receipt |
 | POST | `/api/narrative/:novelId/world/turns` | Narrative | JWT | Commit an idempotent player action |
 | POST | `/api/narrative/:novelId/world/action-suggestion` | Narrative | JWT | Optional non-authoritative action-type hint for an owned, source-visible open world |
 
@@ -1767,7 +1806,8 @@ and exact-full chat boundary remain unchanged. See
 
 | Method | Path | Service | Auth | Description |
 |---|---|---|---|---|
-| GET | `/api/progress/:novelId` | Novel | JWT | Reading progress |
+| GET | `/api/progress/:novelId` | Novel | JWT | Read or initialize reading progress |
+| GET | `/api/progress/:novelId/saved` | Novel | JWT | Read existing progress without creating a row |
 | PUT | `/api/progress/:novelId` | Novel | JWT | Update chapter position |
 | PUT | `/api/progress/:novelId/identity` | Novel | JWT | Set reader identity |
 
@@ -2191,7 +2231,18 @@ the new protocol: once a named v2 event is observed, a structured commit
 acknowledgement is required.
 
 The Agent Service MUST derive the user, current chapter, and reader identity from authenticated
-server-side state. Browser-supplied context is never authoritative. Requests containing the retired
+server-side state. The browser MUST send `expected_chapter` on chat sends
+and history reads. At that chapter, an absent `expected_reader_character_id`
+means self. An adopted identity MUST supply its UUID. Agent MUST compare
+these values with Novel before it accepts a turn or returns history. A stale
+view of a readable character MUST receive `409 reading_context_changed` if
+the stream has not started. A character outside the saved boundary returns
+404. A reading change detected after streaming starts MUST end a guarded
+stream with a `reading_context_changed` error event and no reply text.
+Clients that omit both fields can read their original visible transcript
+and send at full-book progress. Sending or replaying a chapter-excerpt turn
+requires the reading precondition.
+Requests containing the retired
 body `user_id` marker MUST fail before LLM invocation with HTTP 426 and error code
 `client_upgrade_required`; the client must refresh before retrying.
 

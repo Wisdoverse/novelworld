@@ -17,6 +17,8 @@ vi.mock('@/shared/api/client', () => ({
 import { chatSessionKey, useChatStore } from './useChatStore';
 
 const SELF_SESSION = chatSessionKey('character', 'self');
+const CHARACTER_A_ID = '10000000-0000-4000-8000-000000000001';
+const CHARACTER_B_ID = '10000000-0000-4000-8000-000000000002';
 
 function send(message = 'private', readerIdentityScope = 'self') {
   return useChatStore.getState().sendMessage({
@@ -93,6 +95,43 @@ describe('chat turn isolation', () => {
     expect(useChatStore.getState().activeTurnId[SELF_SESSION]).toBe(first.turnId);
   });
 
+  it('binds sends to the exact chapter and adopted UUID, omitting that id for self', () => {
+    send('self-bound');
+    expect(streams[0].payload).toEqual({
+      novel_id: 'novel',
+      message: 'self-bound',
+      reader_identity: undefined,
+      current_chapter: 1,
+      expected_chapter: 1,
+    });
+
+    send('character-bound', `character:${CHARACTER_A_ID}`);
+    expect(streams[1].payload).toMatchObject({
+      expected_chapter: 1,
+      expected_reader_character_id: CHARACTER_A_ID,
+    });
+    expect(send('invalid-id', 'character:not-a-uuid')).toBe(false);
+    expect(streams).toHaveLength(2);
+  });
+
+  it('does not retry a changed reading context and clears it only after refresh', () => {
+    send('stale-context');
+    const stale = streams[0];
+    stale.onError({ code: 'reading_context_changed', message: 'HTTP 409' });
+
+    useChatStore.getState().retryMessage(SELF_SESSION);
+    expect(streams).toHaveLength(1);
+    expect(useChatStore.getState().failedTurn[SELF_SESSION]?.turnId).toBe(stale.turnId);
+
+    useChatStore.getState().discardFailedTurn(SELF_SESSION, 'other-turn');
+    expect(useChatStore.getState().failedTurn[SELF_SESSION]?.turnId).toBe(stale.turnId);
+    useChatStore.getState().discardFailedTurn(SELF_SESSION, stale.turnId);
+    expect(useChatStore.getState().failedTurn[SELF_SESSION]).toBeUndefined();
+    expect(useChatStore.getState().messages[SELF_SESSION]).toEqual([]);
+    expect(send('new-context')).toBe(true);
+    expect(streams).toHaveLength(2);
+  });
+
   it('keeps a cancelled turn retryable and ignores its late callbacks', () => {
     send();
     const stream = streams[0];
@@ -122,11 +161,13 @@ describe('chat turn isolation', () => {
   });
 
   it('isolates self and character identities while retaining the same character identity session', () => {
-    const characterASession = chatSessionKey('character', 'character:a');
-    const characterBSession = chatSessionKey('character', 'character:b');
+    const characterAScope = `character:${CHARACTER_A_ID}`;
+    const characterBScope = `character:${CHARACTER_B_ID}`;
+    const characterASession = chatSessionKey('character', characterAScope);
+    const characterBSession = chatSessionKey('character', characterBScope);
 
     send('self-only');
-    send('character-a-only', 'character:a');
+    send('character-a-only', characterAScope);
 
     expect(useChatStore.getState().messages[SELF_SESSION].map(item => item.content))
       .toEqual(['self-only']);
@@ -141,7 +182,7 @@ describe('chat turn isolation', () => {
       replayed: false,
       legacy: false,
     });
-    send('same-character', 'character:a');
+    send('same-character', characterAScope);
 
     expect(useChatStore.getState().messages[characterASession].map(item => item.content))
       .toEqual(['character-a-only', 'reply', 'same-character']);

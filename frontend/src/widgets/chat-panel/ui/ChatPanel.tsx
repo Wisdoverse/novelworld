@@ -1,20 +1,24 @@
 import { displayMessage, translate as t, useLocale } from '@/shared/lib/i18n';
-import React, { useState, useRef, useEffect, useLayoutEffect, useId } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useId, useCallback } from 'react';
 import { motion } from 'framer-motion';
 import { Send, X, Minimize2, Maximize2, Brain } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import {
   chatSessionKey,
+  chatViewNeedsRefresh,
   useChatHistory,
   useChatStore,
 } from '@/features/character-chat';
 import type { Character, ChatMessage } from '@/shared/types';
 import { useReducedMotionPreference } from '@/shared/lib/reducedMotion';
+import { getApiErrorCode } from '@/shared/api/client';
+import { readerCharacterIdFromScope } from '@/shared/lib/readerIdentityScope';
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const SAFE_MARKDOWN_COMPONENTS: Components = {
   img: ({ alt }) => <span>{alt}</span>,
 };
+type ReadingContextRecovery = 'progress' | 'progress_failed' | 'history' | 'history_failed';
 
 export function ChatMarkdown({ children }: { children: string }) {
   useLocale();
@@ -28,7 +32,13 @@ export function mergeVisibleChatMessages(
 ) {
   const seen = new Set<string>();
   return [...history, ...session].filter(message => {
-    if (message.chapter_context != null && message.chapter_context > currentChapter) return false;
+    const chapterContext = message.chapter_context;
+    if (
+      typeof chapterContext !== 'number'
+      || !Number.isSafeInteger(chapterContext)
+      || chapterContext < 1
+      || chapterContext > currentChapter
+    ) return false;
     const key = message.turn_id ? `${message.turn_id}:${message.role}` : message.id;
     if (seen.has(key)) return false;
     seen.add(key);
@@ -43,6 +53,9 @@ interface ChatPanelProps {
   readerIdentity?: string;
   readerIdentityScope: string;
   canChat: boolean;
+  canReadHistory?: boolean;
+  chatUnavailableReason?: 'read_more' | 'self_mode';
+  onRefreshReadingContext?: () => Promise<'changed' | 'unchanged' | false>;
   isOpen: boolean;
   returnFocusRef?: React.RefObject<HTMLElement | null>;
   onClose: () => void;
@@ -55,6 +68,9 @@ export function ChatPanel({
   readerIdentity,
   readerIdentityScope,
   canChat,
+  canReadHistory = canChat,
+  chatUnavailableReason,
+  onRefreshReadingContext,
   isOpen,
   returnFocusRef,
   onClose,
@@ -62,6 +78,8 @@ export function ChatPanel({
   useLocale();
   const [input, setInput] = useState('');
   const [isMinimized, setIsMinimized] = useState(false);
+  const [contextRecovery, setContextRecovery] = useState<ReadingContextRecovery | null>(null);
+  const startedContextRecovery = useRef(false);
   const messagesRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -76,37 +94,86 @@ export function ChatPanel({
   const isCharacterStreaming = useChatStore(state => state.isStreaming[sessionKey]) || false;
   const activeTurn = useChatStore(state => state.activeTurn[sessionKey]);
   const failedTurn = useChatStore(state => state.failedTurn[sessionKey]);
+  const activeTurnIdRef = useRef(activeTurn?.turnId);
+  activeTurnIdRef.current = activeTurn?.turnId;
   const sendMessage = useChatStore(state => state.sendMessage);
   const retryMessage = useChatStore(state => state.retryMessage);
   const cancelMessage = useChatStore(state => state.cancelMessage);
+  const discardFailedTurn = useChatStore(state => state.discardFailedTurn);
   const characterMatchesNovel = character.novel_id === novelId;
+  const viewReaderCharacterId = readerCharacterIdFromScope(readerIdentityScope);
+  const activeTurnMatchesView = activeTurn?.payload.novel_id === novelId
+    && (activeTurn.payload.expected_chapter ?? activeTurn.payload.current_chapter) === currentChapter
+    && activeTurn.payload.expected_reader_character_id === viewReaderCharacterId;
+  const visibleFailedTurn = failedTurn?.payload.novel_id === novelId
+    && (failedTurn.payload.expected_chapter ?? failedTurn.payload.current_chapter) === currentChapter
+    && failedTurn.payload.expected_reader_character_id === viewReaderCharacterId
+    ? failedTurn
+    : undefined;
+  const failedContextTurnId = visibleFailedTurn && chatViewNeedsRefresh(visibleFailedTurn.error.code)
+    ? visibleFailedTurn.turnId
+    : undefined;
   const history = useChatHistory(
     character.id,
     currentChapter,
     readerIdentityScope,
-    isOpen && canChat && characterMatchesNovel,
+    isOpen && canReadHistory && characterMatchesNovel && !contextRecovery && !failedContextTurnId,
   );
-  const activeTurnMatchesView = activeTurn?.payload.novel_id === novelId
-    && activeTurn.payload.current_chapter === currentChapter;
-  const isCurrentlyStreaming = isCharacterStreaming && activeTurnMatchesView;
+  const historyContextChanged = chatViewNeedsRefresh(getApiErrorCode(history.error));
+  const hasContextConflict = Boolean(failedContextTurnId || historyContextChanged);
+  const contextBlocked = hasContextConflict || contextRecovery !== null;
+  const isCurrentlyStreaming = isCharacterStreaming && activeTurnMatchesView && canReadHistory && !contextBlocked;
   const currentStreamText = isCurrentlyStreaming ? rawStreamText : '';
-  const visibleFailedTurn = failedTurn?.payload.novel_id === novelId
-    && failedTurn.payload.current_chapter === currentChapter
-    ? failedTurn
-    : undefined;
   const hasUnresolvedTurn = activeTurn !== undefined || failedTurn !== undefined;
-  const charMessages = characterMatchesNovel
+  const charMessages = characterMatchesNovel && canReadHistory && !contextBlocked
     ? mergeVisibleChatMessages(
       history.data ?? EMPTY_MESSAGES,
       sessionMessages,
       currentChapter,
     )
     : EMPTY_MESSAGES;
-  const historyReady = !history.isLoading && !history.isError;
+  const historyReady = canReadHistory && !contextBlocked && !history.isLoading && !history.isError;
   const uncommittedTurnId = activeTurn?.turnId ?? failedTurn?.turnId;
   const pendingUserMessage = charMessages.find(message => (
     uncommittedTurnId && message.turn_id === uncommittedTurnId && message.role === 'user'
   ));
+
+  const recoverHistory = useCallback(async () => {
+    setContextRecovery('history');
+    let failure: unknown;
+    try {
+      const refreshed = await history.refetch();
+      if (refreshed.isSuccess) {
+        if (failedContextTurnId) discardFailedTurn(sessionKey, failedContextTurnId);
+        setContextRecovery(null);
+        return;
+      }
+      failure = refreshed.error;
+    } catch (error) {
+      failure = error;
+    }
+    setContextRecovery(chatViewNeedsRefresh(getApiErrorCode(failure))
+      ? 'progress_failed' : 'history_failed');
+  }, [discardFailedTurn, failedContextTurnId, history.refetch, sessionKey]);
+
+  const recoverReadingContext = useCallback(async () => {
+    if (!onRefreshReadingContext) return;
+    setContextRecovery('progress');
+    try {
+      const result = await onRefreshReadingContext();
+      if (result === 'unchanged') {
+        await recoverHistory();
+        return;
+      }
+      if (result === 'changed') {
+        if (failedContextTurnId) discardFailedTurn(sessionKey, failedContextTurnId);
+        return;
+      }
+    } catch {
+      // A rejected read leaves the previous view locked.
+    }
+    setContextRecovery('progress_failed');
+  }, [discardFailedTurn, failedContextTurnId, onRefreshReadingContext, recoverHistory, sessionKey]);
 
   useEffect(() => {
     const messages = messagesRef.current;
@@ -136,10 +203,21 @@ export function ChatPanel({
   }, [isOpen, onClose]);
 
   useEffect(() => {
-    if (activeTurn && !activeTurnMatchesView) {
+    if (activeTurn && (!activeTurnMatchesView || !canReadHistory)) {
       cancelMessage(sessionKey, activeTurn.turnId);
     }
-  }, [activeTurn, activeTurnMatchesView, cancelMessage, sessionKey]);
+  }, [activeTurn, activeTurnMatchesView, canReadHistory, cancelMessage, sessionKey]);
+
+  useEffect(() => {
+    if (!contextBlocked) startedContextRecovery.current = false;
+    if (!isOpen || !hasContextConflict || startedContextRecovery.current || !onRefreshReadingContext) return;
+    startedContextRecovery.current = true;
+    void recoverReadingContext();
+  }, [contextBlocked, hasContextConflict, isOpen, onRefreshReadingContext, recoverReadingContext]);
+
+  useEffect(() => () => {
+    if (activeTurnIdRef.current) cancelMessage(sessionKey, activeTurnIdRef.current);
+  }, [cancelMessage, sessionKey]);
 
   const handleSend = () => {
     if (!canChat || !historyReady || !input.trim() || isCurrentlyStreaming || hasUnresolvedTurn) return;
@@ -269,12 +347,32 @@ export function ChatPanel({
                   className="flex-1 overflow-y-auto p-4 space-y-4"
                   style={{ minHeight: 0 }}
                 >
-                  {history.isLoading ? (
+                  {!contextBlocked && canReadHistory && history.isLoading ? (
                     <p role="status" className="py-8 text-center text-sm text-[#5f6368]">
                       {t("Restoring chat history…")}
                     </p>
                   ) : null}
-                  {history.isError ? (
+                  {contextBlocked ? (
+                    <div role="alert" className="py-8 text-center text-sm text-[#b3261e]">
+                      <p>{contextRecovery === 'progress_failed'
+                        ? t("Reading progress could not be refreshed. Try again.")
+                        : contextRecovery === 'history_failed'
+                          ? t("Chat history failed to load. Sending is paused.")
+                          : failedContextTurnId
+                            ? t("Your reading context changed. Refreshing progress; this message was not retried.")
+                            : t("Your reading context changed. Refreshing it before loading history again.")}</p>
+                      {contextRecovery === 'progress_failed' && (
+                        <button type="button" className="mt-2 underline" onClick={() => void recoverReadingContext()}>
+                          {t("Refresh reading progress")}
+                        </button>
+                      )}
+                      {contextRecovery === 'history_failed' && (
+                        <button type="button" className="mt-2 underline" onClick={() => void recoverHistory()}>
+                          {t("Retry loading")}
+                        </button>
+                      )}
+                    </div>
+                  ) : canReadHistory && history.isError ? (
                     <div role="alert" className="py-8 text-center text-sm text-[#b3261e]">
                       <p>{t("Chat history failed to load. Sending is paused.")}</p>
                       <button type="button" className="mt-2 underline" onClick={() => void history.refetch()}>
@@ -352,7 +450,14 @@ export function ChatPanel({
                       {t('Chatting as “{p0}”', { p0: readerIdentity })}
                     </div>
                   )}
-                  {visibleFailedTurn && !isCurrentlyStreaming && (
+                  {!contextBlocked && !canChat && chatUnavailableReason && (
+                    <p role="status" className="mb-2 text-xs leading-5 text-[#5f6368]">
+                      {chatUnavailableReason === 'read_more'
+                        ? t("Read further in the story to unlock sending. Your saved chat history remains available.")
+                        : t("Switch to self mode to chat at this point in the story. Character-perspective chat unlocks when the full story context is available. Your saved chat history remains available.")}
+                    </p>
+                  )}
+                  {!contextBlocked && visibleFailedTurn && !isCurrentlyStreaming && (
                     <div
                       className="mb-2 flex items-center justify-between gap-2 rounded bg-[#fce8e6] px-2 py-1.5 text-xs text-[#b3261e]"
                       role="alert"
@@ -368,7 +473,7 @@ export function ChatPanel({
                       </button>
                     </div>
                   )}
-                  {failedTurn && !visibleFailedTurn && !isCurrentlyStreaming && (
+                  {!contextBlocked && failedTurn && !visibleFailedTurn && !isCurrentlyStreaming && (
                     <div
                       className="mb-2 rounded bg-[#fce8e6] px-2 py-1.5 text-xs text-[#b3261e]"
                       role="alert"
@@ -379,7 +484,7 @@ export function ChatPanel({
                   <div className="flex gap-2 items-end">
                     <textarea
                       ref={inputRef}
-                      value={input}
+                      value={contextBlocked ? '' : input}
                       onChange={(e) => setInput(e.target.value)}
                       onKeyDown={handleKeyDown}
                       placeholder={t("Say to {p0}…", { p0: character.name })}

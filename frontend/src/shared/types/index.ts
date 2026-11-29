@@ -54,6 +54,7 @@ export interface Character {
   avatar_status?: AvatarStatus;
   first_appearance_chapter?: number;
   persona_source_chapter_high_water?: number;
+  chapter_chat_through?: number;
 }
 
 // ─── Conversations ─────────────────────────────────────────────────────────────────────
@@ -454,6 +455,13 @@ export interface WorldSourceAdvanceRequest {
   expected_turn_number: number;
   expected_source_chapter: number;
   target_chapter: number;
+}
+
+export interface WorldSourceConfirmation {
+  operation_id: string;
+  expected_turn_number: number;
+  previous_source_chapter: number;
+  source_chapter: number;
 }
 
 export interface WorldSourceAdvanceResult {

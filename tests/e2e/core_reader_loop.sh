@@ -111,9 +111,29 @@ pause
   "$api/progress/$novel_id/identity"
 
 pause
+early_characters=$("${curl_cmd[@]}" "${auth[@]}" "$api/novels/$novel_id/characters?chapter_chat=true")
+early_character_id=$(json_get "value[0]['id']" <<<"$early_characters")
+python3 -c 'import json,sys; c=json.load(sys.stdin)[0]; assert c["name"]=="林岚" and c["chapter_chat_through"]==1 and "world_summary" not in c and "chapter_chat_v1" not in c' <<<"$early_characters"
+early_turn_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+early_payload="\"message\":\"你在寻找谁？\",\"novel_id\":\"$novel_id\""
+early_args=(-H 'Content-Type: application/json' -H "Idempotency-Key: $early_turn_id")
+pause
+[ "$(curl --connect-timeout 5 --max-time 120 --silent --show-error --output /dev/null --write-out '%{http_code}' \
+  "${auth[@]}" "${early_args[@]}" --data "{$early_payload,\"current_chapter\":1}" "$api/chat/$early_character_id")" = 426 ]
+pause
+early_chat=$("${curl_cmd[@]}" "${auth[@]}" "${early_args[@]}" --data "{$early_payload,\"expected_chapter\":1}" "$api/chat/$early_character_id")
+python3 -c 'import json,sys; c=json.load(sys.stdin); assert c["committed"] and not c["replayed"] and c["message"]' <<<"$early_chat"
+
+pause
 "${curl_cmd[@]}" --output /dev/null "${auth[@]}" \
   -X PUT -H 'Content-Type: application/json' --data '{"current_chapter":2}' \
   "$api/progress/$novel_id"
+
+pause
+early_calls=$("${curl_cmd[@]}" "$stub/__control__/stats" | json_get "value['calls']['chat']")
+early_replay=$("${curl_cmd[@]}" "${auth[@]}" "${early_args[@]}" --data "{$early_payload,\"expected_chapter\":2}" "$api/chat/$early_character_id")
+python3 -c 'import json,sys; first,replay=map(json.loads,sys.argv[1:]); assert replay["replayed"] and replay["committed"] and replay["message"]==first["message"]' "$early_chat" "$early_replay"
+[ "$("${curl_cmd[@]}" "$stub/__control__/stats" | json_get "value['calls']['chat']")" = "$early_calls" ]
 
 pause
 blocked_branch_status=$(curl --connect-timeout 5 --max-time 120 --silent --show-error \
@@ -169,8 +189,11 @@ grep -Fq 'event: done' <<<"$stream"
 grep -Fq '"committed":true' <<<"$stream"
 
 pause
-history=$("${curl_cmd[@]}" "${auth[@]}" "$api/chat/$character_id/history")
-python3 -c "import json,sys; value=json.load(sys.stdin); assert value['count']==2; assert {m['role'] for m in value['messages']}=={'user','character'}" <<<"$history"
+legacy_history=$("${curl_cmd[@]}" "${auth[@]}" "$api/chat/$character_id/history")
+python3 -c 'import json,sys; value=json.load(sys.stdin); assert value["count"]==2; assert all(m["chapter_context"]==2 for m in value["messages"])' <<<"$legacy_history"
+pause
+history=$("${curl_cmd[@]}" "${auth[@]}" "$api/chat/$character_id/history?expected_chapter=2")
+python3 -c "import json,sys; value=json.load(sys.stdin); assert value['count']==4; assert {(m['role'],m['chapter_context']) for m in value['messages']}=={(role,chapter) for role in ('user','character') for chapter in (1,2)}" <<<"$history"
 
 pause
 node=$("${curl_cmd[@]}" "${auth[@]}" "$api/narrative/$novel_id/1")
@@ -235,6 +258,12 @@ pause
 "${curl_cmd[@]}" --output /dev/null "${auth[@]}" -X PUT \
   -H 'Content-Type: application/json' --data '{"current_chapter":1}' "$api/progress/$novel_id"
 pause
+unopened_world_status=$(curl --connect-timeout 5 --max-time 15 --silent --show-error \
+  --dump-header "$account_export_headers" --output /dev/null --write-out '%{http_code}' \
+  "${auth[@]}" "$api/narrative/$novel_id/world")
+[ "$unopened_world_status" = 404 ]
+grep -Eiq '^cache-control:[[:space:]]*private, no-store[[:space:]]*$' "$account_export_headers"
+pause
 source_origin=$("${curl_cmd[@]}" "${auth[@]}" -X POST "$api/narrative/$novel_id/world")
 python3 -c 'import json,sys; v=json.load(sys.stdin); assert v["session"]["entry_context"]["unlocked_through_chapter"]==1; assert "source_context" not in v["session"]; assert v["session"]["canonical_events"]==[]; assert v["session"]["turn_number"]==0' <<<"$source_origin"
 source_calls_before=$("${curl_cmd[@]}" "$stub/__control__/stats" | json_get "value['calls'].get('world_turn', 0)")
@@ -243,6 +272,10 @@ pause
   --data '{"current_chapter":2}' "$api/progress/$novel_id/advance"
 source_operation_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
 source_command='{"expected_turn_number":0,"expected_source_chapter":1,"target_chapter":2}'
+source_receipt_url="$api/narrative/$novel_id/world/source/$source_operation_id"
+pause
+test "$(curl --connect-timeout 5 --max-time 15 --silent --output /dev/null --write-out '%{http_code}' \
+  "${auth[@]}" "$source_receipt_url")" = 404
 pause
 source_admitted=$("${curl_cmd[@]}" "${auth[@]}" -H 'Content-Type: application/json' \
   -H "Idempotency-Key: $source_operation_id" --data "$source_command" "$api/narrative/$novel_id/world/source")
@@ -358,7 +391,9 @@ replayed_world_turn_two=$("${curl_cmd[@]}" "${auth[@]}" \
   -c "SELECT COUNT(*) FROM character_memories WHERE id = '$journey_memory_two_id' AND user_id = '$user_id' AND novel_id = '$novel_id' AND character_id = '$character_id' AND layer = 'permanent' AND content::jsonb ->> 'source_turn_id' = '$world_turn_two_id'")" = 1 ]
 
 pause
-world_view=$("${curl_cmd[@]}" "${auth[@]}" "$api/narrative/$novel_id/world")
+world_view=$("${curl_cmd[@]}" --dump-header "$account_export_headers" "${auth[@]}" \
+  "$api/narrative/$novel_id/world")
+grep -Eiq '^cache-control:[[:space:]]*private, no-store[[:space:]]*$' "$account_export_headers"
 python3 -c "import json,sys; value=json.load(sys.stdin); state=value['world_state']['state']; assert value['session']['turn_number']==2; assert value['session']['canonical_events'][0]['status']=='obstructed'; assert [entry['turn_number'] for entry in value['journal']]==[1,2]; assert len([event for event in state['world_events'] if isinstance(event,dict) and event.get('origin')=='player'])==2" <<<"$world_view"
 world_view_hash=$(printf '%s' "$world_view" | sha256sum | cut -d' ' -f1)
 player_entity_hash=$(python3 -c 'import hashlib,json,sys; value=json.load(sys.stdin); print(hashlib.sha256(json.dumps(value["player"],ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()).hexdigest())' <<<"$world_view")
@@ -514,6 +549,18 @@ resumed_player_snapshot=$(docker exec ${container_prefix}-postgres psql \
 [ "$resumed_player_snapshot" = "$player_snapshot" ]
 
 pause
+source_receipt=$("${curl_cmd[@]}" "${auth[@]}" "$source_receipt_url")
+python3 -c '
+import json, sys
+assert json.load(sys.stdin) == {
+    "operation_id": sys.argv[1],
+    "expected_turn_number": 0,
+    "previous_source_chapter": 1,
+    "source_chapter": 2,
+}
+' "$source_operation_id" <<<"$source_receipt"
+
+pause
 resumed_source=$("${curl_cmd[@]}" "${auth[@]}" -H 'Content-Type: application/json' \
   -H "Idempotency-Key: $source_operation_id" --data "$source_command" "$api/narrative/$novel_id/world/source")
 python3 -c 'import json,sys; r=json.load(sys.stdin); v=r["view"]; assert r["previous_source_chapter"]==1 and r["source_chapter"]==2; assert v["session"]["turn_number"]==2; assert v["session"]["entry_context"]["unlocked_through_chapter"]==1; assert v["session"]["source_context"]["unlocked_through_chapter"]==2; assert [t["turn_number"] for t in v["journal"]]==[1,2]; assert v["session"]["canonical_events"][0]["status"]=="obstructed"' <<<"$resumed_source"
@@ -546,8 +593,12 @@ resumed_player=$("${curl_cmd[@]}" "${auth[@]}" "$api/narrative/$novel_id/player-
 [ "$(json_get "value['player']['id']" <<<"$resumed_player")" = "$player_id" ]
 
 pause
+saved_progress=$("${curl_cmd[@]}" "${auth[@]}" "$api/progress/$novel_id/saved")
+pause
 resumed_progress=$("${curl_cmd[@]}" "${auth[@]}" "$api/progress/$novel_id")
 python3 -c "import json,sys; value=json.load(sys.stdin); assert value['current_chapter']==2; assert value['reader_identity']=='云舟'" <<<"$resumed_progress"
+printf '%s\n%s\n' "$saved_progress" "$resumed_progress" |
+  python3 -c 'import json,sys; assert json.loads(sys.stdin.readline()) == json.loads(sys.stdin.readline())'
 
 pause
 resumed_chapter=$("${curl_cmd[@]}" "${auth[@]}" "$api/narrative/$novel_id/chapters/2")

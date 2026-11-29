@@ -8,6 +8,7 @@ import type {
   Novel,
   Chapter,
   Character,
+  IdentityType,
   WorldSeries,
   WorldSeriesBackgroundDraft,
   SeriesBackgroundDraft,
@@ -21,7 +22,9 @@ export const novelKeys = {
   catalog: () => [...novelKeys.all, 'catalog'] as const,
   detail: (id: string) => [...novelKeys.all, 'detail', id] as const,
   chapter: (id: string, num: number) => [...novelKeys.all, id, 'chapters', num] as const,
-  characters: (id: string, chapter: number) => [...novelKeys.all, id, 'characters', chapter] as const,
+  characters: (id: string, chapter: number, identityType?: IdentityType, identityScope?: string) => [
+    ...novelKeys.all, id, 'characters', chapter, identityScope ?? identityType ?? 'unresolved',
+  ] as const,
   sourceRelationships: (principalId: string, id: string, chapter: number) => [
     ...novelKeys.all, 'source-relationships', principalId, id, chapter,
   ] as const,
@@ -230,11 +233,50 @@ const PARTIAL_CHARACTER_KEYS = new Set([
   'first_appearance_chapter',
 ]);
 
+const PARTIAL_CHARACTER_CHAT_KEYS = new Set([
+  ...PARTIAL_CHARACTER_KEYS,
+  'chapter_chat_through',
+]);
+
+function isExactChapterMarker(value: unknown, currentChapter: number): value is number {
+  return Number.isSafeInteger(currentChapter)
+    && currentChapter >= 1
+    && typeof value === 'number'
+    && Number.isSafeInteger(value)
+    && value === currentChapter;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasCharacterIdentity(character: Character): boolean {
+  return typeof character.id === 'string' && character.id.trim().length > 0
+    && typeof character.novel_id === 'string' && character.novel_id.trim().length > 0
+    && typeof character.name === 'string' && character.name.trim().length > 0;
+}
+
+const FULL_PERSONA_FIELDS = [
+  'aliases', 'role', 'description', 'personality', 'background', 'speaking_style',
+  'appearance', 'avatar_url', 'avatar_status', 'persona_source_chapter_high_water',
+] as const;
+
+function hasMixedChatMarkers(character: Character): boolean {
+  const hasOwn = (key: string) => Object.prototype.hasOwnProperty.call(character, key);
+  return hasOwn('chapter_chat_through')
+    && FULL_PERSONA_FIELDS.some(field => hasOwn(field));
+}
+
 export function sanitizeCharacterPersona(
-  character: Character,
+  value: unknown,
   currentChapter: number,
+  identityType?: IdentityType,
 ): Character | null {
   if (!Number.isSafeInteger(currentChapter) || currentChapter < 1) return null;
+  if (!isRecord(value)) return null;
+  const character = value as unknown as Character;
+  if (!hasCharacterIdentity(character)) return null;
+  if (hasMixedChatMarkers(character)) return null;
 
   const firstAppearance = character.first_appearance_chapter;
   if (
@@ -266,13 +308,17 @@ export function sanitizeCharacterPersona(
       avatar_status: character.avatar_status,
       first_appearance_chapter: firstAppearance,
       persona_source_chapter_high_water: highWater,
+      ...(identityType === 'self'
+        && isExactChapterMarker(character.chapter_chat_through, currentChapter)
+        ? { chapter_chat_through: character.chapter_chat_through }
+        : {}),
     };
   }
 
   const keys = Object.keys(character);
   if (
-    keys.length !== PARTIAL_CHARACTER_KEYS.size
-    || keys.some(key => !PARTIAL_CHARACTER_KEYS.has(key))
+    keys.some(key => !PARTIAL_CHARACTER_CHAT_KEYS.has(key))
+    || ![PARTIAL_CHARACTER_KEYS.size, PARTIAL_CHARACTER_CHAT_KEYS.size].includes(keys.length)
   ) return null;
 
   return {
@@ -280,16 +326,52 @@ export function sanitizeCharacterPersona(
     novel_id: character.novel_id,
     name: character.name,
     first_appearance_chapter: firstAppearance,
+    ...(identityType === 'self'
+      && isExactChapterMarker(character.chapter_chat_through, currentChapter)
+      ? { chapter_chat_through: character.chapter_chat_through }
+      : {}),
   };
 }
 
-export function useCharacters(novelId: string, currentChapter: number, enabled = true) {
+export type CharacterChatUnavailableReason = 'read_more' | 'self_mode';
+
+export function characterChatUnavailableReason(
+  character: Character,
+  currentChapter: number,
+  identityType?: IdentityType,
+): CharacterChatUnavailableReason | undefined {
+  if (hasMixedChatMarkers(character)) return identityType === 'self' ? 'read_more' : 'self_mode';
+  if (
+    !Number.isSafeInteger(currentChapter)
+    || currentChapter < 1
+    || typeof character.first_appearance_chapter !== 'number'
+    || !Number.isSafeInteger(character.first_appearance_chapter)
+    || character.first_appearance_chapter < 1
+    || character.first_appearance_chapter > currentChapter
+  ) return identityType === 'self' ? 'read_more' : 'self_mode';
+  if (isExactChapterMarker(character.persona_source_chapter_high_water, currentChapter)) {
+    return undefined;
+  }
+  if (identityType === 'self'
+    && isExactChapterMarker(character.chapter_chat_through, currentChapter)) {
+    return undefined;
+  }
+  return identityType === 'self' ? 'read_more' : 'self_mode';
+}
+
+export function useCharacters(
+  novelId: string,
+  currentChapter: number,
+  enabled = true,
+  identityType?: IdentityType,
+  identityScope?: string,
+) {
   return useQuery({
-    queryKey: novelKeys.characters(novelId, currentChapter),
+    queryKey: novelKeys.characters(novelId, currentChapter, identityType, identityScope),
     queryFn: () => apiClient
-      .get<Character[]>(`/novels/${novelId}/characters`)
+      .get<Character[]>(`/novels/${novelId}/characters`, { params: { chapter_chat: true } })
       .then(r => r.data
-        .map(character => sanitizeCharacterPersona(character, currentChapter))
+        .map(character => sanitizeCharacterPersona(character, currentChapter, identityType))
         .filter((character): character is Character => character !== null)),
     enabled: enabled && !!novelId && currentChapter >= 1,
   });

@@ -24,6 +24,8 @@ export const NOVEL = {
 };
 
 export const NOVELS = [NOVEL];
+export const CHARACTER_ONE_ID = '10000000-0000-4000-8000-000000000001';
+export const CHARACTER_TWO_ID = '10000000-0000-4000-8000-000000000002';
 
 export const CHAPTER_TEXT = Array.from(
   { length: 40 },
@@ -43,7 +45,7 @@ export const CHAPTER = {
 
 export const CHARACTERS = [
   {
-    id: 'char-1',
+    id: CHARACTER_ONE_ID,
     novel_id: 'novel-1',
     name: '林晚',
     aliases: ['晚晚'],
@@ -58,7 +60,7 @@ export const CHARACTERS = [
     persona_source_chapter_high_water: 1,
   },
   {
-    id: 'char-2',
+    id: CHARACTER_TWO_ID,
     novel_id: 'novel-1',
     name: '老船长',
     aliases: [],
@@ -88,7 +90,7 @@ export const CHARACTER_PROGRESS = {
   id: 'p-char-1',
   reader_identity_type: 'character',
   reader_identity: '林晚',
-  reader_character_id: 'char-1',
+  reader_character_id: CHARACTER_ONE_ID,
 };
 
 export const EFFECTIVE_CHAPTER = {
@@ -198,8 +200,8 @@ export const SESSION = {
     checkpoint_chapter: 1,
     unlocked_through_chapter: 1,
     characters: [
-      { id: 'char-1', name: '林晚' },
-      { id: 'char-2', name: '老船长' },
+      { id: CHARACTER_ONE_ID, name: '林晚' },
+      { id: CHARACTER_TWO_ID, name: '老船长' },
     ],
     locations: [
       { id: 'loc-1', name: '北塔' },
@@ -219,7 +221,7 @@ export const SESSION = {
       id: 'ce-1',
       sequence: 1,
       summary: '商船在三日后抵达海港。',
-      character_ids: ['char-2'],
+      character_ids: [CHARACTER_TWO_ID],
       location_ids: ['loc-2'],
       faction_ids: [],
       death_character_ids: [],
@@ -268,7 +270,7 @@ const OPEN_WORLD_STATE = {
     world_events: [{
       ...WORLD_STATE.state.world_events[0],
       summary: '林晚在海港检查系泊的船只。',
-      actor_character_ids: ['char-1'],
+      actor_character_ids: [CHARACTER_ONE_ID],
     }],
     choices: [{
       chapter: 1,
@@ -286,7 +288,7 @@ const OPEN_WORLD_JOURNAL_ENTRY = {
   transition: {
     ...JOURNAL_ENTRY.transition,
     rendered_narrative: `${JOURNAL_ENTRY.transition.rendered_narrative}\n长行动投影起点\n${LONG_TIMELINE_TOKEN}`,
-    events: [{ summary: '林晚在海港检查系泊的船只。', actor_character_ids: ['char-1'], location_id: 'loc-2' }],
+    events: [{ summary: '林晚在海港检查系泊的船只。', actor_character_ids: [CHARACTER_ONE_ID], location_id: 'loc-2' }],
   },
 };
 

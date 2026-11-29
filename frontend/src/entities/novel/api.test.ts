@@ -11,6 +11,7 @@ import {
   buildNovelBatchUploadFormData,
   splitNovelUploadBatches,
   buildNovelUploadFormData,
+  characterChatUnavailableReason,
   novelKeys,
   novelTitleFromFile,
   parseSourceRelationshipGraph,
@@ -192,6 +193,54 @@ describe('character persona boundary', () => {
     expect(sanitizeCharacterPersona(unknownPartial, 2)).toBeNull();
     expect(sanitizeCharacterPersona(fullCharacter, 2)).toBeNull();
     expect(sanitizeCharacterPersona(partial, 1.5)).toBeNull();
+    expect(sanitizeCharacterPersona(null, 2, 'self')).toBeNull();
+    expect(sanitizeCharacterPersona(undefined, 2, 'self')).toBeNull();
+  });
+
+  it('retains only an exact self chapter marker and requires exact chat provenance', () => {
+    const partial = {
+      id: 'partial',
+      novel_id: 'novel',
+      name: 'Partial',
+      first_appearance_chapter: 1,
+      chapter_chat_through: 2,
+    };
+
+    expect(sanitizeCharacterPersona(partial, 2, 'self')).toEqual(partial);
+    expect(sanitizeCharacterPersona(partial, 2, 'character')).toEqual({
+      id: 'partial',
+      novel_id: 'novel',
+      name: 'Partial',
+      first_appearance_chapter: 1,
+    });
+    expect(sanitizeCharacterPersona({ ...partial, chapter_chat_through: 3 }, 2, 'self'))
+      .not.toHaveProperty('chapter_chat_through');
+    expect(sanitizeCharacterPersona({ ...partial, chapter_chat_through: '2' as unknown as number }, 2, 'self'))
+      .not.toHaveProperty('chapter_chat_through');
+    const mixed = {
+      ...fullCharacter,
+      persona_source_chapter_high_water: 2,
+      chapter_chat_through: 2,
+    };
+    expect(sanitizeCharacterPersona(mixed, 2, 'self')).toBeNull();
+    expect(characterChatUnavailableReason(mixed, 2, 'self')).toBe('read_more');
+    expect(sanitizeCharacterPersona({ ...partial, name: '' }, 2, 'self')).toBeNull();
+    expect(sanitizeCharacterPersona({ ...partial, id: undefined } as unknown as typeof partial, 2, 'self'))
+      .toBeNull();
+
+    expect(characterChatUnavailableReason(partial, 2, 'self')).toBeUndefined();
+    expect(characterChatUnavailableReason(partial, 2, 'character')).toBe('self_mode');
+    expect(characterChatUnavailableReason(partial, 3, 'self')).toBe('read_more');
+    expect(characterChatUnavailableReason({ ...partial, first_appearance_chapter: 3 }, 2, 'self'))
+      .toBe('read_more');
+    expect(characterChatUnavailableReason({
+      ...fullCharacter,
+      persona_source_chapter_high_water: 2,
+    }, 2, 'character')).toBeUndefined();
+    expect(characterChatUnavailableReason({
+      ...fullCharacter,
+      persona_source_chapter_high_water: 1,
+    }, 2, 'self')).toBe('read_more');
   });
 
   it('does not request while locked and filters stale complete responses after unlock', async () => {
@@ -231,6 +280,7 @@ describe('character persona boundary', () => {
     rerender({ enabled: true });
     await waitFor(() => expect(result.current.data).toEqual([partial]));
     expect(queryClient.getQueryData(novelKeys.characters('novel', 2))).toEqual([partial]);
+    expect(get).toHaveBeenCalledWith('/novels/novel/characters', { params: { chapter_chat: true } });
     get.mockRestore();
   });
 });

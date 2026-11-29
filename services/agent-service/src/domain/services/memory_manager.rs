@@ -598,6 +598,29 @@ impl MemoryManager {
         // 5. Recent committed turns. PostgreSQL is authoritative; the Redis
         // projection may lag or be empty after a restart.
         let recent = self
+            .recent_chat_context(
+                character_id,
+                user_id,
+                novel_id,
+                reader_character_id,
+                current_chapter,
+            )
+            .await?;
+        selected.short = recent.len();
+        messages.extend(recent);
+
+        Ok((messages, selected))
+    }
+
+    pub(crate) async fn recent_chat_context(
+        &self,
+        character_id: Uuid,
+        user_id: Uuid,
+        novel_id: Uuid,
+        reader_character_id: Option<Uuid>,
+        current_chapter: i32,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(self
             .chat_repo
             .find_recent(
                 character_id,
@@ -610,21 +633,18 @@ impl MemoryManager {
             .await?
             .into_iter()
             .filter(|message| chat_has_safe_persona_provenance(message, current_chapter))
-            .collect::<Vec<_>>();
-        selected.short = recent.len();
-        for msg in recent {
-            let role = if msg.role == "user" {
-                "user"
-            } else {
-                "assistant"
-            };
-            messages.push((
-                role.into(),
-                truncate_chars(&msg.content, MAX_RECENT_MESSAGE_CHARS),
-            ));
-        }
-
-        Ok((messages, selected))
+            .map(|msg| {
+                let role = if msg.role == "user" {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                (
+                    role.into(),
+                    truncate_chars(&msg.content, MAX_RECENT_MESSAGE_CHARS),
+                )
+            })
+            .collect())
     }
 
     /// Project an already committed turn into Redis and derived memories.
@@ -1047,6 +1067,7 @@ mod tests {
             _max_chapter: i32,
             _limit: i64,
             _offset: i64,
+            _include_chapter_chat: bool,
         ) -> Result<Vec<ChatMessage>> {
             Ok(vec![])
         }

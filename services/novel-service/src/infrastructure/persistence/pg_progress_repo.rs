@@ -17,6 +17,21 @@ impl PgReadingProgressRepository {
 
 #[async_trait]
 impl ReadingProgressRepository for PgReadingProgressRepository {
+    async fn get(&self, user_id: Uuid, novel_id: Uuid) -> Result<Option<ReadingProgressRecord>> {
+        let row = sqlx::query_as::<_, ProgressRow>(
+            r#"SELECT id, user_id, novel_id, current_chapter, reader_identity,
+                      reader_identity_type::text, reader_character_id,
+                      deviation_mode::text, last_read_at, created_at
+               FROM reading_progress WHERE user_id = $1 AND novel_id = $2"#,
+        )
+        .bind(user_id)
+        .bind(novel_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(Into::into))
+    }
+
     async fn get_or_create(
         &self,
         user_id: Uuid,
@@ -38,18 +53,9 @@ impl ReadingProgressRepository for PgReadingProgressRepository {
         .execute(&self.pool)
         .await?;
 
-        let row = sqlx::query_as::<_, ProgressRow>(
-            r#"SELECT id, user_id, novel_id, current_chapter, reader_identity,
-                      reader_identity_type::text, reader_character_id,
-                      deviation_mode::text, last_read_at, created_at
-               FROM reading_progress WHERE user_id = $1 AND novel_id = $2"#,
-        )
-        .bind(user_id)
-        .bind(novel_id)
-        .fetch_one(&self.pool)
-        .await?;
-
-        Ok(row.into())
+        self.get(user_id, novel_id)
+            .await?
+            .context("reading progress not found")
     }
 
     async fn update_chapter(&self, user_id: Uuid, novel_id: Uuid, chapter: i32) -> Result<()> {

@@ -1,7 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import type { WorldTurnJournalEntry } from '../src/shared/types';
 import { installStubs } from './stubs';
-import { OPEN_WORLD, PROGRESS, JOURNAL_ENTRY } from './fixtures';
+import { OPEN_WORLD, PROGRESS, JOURNAL_ENTRY, CHARACTER_ONE_ID } from './fixtures';
 import { expectNoA11yViolations, settleAnimations } from './helpers';
 
 function trackWorldTurnRecoveryRequests(page: Page) {
@@ -23,7 +23,25 @@ async function confirmReadOnlyThenResume(page: Page, requests: { confirmations: 
   await expect.poll(() => requests.actions).toBe(1);
 }
 
-async function sourceWorld(page: Page, options: { loseResponse?: boolean; busy?: boolean; progressAfter?: number; failProgress?: boolean; stale?: boolean; end?: boolean; empty?: boolean; currentSourceAfter?: number; rewindAfter?: number; freshCharacterChapter?: number; busyRace?: 'in_progress' | 'pending_projection' } = {}) {
+async function sourceWorld(page: Page, options: {
+  loseResponse?: boolean | '502';
+  holdFirstConfirmation?: boolean;
+  receipt?: 'missing' | 'unsupported' | 'wrong_key' | 'wrong_turn' | 'wrong_previous' | 'wrong_target';
+  progressAfterReceipt?: 'rewind' | 'character';
+  savedProgressMissing?: 'always' | 'afterAdmission';
+  rateLimitRecoveryReads?: boolean;
+  lateReceipt?: boolean;
+  busy?: boolean;
+  progressAfter?: number;
+  failProgress?: boolean;
+  stale?: boolean;
+  end?: boolean;
+  empty?: boolean;
+  currentSourceAfter?: number;
+  rewindAfter?: number;
+  freshCharacterChapter?: number;
+  busyRace?: 'in_progress' | 'pending_projection';
+} = {}) {
   await installStubs(page, { openWorld: true });
   let progress = options.freshCharacterChapter ? 3 : options.end ? 5 : 1;
   let source = options.end ? 5 : 1;
@@ -32,6 +50,15 @@ async function sourceWorld(page: Page, options: { loseResponse?: boolean; busy?:
   let progressReads = 0;
   const sourceCommands: Array<{ key: string | undefined; body: unknown }> = [];
   const absoluteWrites: number[] = [];
+  const progressAdvances: number[] = [];
+  let savedProgressReads = 0;
+  let savedProgressReadsAfterReceipt = 0;
+  let successfulReceipt = false;
+  let worldReadsAfterReceipt = 0;
+  const confirmations: string[] = [];
+  let releaseConfirmation!: () => void;
+  const heldConfirmation = new Promise<void>(resolve => { releaseConfirmation = resolve; });
+  let characterIdentity = false;
   const actions: Array<Record<string, unknown>> = [];
   const actionKeys: Array<string | undefined> = [];
   const sourceOperations = new Set<string>();
@@ -62,18 +89,31 @@ async function sourceWorld(page: Page, options: { loseResponse?: boolean; busy?:
   await page.route('**/api/**', async route => {
     const req = route.request();
     const path = new URL(req.url()).pathname.replace(/^\/api/, '');
-    const json = (body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
-    if (path === '/progress/novel-1') {
+    const json = (body: unknown, status = 200, headers?: Record<string, string>) => route.fulfill({ status, headers, contentType: 'application/json', body: JSON.stringify(body) });
+    if (path === '/progress/novel-1' || path === '/progress/novel-1/saved') {
+      if (path.endsWith('/saved')) {
+        savedProgressReads++;
+        if (successfulReceipt) savedProgressReadsAfterReceipt++;
+        if (options.savedProgressMissing === 'always' || (options.savedProgressMissing === 'afterAdmission' && sourceRequests > 0)) {
+          return json({ error: { code: 'not_found' } }, 404);
+        }
+        if (options.rateLimitRecoveryReads && successfulReceipt && savedProgressReadsAfterReceipt === 1) {
+          return json({}, 429, { 'retry-after': '1' });
+        }
+      }
       if (req.method() === 'PUT') { progress = req.postDataJSON().current_chapter; absoluteWrites.push(progress); }
       progressReads++;
       if (options.freshCharacterChapter && progressReads > 1) {
         progress = options.freshCharacterChapter;
-        return json({ ...PROGRESS, current_chapter: progress, reader_identity_type: 'character', reader_character_id: 'char-1', reader_identity: '沈知微' });
+        return json({ ...PROGRESS, current_chapter: progress, reader_identity_type: 'character', reader_character_id: CHARACTER_ONE_ID, reader_identity: '沈知微' });
       }
       if (options.failProgress && sourceRequests > 0) return json({ error: { code: 'temporary_unavailable', message: '暂时无法恢复进度' } }, 503);
-      return json({ ...PROGRESS, current_chapter: progress });
+      return json({ ...PROGRESS, current_chapter: progress, ...(characterIdentity && {
+        reader_identity_type: 'character', reader_character_id: CHARACTER_ONE_ID, reader_identity: '沈知微',
+      }) });
     }
     if (path === '/progress/novel-1/advance') {
+      progressAdvances.push(req.postDataJSON().current_chapter);
       progress = Math.max(progress, req.postDataJSON().current_chapter);
       return json({ ...PROGRESS, current_chapter: progress });
     }
@@ -95,10 +135,42 @@ async function sourceWorld(page: Page, options: { loseResponse?: boolean; busy?:
       source = Math.max(source, options.currentSourceAfter ?? req.postDataJSON().target_chapter);
       if (options.rewindAfter && sourceRequests === 1) progress = options.rewindAfter;
       if (options.progressAfter) progress = options.progressAfter;
+      if (options.loseResponse === '502' && sourceRequests === 1) return json({}, 502);
       if (options.loseResponse && sourceRequests === 1) return route.abort('failed');
       return json({ operation_id: req.headers()['idempotency-key'], previous_source_chapter: req.postDataJSON().expected_source_chapter, source_chapter: req.postDataJSON().target_chapter, view: view() });
     }
-    if (path === '/narrative/novel-1/world') return json(view());
+    if (path.startsWith('/narrative/novel-1/world/source/')) {
+      const key = path.slice(path.lastIndexOf('/') + 1);
+      confirmations.push(key);
+      if (options.holdFirstConfirmation && confirmations.length === 1) await heldConfirmation;
+      if (options.lateReceipt && confirmations.length === 1) return json({}, 502);
+      if (options.lateReceipt && confirmations.length === 2) return json({ error: { code: 'not_found' } }, 404);
+      if (options.receipt === 'unsupported') return json({}, 404);
+      const match = sourceCommands.find(command => command.key === key);
+      if (!sourceOperations.has(key) || !match || options.receipt === 'missing') {
+        return json({ error: { code: 'not_found' } }, 404);
+      }
+      const command = match.body as { expected_turn_number: number; expected_source_chapter: number; target_chapter: number };
+      if (progress < command.target_chapter) return json({ error: { code: 'reading_progress_behind_world' } }, 409);
+      if (options.progressAfterReceipt === 'rewind') progress = command.expected_source_chapter;
+      if (options.progressAfterReceipt === 'character') characterIdentity = true;
+      successfulReceipt = true;
+      return json({
+        operation_id: options.receipt === 'wrong_key' ? recoveryKey : key,
+        expected_turn_number: command.expected_turn_number + Number(options.receipt === 'wrong_turn'),
+        previous_source_chapter: command.expected_source_chapter + Number(options.receipt === 'wrong_previous'),
+        source_chapter: command.target_chapter + Number(options.receipt === 'wrong_target'),
+      });
+    }
+    if (path === '/narrative/novel-1/world') {
+      if (successfulReceipt) {
+        worldReadsAfterReceipt++;
+        if (options.rateLimitRecoveryReads && worldReadsAfterReceipt === 1) {
+          return json({}, 429, { 'retry-after': '1' });
+        }
+      }
+      return json(view());
+    }
     if (path === '/narrative/novel-1/world-state') return json(view().world_state);
     if (path === '/narrative/novel-1/world/turns') {
       const command = req.postDataJSON(); actions.push(command); actionKeys.push(req.headers()['idempotency-key']);
@@ -126,9 +198,11 @@ async function sourceWorld(page: Page, options: { loseResponse?: boolean; busy?:
     return route.fallback();
   });
   return {
-    sourceCommands, absoluteWrites, actions, actionKeys, recoveryKey, recoveryAction,
+    sourceCommands, confirmations, progressAdvances, absoluteWrites, actions, actionKeys, recoveryKey, recoveryAction, releaseConfirmation,
     get providerCalls() { return providerCalls; },
-    get source() { return source; }, get progressReads() { return progressReads; },
+    get source() { return source; }, get progressReads() { return progressReads; }, get savedProgressReads() { return savedProgressReads; },
+    get worldReadsAfterReceipt() { return worldReadsAfterReceipt; },
+    get savedProgressReadsAfterReceipt() { return savedProgressReadsAfterReceipt; },
     rewind() { progress = 1; }, staleAdvance() { source = 2; },
     allowProgress() { options.failProgress = false; },
   };
@@ -179,29 +253,159 @@ test('a fresh character identity and rewind keep original reading usable without
   expect(server.absoluteWrites).toEqual([]);
 });
 
-test('lost response survives remount with the exact key and never rewinds progress', async ({ page }) => {
+function expectOneSourceAdmission(server: Awaited<ReturnType<typeof sourceWorld>>) {
+  expect(server.sourceCommands).toHaveLength(1);
+  expect(server.progressAdvances).toEqual([2]);
+  expect(server.absoluteWrites).toEqual([]);
+  expect(server.actions).toEqual([]);
+  expect(server.providerCalls).toBe(0);
+  expect(server.confirmations.every(key => key === server.sourceCommands[0].key)).toBe(true);
+}
+
+test('a committed source with a lost response reconciles without a click', async ({ page }) => {
   const server = await sourceWorld(page, { loseResponse: true });
   await page.goto('/reader/novel-1/1');
-  await expect(page.getByRole('button', { name: '继续确认下一幕' })).toBeEnabled();
-  await page.reload();
-  await page.getByRole('button', { name: '继续确认下一幕' }).click();
   await expect(page).toHaveURL(/\/reader\/novel-1\/2#latest-world-narrative$/);
-  expect(server.sourceCommands).toHaveLength(2);
-  expect(server.sourceCommands[1]).toEqual(server.sourceCommands[0]);
-  expect(server.absoluteWrites).toEqual([]);
+  await expect(page.locator('li').filter({ hasText: '第二幕的商船靠岸' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '继续确认下一幕' })).toHaveCount(0);
+  await expect(page.locator('#world-source-error')).toHaveCount(0);
+  expect(server.confirmations).toHaveLength(1);
+  expect(server.savedProgressReadsAfterReceipt).toBe(1);
+  expectOneSourceAdmission(server);
 });
 
-test('replay admits 2 but synchronizes a concurrent authoritative progress 3', async ({ page }) => {
+test('a committed source with a 502 reconciles on reload without replaying the mutation', async ({ page }) => {
+  const server = await sourceWorld(page, { loseResponse: '502', holdFirstConfirmation: true });
+  await page.goto('/reader/novel-1/1');
+  await expect.poll(() => server.confirmations.length).toBeGreaterThanOrEqual(1);
+  await expect(page.getByText('正在确认下一幕是否已接入…')).toBeVisible();
+  await expect(page.getByRole('button', { name: '继续确认下一幕' })).toHaveCount(0);
+  await expect(page.locator('#world-source-error')).toHaveCount(0);
+  await page.reload();
+  await expect(page).toHaveURL(/\/reader\/novel-1\/2#latest-world-narrative$/);
+  server.releaseConfirmation();
+  expect(server.confirmations).toHaveLength(2);
+  expectOneSourceAdmission(server);
+});
+
+test('reopening the book from the shelf confirms the retained source at later saved progress', async ({ page }) => {
+  const server = await sourceWorld(page, { loseResponse: true, progressAfter: 3, holdFirstConfirmation: true });
+  await page.goto('/reader/novel-1/1');
+  await expect.poll(() => server.confirmations.length).toBe(1);
+  await page.goto('/shelf');
+  await page.getByRole('button', { name: '星海拾遗', exact: true }).click();
+  server.releaseConfirmation();
+  await expect(page).toHaveURL(/\/reader\/novel-1\/3#latest-world-narrative$/);
+  await expect(page.locator('li').filter({ hasText: '第二幕的商船靠岸' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '继续确认下一幕' })).toHaveCount(0);
+  expect(server.confirmations).toHaveLength(2);
+  expectOneSourceAdmission(server);
+});
+
+test('confirmation retries each rate-limited read without fetching the receipt again', async ({ page }) => {
+  const server = await sourceWorld(page, { loseResponse: true, rateLimitRecoveryReads: true });
+  await page.goto('/reader/novel-1/1');
+  await expect(page).toHaveURL(/\/reader\/novel-1\/2#latest-world-narrative$/);
+  expect(server.confirmations).toHaveLength(1);
+  expect(server.worldReadsAfterReceipt).toBeGreaterThanOrEqual(2);
+  expect(server.savedProgressReadsAfterReceipt).toBe(2);
+  expectOneSourceAdmission(server);
+});
+
+test('confirmation recovers when the receipt appears after an outage and an absent read', async ({ page }) => {
+  const server = await sourceWorld(page, { loseResponse: true, lateReceipt: true });
+  await page.goto('/reader/novel-1/1');
+  await expect(page).toHaveURL(/\/reader\/novel-1\/2#latest-world-narrative$/);
+  expect(server.confirmations).toHaveLength(3);
+  expect(server.savedProgressReadsAfterReceipt).toBe(1);
+  expectOneSourceAdmission(server);
+});
+
+test('confirmation synchronizes to the later authoritative progress 3', async ({ page }) => {
   const server = await sourceWorld(page, { loseResponse: true, progressAfter: 3 });
   await page.goto('/reader/novel-1/1');
-  await expect(page.getByRole('button', { name: '继续确认下一幕' })).toBeEnabled();
-  await page.reload();
-  await page.getByRole('button', { name: '继续确认下一幕' }).click();
   await expect(page).toHaveURL(/\/reader\/novel-1\/3#latest-world-narrative$/);
   await page.locator('summary').filter({ hasText: '调整行动方式与目标' }).click();
   await expect(page.getByRole('combobox', { name: '行动', exact: true })).toBeEnabled();
-  expect(server.absoluteWrites).toEqual([]);
-  expect(server.sourceCommands[1]).toEqual(server.sourceCommands[0]);
+  expectOneSourceAdmission(server);
+});
+
+for (const receipt of ['missing', 'unsupported', 'wrong_key', 'wrong_turn', 'wrong_previous', 'wrong_target'] as const) {
+  test(`an invalid source confirmation (${receipt}) leaves the exact operation locked`, async ({ page }) => {
+    const server = await sourceWorld(page, { loseResponse: true, receipt });
+    await page.goto('/reader/novel-1/1');
+    await expect(page.getByRole('button', { name: '继续确认下一幕' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: '下一章', exact: true })).toBeDisabled();
+    await expect(page).toHaveURL(/\/reader\/novel-1\/1$/);
+    expect(server.source).toBe(2);
+    expect(server.confirmations).toHaveLength(receipt === 'missing' ? 4 : 1);
+    expectOneSourceAdmission(server);
+  });
+}
+
+for (const change of ['rewind', 'character'] as const) {
+  test(`a ${change} after the receipt prevents automatic navigation and keeps later content hidden`, async ({ page }) => {
+    const server = await sourceWorld(page, { loseResponse: true, progressAfterReceipt: change });
+    await page.goto('/reader/novel-1/1');
+    await expect.poll(() => server.confirmations.length).toBeGreaterThanOrEqual(1);
+    await expect(page.getByText('正在确认下一幕是否已接入…')).toHaveCount(0);
+    await expect(page).toHaveURL(/\/reader\/novel-1\/1$/);
+    await expect(page.locator('li').filter({ hasText: '第二幕的商船靠岸' })).toHaveCount(0);
+    await expect(page.getByText('第二幕的新码头', { exact: true })).toHaveCount(0);
+    if (change === 'rewind') await expect(page.getByRole('button', { name: '恢复最新世界' })).toBeEnabled();
+    expectOneSourceAdmission(server);
+  });
+}
+
+test('missing saved progress leaves the exact operation locked without creating progress', async ({ page }) => {
+  const server = await sourceWorld(page, { loseResponse: true, savedProgressMissing: 'afterAdmission' });
+  await page.goto('/reader/novel-1/1');
+  await expect(page.getByRole('button', { name: '恢复最新世界' })).toBeEnabled();
+  await expect(page).toHaveURL(/\/reader\/novel-1\/1$/);
+  expect(server.savedProgressReadsAfterReceipt).toBe(1);
+  expectOneSourceAdmission(server);
+});
+
+test('a cold reader with a pending source key cannot initialize missing recovery state', async ({ page }) => {
+  const server = await sourceWorld(page, { savedProgressMissing: 'always' });
+  const key = 'novelworld:pending-world-source:user-1:novel-1';
+  const operation = JSON.stringify({
+    idempotencyKey: 'a733c562-44d3-4ae0-83b8-33a28c7be35a',
+    request: { expected_turn_number: 1, expected_source_chapter: 1, target_chapter: 2 },
+    originChapter: 1,
+    awaitingTurn: true,
+  });
+  await page.addInitScript(({ key, operation }) => sessionStorage.setItem(key, operation), { key, operation });
+  const unsafeRequests: string[] = [];
+  const narrativeRequests: string[] = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname.replace(/^\/api/, '');
+    if (path === '/progress/novel-1' || path === '/progress/novel-1/advance') unsafeRequests.push(request.method());
+    if (path.startsWith('/narrative/novel-1/')) narrativeRequests.push(path);
+  });
+  await page.goto('/reader/novel-1/1');
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page).toHaveURL(/\/reader\/novel-1\/1$/);
+  await expect(page.locator('li').filter({ hasText: '第二幕的商船靠岸' })).toHaveCount(0);
+  expect(server.savedProgressReads).toBe(1);
+  expect(await page.evaluate(key => sessionStorage.getItem(key), key)).toBe(operation);
+  expect(unsafeRequests).toEqual([]);
+  expect(narrativeRequests).toEqual([]);
+  expect(server.actions).toEqual([]);
+  expect(server.providerCalls).toBe(0);
+});
+
+test('a route change while confirmation is pending prevents late navigation', async ({ page }) => {
+  const server = await sourceWorld(page, { loseResponse: true, progressAfter: 3, holdFirstConfirmation: true });
+  await page.goto('/reader/novel-1/1');
+  await expect.poll(() => server.confirmations.length).toBeGreaterThanOrEqual(1);
+  await page.evaluate(() => { window.history.pushState(null, '', '/reader/novel-1/2'); window.dispatchEvent(new PopStateEvent('popstate')); });
+  server.releaseConfirmation();
+  await expect(page.getByRole('button', { name: '继续确认下一幕' })).toBeEnabled();
+  await expect(page).toHaveURL(/\/reader\/novel-1\/2$/);
+  await expect(page.locator('li').filter({ hasText: '第二幕的商船靠岸' })).toHaveCount(0);
+  expect(server.confirmations).toHaveLength(1);
+  expectOneSourceAdmission(server);
 });
 
 test('monotonic unlock followed by busy source retains key and fences absolute PUT on old route', async ({ page }) => {
@@ -217,16 +421,20 @@ test('monotonic unlock followed by busy source retains key and fences absolute P
   expect(server.absoluteWrites).toEqual([]);
 });
 
-test('failed postcommit progress confirmation locks until exact replay and fresh progress recovery', async ({ page }) => {
+test('restoring a known commit after a failed progress refresh remains read-only', async ({ page }) => {
   const server = await sourceWorld(page, { failProgress: true });
   await page.goto('/reader/novel-1/1');
-  await expect(page.getByRole('button', { name: '继续确认下一幕' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: '恢复最新世界' })).toBeEnabled();
   await expect(page.getByRole('button', { name: '下一章', exact: true })).toBeDisabled();
-  expect(server.absoluteWrites).toEqual([]);
+  const previousConfirmationReads = server.confirmations.length;
+  const previousProgressReads = server.savedProgressReadsAfterReceipt;
+  expectOneSourceAdmission(server);
   server.allowProgress();
-  await page.getByRole('button', { name: '继续确认下一幕' }).click();
+  await page.getByRole('button', { name: '恢复最新世界' }).click();
   await expect(page).toHaveURL(/\/reader\/novel-1\/2#latest-world-narrative$/);
-  expect(server.sourceCommands[1]).toEqual(server.sourceCommands[0]);
+  expect(server.confirmations).toHaveLength(previousConfirmationReads + 1);
+  expect(server.savedProgressReadsAfterReceipt).toBe(previousProgressReads + 1);
+  expectOneSourceAdmission(server);
 });
 
 test('deliberate rewind hides active source event, catalogs and chat before refetch', async ({ page }) => {
@@ -252,6 +460,7 @@ test('stale source operation restores current world without issuing a new comman
   await page.locator('summary').filter({ hasText: '调整行动方式与目标' }).click();
   await expect(page.getByRole('combobox', { name: '行动', exact: true })).toBeEnabled();
   expect(server.sourceCommands).toHaveLength(1);
+  expect(server.confirmations).toEqual([]);
   expect(server.absoluteWrites).toEqual([]);
 });
 

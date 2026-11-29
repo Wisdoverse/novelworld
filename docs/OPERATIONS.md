@@ -157,6 +157,8 @@ there is no down migration, and the immutable template format does not change.
 ### Ambiguous world-action responses
 
 The reader polls the original turn key with a read-only confirmation request.
+Narrative reads the saved progress for this check. If the progress row is
+missing, confirmation leaves it missing.
 A durably failed row unlocks only after the latest world refresh succeeds;
 unknown, active, and committed-pending outcomes retain the original key.
 Confirmation must not be retried as a generation request. Use the separate

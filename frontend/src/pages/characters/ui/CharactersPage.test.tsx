@@ -6,6 +6,8 @@ import { CharactersPage } from './CharactersPage';
 
 const mocks = vi.hoisted(() => ({
   characters: [] as Array<Record<string, unknown>>,
+  characterQueryArgs: [] as unknown[],
+  chatPanelProps: {} as Record<string, unknown>,
   charactersError: false,
   charactersCachedOnError: false,
   refetchCharacters: vi.fn(),
@@ -54,25 +56,32 @@ vi.mock('@/entities/reading-progress', () => ({
     isPending: mocks.resetIdentityPending,
   }),
 }));
-vi.mock('@/entities/novel', () => ({
-  useCharacters: () => ({
-    data: mocks.charactersError && !mocks.charactersCachedOnError
-      ? undefined
-      : mocks.characters,
-    isLoading: false,
-    isError: mocks.charactersError,
-    refetch: mocks.refetchCharacters,
-  }),
-  useSourceRelationships: (...args: unknown[]) => {
-    mocks.sourceQueryArgs = args;
-    return {
-      data: mocks.sourceGraph,
-      isPending: mocks.sourceLoading,
-      isError: mocks.sourceError,
-      refetch: mocks.sourceRefetch,
-    };
-  },
-}));
+vi.mock('@/entities/novel', async () => {
+  const actual = await vi.importActual<typeof import('@/entities/novel')>('@/entities/novel');
+  return {
+    ...actual,
+    useCharacters: (...args: unknown[]) => {
+      mocks.characterQueryArgs = args;
+      return {
+        data: mocks.charactersError && !mocks.charactersCachedOnError
+          ? undefined
+          : mocks.characters,
+        isLoading: false,
+        isError: mocks.charactersError,
+        refetch: mocks.refetchCharacters,
+      };
+    },
+    useSourceRelationships: (...args: unknown[]) => {
+      mocks.sourceQueryArgs = args;
+      return {
+        data: mocks.sourceGraph,
+        isPending: mocks.sourceLoading,
+        isError: mocks.sourceError,
+        refetch: mocks.sourceRefetch,
+      };
+    },
+  };
+});
 vi.mock('@/widgets/character-card', () => ({
   CharacterCard: ({ character, onTalk }: {
     character: { name: string };
@@ -80,18 +89,24 @@ vi.mock('@/widgets/character-card', () => ({
   }) => <button onClick={() => onTalk(character)}>Talk {character.name}</button>,
 }));
 vi.mock('@/widgets/chat-panel', () => ({
-  ChatPanel: ({ character }: {
+  ChatPanel: ({ character, canChat, canReadHistory, chatUnavailableReason }: {
     character: { name: string; role?: string; avatar_url?: string };
-  }) => (
-    <div data-testid="chat-panel">
+    canChat: boolean;
+    canReadHistory?: boolean;
+    chatUnavailableReason?: string;
+  }) => {
+    mocks.chatPanelProps = { canChat, canReadHistory, chatUnavailableReason };
+    return <div data-testid="chat-panel">
       {character.name}|{character.role ?? '角色'}|{character.avatar_url ?? 'no-avatar'}
-    </div>
-  ),
+    </div>;
+  },
 }));
 
 describe('CharactersPage progress gate', () => {
   beforeEach(() => {
     mocks.characters = [];
+    mocks.characterQueryArgs = [];
+    mocks.chatPanelProps = {};
     mocks.sourceGraph = undefined;
     mocks.sourceError = false;
     mocks.sourceLoading = false;
@@ -106,6 +121,24 @@ describe('CharactersPage progress gate', () => {
     mocks.refetchProgress.mockReset();
     mocks.resetIdentity.mockReset();
     mocks.refetchCharacters.mockReset();
+  });
+
+  it('loads self-scoped chat markers and keeps history available when sending is gated', () => {
+    mocks.characters = [{
+      id: 'character',
+      novel_id: 'novel',
+      name: 'Character',
+      first_appearance_chapter: 1,
+    }];
+    render(<CharactersPage />);
+
+    expect(mocks.characterQueryArgs[3]).toBe('self');
+    fireEvent.click(screen.getByRole('button', { name: 'Talk Character' }));
+    expect(mocks.chatPanelProps).toEqual({
+      canChat: false,
+      canReadHistory: true,
+      chatUnavailableReason: 'read_more',
+    });
   });
 
   it('offers the explicit self-identity recovery for an unavailable reader identity', () => {

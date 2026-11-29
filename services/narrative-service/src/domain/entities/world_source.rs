@@ -63,6 +63,14 @@ pub struct WorldSourceOperation {
     pub source_context: super::world_session::WorldEntryContext,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorldSourceReceipt {
+    pub operation_id: Uuid,
+    pub expected_turn_number: i64,
+    pub previous_source_chapter: i32,
+    pub source_chapter: i32,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum WorldSourceError {
     #[error("world source changed; reload the current world")]
