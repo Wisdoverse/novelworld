@@ -132,9 +132,9 @@ describe('WorldDashboard', () => {
     render(<WorldDashboard novelId="novel" view={view} />);
     await waitFor(() => expect(window.sessionStorage.getItem('novelworld:pending-world-turn:user:novel')).toBeNull());
     expect(screen.queryByRole('button', { name: '继续确认结果' })).toBeNull();
-    expect(screen.getByText(/行动未能完成，世界没有因此改变/)).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toBe('行动未能完成，世界没有因此改变。你可以选择新的行动。');
     act(() => setLocale('en'));
-    expect(screen.getByText(/failed before it changed your world/)).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toBe('The action failed before it changed your world. You can choose a new action.');
     expect(mocks.submit).not.toHaveBeenCalled();
   });
 
@@ -262,9 +262,9 @@ describe('WorldDashboard', () => {
     expect(screen.getByText('守门人')).toBeTruthy();
   });
 
-  it('keeps canon provenance distinct and retries a failed turn with the same key', async () => {
+  it('keeps canon provenance distinct and retries an unconfirmed turn with the same key', async () => {
     mocks.submit.mockRejectedValue(Object.assign(
-      new Error('已提交行动的记忆尚未确认'), { outcomeUnknown: true },
+      new Error('Network Error'), { outcomeUnknown: true },
     ));
     const page = render(<WorldDashboard novelId="novel" view={view} />);
 
@@ -295,7 +295,7 @@ describe('WorldDashboard', () => {
     expect(mocks.submit.mock.calls[0][0].expectedTurnNumber).toBe(1);
     expect(screen.queryByRole('button', { name: '放弃此请求' })).toBeNull();
     expect(screen.getByRole('alert').textContent).toContain('尚未确认这次行动的最终结果');
-    expect(screen.getByRole('alert').textContent).toContain('已提交行动的记忆尚未确认');
+    expect(screen.getByRole('alert').textContent).not.toContain('Network Error');
     page.rerender(
       <WorldDashboard
         novelId="novel"
@@ -366,7 +366,7 @@ describe('WorldDashboard', () => {
     fireEvent.change(intent, { target: { value: '违反规则的行动' } });
     fireEvent.click(screen.getByRole('button', { name: '执行行动' }));
 
-    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('请求已被明确拒绝'));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('请求已被明确拒绝；请根据最新世界状态修改行动后重试。'));
     expect(screen.queryByRole('button', { name: '继续确认结果' })).toBeNull();
     expect(intent.hasAttribute('disabled')).toBe(false);
     expect(window.sessionStorage.length).toBe(0);

@@ -13,7 +13,7 @@ test('a durable failed turn unlocks automatically without submitting the action 
   const reads: string[] = [];
   await page.route('**/api/narrative/*/world/turns', async route => {
     posts.push({ key: route.request().headers()['idempotency-key'], body: route.request().postDataJSON() });
-    await route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: { code: 'llm_error', message: 'Action generation failed' } }) });
+    await route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: { code: 'llm_error', message: 'Upstream model debug detail' } }) });
   });
   await page.route('**/api/narrative/*/world/turns/*', async route => {
     const key = route.request().url().split('/').pop()!;
@@ -24,7 +24,9 @@ test('a durable failed turn unlocks automatically without submitting the action 
   await page.getByRole('button', { name: locale === 'en' ? 'Write freely' : '自由输入', exact: true }).click();
   await page.getByRole('textbox', { name: locale === 'en' ? 'Your intent' : '你的意图' }).fill('寻找当前场景的线索');
   await page.getByRole('button', { name: locale === 'en' ? 'Execute action' : '执行行动', exact: true }).click();
-  await expect(page.getByText(locale === 'en' ? /failed before it changed your world/ : /行动未能完成，世界没有因此改变/)).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveText(locale === 'en'
+    ? 'The action failed before it changed your world. You can choose a new action.'
+    : '行动未能完成，世界没有因此改变。你可以选择新的行动。');
   await expect(page.getByRole('button', { name: locale === 'en' ? 'Check result' : '继续确认结果' })).toHaveCount(0);
   expect(posts).toHaveLength(1);
   expect(reads.length).toBeGreaterThan(0);
@@ -36,6 +38,26 @@ test('a durable failed turn unlocks automatically without submitting the action 
   await page.locator('section[aria-labelledby="living-world-title"]').screenshot({ path: testInfo.outputPath('failed-action-confirmation.png') });
 });
 
+for (const rejection of [
+  { name: 'validation rejection', status: 422, code: 'validation_error',
+    en: 'The request was explicitly rejected. Update your action using the latest world state and try again.',
+    zh: '请求已被明确拒绝；请根据最新世界状态修改行动后重试。' },
+  { name: 'rate limit', status: 429, code: 'rate_limited',
+    en: 'Too many requests. Wait a moment and try again.', zh: '请求过于频繁，请稍后重试。' },
+]) test(`a direct ${rejection.name} gives specific localized guidance and unlocks the action form`, async ({ page }) => {
+  await installStubs(page, { openWorld: true });
+  await page.route('**/api/narrative/*/world/turns', route => route.fulfill({
+    status: rejection.status, json: { error: { code: rejection.code, message: 'Raw rejection detail' } },
+  }));
+  await page.goto('/reader/novel-1/1');
+  const intent = page.getByRole('textbox', { name: locale === 'en' ? 'Your intent' : '你的意图' });
+  await intent.fill('寻找当前场景的线索');
+  await page.getByRole('button', { name: locale === 'en' ? 'Execute action' : '执行行动', exact: true }).click();
+  await expect(page.getByRole('alert')).toHaveText(locale === 'en' ? rejection.en : rejection.zh);
+  await expect(intent).toBeEnabled();
+  await expect(page.getByRole('button', { name: locale === 'en' ? 'Check result' : '继续确认结果' })).toHaveCount(0);
+});
+
 test('reload confirms the exact stored key with reads while a missing result remains locked', async ({ page }) => {
   await installStubs(page, { openWorld: true });
   let postedKey = '';
@@ -45,7 +67,7 @@ test('reload confirms the exact stored key with reads while a missing result rem
   await page.route('**/api/narrative/*/world/turns', async route => {
     posts++;
     postedKey = route.request().headers()['idempotency-key'];
-    await route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: { code: 'llm_error', message: 'Action generation failed' } }) });
+    await route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: { code: 'llm_error', message: 'Upstream model debug detail' } }) });
   });
   await page.route('**/api/narrative/*/world/turns/*', async route => {
     const key = route.request().url().split('/').pop()!;
@@ -58,6 +80,11 @@ test('reload confirms the exact stored key with reads while a missing result rem
   await page.getByRole('button', { name: locale === 'en' ? 'Execute action' : '执行行动', exact: true }).click();
   const confirm = page.getByRole('button', { name: locale === 'en' ? 'Check result' : '继续确认结果' });
   await expect(confirm).toBeEnabled();
+  const pending = page.getByRole('alert').filter({ has: confirm });
+  await expect(pending).toContainText(locale === 'en'
+    ? 'This action\'s final result is unconfirmed. The next turn is paused while its saved status is checked automatically, preventing duplicate actions.'
+    : '尚未确认这次行动的最终结果，因此暂时不能发起下一回合。正在自动读取保存状态，避免重复行动。');
+  await expect(pending).not.toContainText('Upstream model debug detail');
   await expect(page.getByRole('button', { name: locale === 'en' ? 'Execute action' : '执行行动', exact: true })).toBeDisabled();
   await confirm.click();
   await expect.poll(() => reads.length).toBeGreaterThanOrEqual(2);
@@ -66,7 +93,9 @@ test('reload confirms the exact stored key with reads while a missing result rem
   expect(JSON.parse(original!).idempotencyKey).toBe(postedKey);
   failed = true;
   await page.reload();
-  await expect(page.getByText(locale === 'en' ? /failed before it changed your world/ : /行动未能完成，世界没有因此改变/)).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveText(locale === 'en'
+    ? 'The action failed before it changed your world. You can choose a new action.'
+    : '行动未能完成，世界没有因此改变。你可以选择新的行动。');
   expect(reads.every(key => key === postedKey)).toBe(true);
   expect(posts).toBe(1);
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('novelworld:pending-world-turn:')))).toEqual([]);
