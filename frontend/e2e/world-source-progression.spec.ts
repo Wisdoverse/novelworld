@@ -1,7 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import type { WorldTurnJournalEntry } from '../src/shared/types';
 import { installStubs } from './stubs';
-import { OPEN_WORLD, PROGRESS, JOURNAL_ENTRY } from './fixtures';
+import { OPEN_WORLD, PROGRESS, JOURNAL_ENTRY, CHARACTER_ONE_ID } from './fixtures';
 import { expectNoA11yViolations, settleAnimations } from './helpers';
 
 function trackWorldTurnRecoveryRequests(page: Page) {
@@ -68,7 +68,7 @@ async function sourceWorld(page: Page, options: { loseResponse?: boolean; busy?:
       progressReads++;
       if (options.freshCharacterChapter && progressReads > 1) {
         progress = options.freshCharacterChapter;
-        return json({ ...PROGRESS, current_chapter: progress, reader_identity_type: 'character', reader_character_id: 'char-1', reader_identity: '沈知微' });
+        return json({ ...PROGRESS, current_chapter: progress, reader_identity_type: 'character', reader_character_id: CHARACTER_ONE_ID, reader_identity: '沈知微' });
       }
       if (options.failProgress && sourceRequests > 0) return json({ error: { code: 'temporary_unavailable', message: '暂时无法恢复进度' } }, 503);
       return json({ ...PROGRESS, current_chapter: progress });

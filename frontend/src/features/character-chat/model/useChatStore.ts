@@ -7,6 +7,11 @@ import {
   type ChatStreamPayload,
 } from '@/shared/api/client';
 import type { ChatMessage } from '@/shared/types';
+import { readerCharacterIdFromScope } from '@/shared/lib/readerIdentityScope';
+
+export function chatViewNeedsRefresh(code?: string): boolean {
+  return code === 'reading_context_changed' || code === 'not_found';
+}
 
 interface ChatTurn {
   turnId: string;
@@ -38,6 +43,7 @@ interface ChatState {
     currentChapter: number;
   }) => boolean;
   retryMessage: (sessionKey: string) => void;
+  discardFailedTurn: (sessionKey: string, turnId: string) => void;
   cancelMessage: (sessionKey: string, expectedTurnId?: string) => void;
   addMessage: (sessionKey: string, message: ChatMessage) => void;
   clearMessages: (sessionKey: string) => void;
@@ -178,6 +184,11 @@ export const useChatStore = create<ChatState>((set, get) => {
       const sessionKey = chatSessionKey(characterId, readerIdentityScope);
       const state = get();
       if (state.activeTurn[sessionKey] || state.failedTurn[sessionKey]) return false;
+      const expectedReaderCharacterId = readerIdentityScope === 'self'
+        ? undefined
+        : readerCharacterIdFromScope(readerIdentityScope);
+      if (readerIdentityScope === 'unresolved'
+        || (readerIdentityScope !== 'self' && !expectedReaderCharacterId)) return false;
       const turn: ChatTurn = {
         turnId: crypto.randomUUID(),
         sessionKey,
@@ -187,6 +198,10 @@ export const useChatStore = create<ChatState>((set, get) => {
           message,
           reader_identity: readerIdentity,
           current_chapter: currentChapter,
+          expected_chapter: currentChapter,
+          ...(expectedReaderCharacterId
+            ? { expected_reader_character_id: expectedReaderCharacterId }
+            : {}),
         },
       };
       const userMessage: ChatMessage = {
@@ -218,7 +233,7 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     retryMessage: sessionKey => {
       const failed = get().failedTurn[sessionKey];
-      if (!failed) return;
+      if (!failed || chatViewNeedsRefresh(failed.error.code)) return;
       get().cancelStream[sessionKey]?.();
       const turn: ChatTurn = {
         turnId: failed.turnId,
@@ -237,6 +252,18 @@ export const useChatStore = create<ChatState>((set, get) => {
       }));
       startTurn(turn, generation);
     },
+
+    discardFailedTurn: (sessionKey, turnId) => set(state => {
+      if (state.failedTurn[sessionKey]?.turnId !== turnId) return state;
+      return {
+        messages: {
+          ...state.messages,
+          [sessionKey]: (state.messages[sessionKey] || [])
+            .filter(message => message.turn_id !== turnId),
+        },
+        failedTurn: { ...state.failedTurn, [sessionKey]: undefined },
+      };
+    }),
 
     cancelMessage: (sessionKey, expectedTurnId) => {
       const state = get();

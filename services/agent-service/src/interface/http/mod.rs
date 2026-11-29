@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Json, Path, Query, State},
+    extract::{rejection::QueryRejection, DefaultBodyLimit, Json, Path, Query, State},
     http::{
         header::{CACHE_CONTROL, RETRY_AFTER},
         HeaderMap, HeaderValue, StatusCode,
@@ -14,7 +14,9 @@ use serde::{de::IgnoredAny, Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 use uuid::{Uuid, Variant, Version};
 
-use crate::application::handlers::{AgentCommandHandler, AgentRequestError, AgentStreamEvent};
+use crate::application::handlers::{
+    AgentCommandHandler, AgentRequestError, AgentStreamEvent, ExpectedReadingContext,
+};
 use crate::domain::entities::memory::MemoryLayer;
 use crate::domain::ports::{AccountExportPort, ReadinessProbe};
 use crate::domain::services::memory_manager::PermanentMemorySaveError;
@@ -222,6 +224,29 @@ where
     Ok(true)
 }
 
+fn provided_reader_character_id<'de, D>(deserializer: D) -> Result<Option<Option<Uuid>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<Uuid>::deserialize(deserializer).map(Some)
+}
+
+fn expected_reading_context(
+    chapter: Option<i32>,
+    reader_character_id: Option<Option<Uuid>>,
+) -> Result<Option<ExpectedReadingContext>, &'static str> {
+    match chapter {
+        Some(chapter) if chapter > 0 => Ok(Some(ExpectedReadingContext {
+            chapter,
+            reader_character_id: reader_character_id.flatten(),
+        })),
+        None if reader_character_id.is_none() => Ok(None),
+        _ => {
+            Err("expected_chapter must be a positive chapter when supplying a reading precondition")
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatRequest {
@@ -236,6 +261,10 @@ pub struct ChatRequest {
     pub reader_identity: Option<String>,
     #[serde(default)]
     pub current_chapter: Option<i32>,
+    #[serde(default)]
+    pub expected_chapter: Option<i32>,
+    #[serde(default, deserialize_with = "provided_reader_character_id")]
+    pub expected_reader_character_id: Option<Option<Uuid>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -317,6 +346,16 @@ fn application_error_response(
             StatusCode::CONFLICT,
             "world_revision_changed",
             "The reader world changed; retry the chat turn".to_string(),
+        ),
+        Some(AgentRequestError::ReadingContextChanged) => (
+            StatusCode::CONFLICT,
+            "reading_context_changed",
+            "Reading progress or identity changed; retry from the current chapter".to_string(),
+        ),
+        Some(AgentRequestError::ClientUpgradeRequired) => (
+            StatusCode::UPGRADE_REQUIRED,
+            "client_upgrade_required",
+            "Refresh the application before starting a new chat".to_string(),
         ),
         Some(AgentRequestError::Llm(_)) if llm_not_configured => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -414,10 +453,22 @@ async fn chat_stream(
         Ok(message) => message,
         Err(message) => return validation_error(message),
     };
+    let expected =
+        match expected_reading_context(req.expected_chapter, req.expected_reader_character_id) {
+            Ok(expected) => expected,
+            Err(message) => return validation_error(message),
+        };
 
     let handler = state.handler.clone();
     let source = match handler
-        .chat_stream(turn_id, character_id, user_id, req.novel_id, message)
+        .chat_stream_with_expected(
+            turn_id,
+            character_id,
+            user_id,
+            req.novel_id,
+            message,
+            expected,
+        )
         .await
     {
         Ok(source) => source,
@@ -450,12 +501,18 @@ async fn chat_stream(
                         }).to_string()));
                     break;
                 }
-                Err(_) => {
+                Err(error) => {
+                    let (code, message) = match error.downcast_ref::<AgentRequestError>() {
+                        Some(AgentRequestError::ReadingContextChanged) => (
+                            "reading_context_changed", "Reading progress or identity changed; retry from the current chapter",
+                        ),
+                        _ => ("turn_failed", "Response could not be completed; retry is safe"),
+                    };
                     yield Ok(Event::default()
                         .event("error")
                         .data(serde_json::json!({
-                            "code": "turn_failed",
-                            "message": "Response could not be completed; retry is safe",
+                            "code": code,
+                            "message": message,
                             "turn_id": turn_id
                         }).to_string()));
                     return;
@@ -508,10 +565,22 @@ async fn chat(
         Ok(message) => message,
         Err(message) => return validation_error(message),
     };
+    let expected =
+        match expected_reading_context(req.expected_chapter, req.expected_reader_character_id) {
+            Ok(expected) => expected,
+            Err(message) => return validation_error(message),
+        };
 
     match state
         .handler
-        .chat(turn_id, character_id, user_id, req.novel_id, message)
+        .chat_with_expected(
+            turn_id,
+            character_id,
+            user_id,
+            req.novel_id,
+            message,
+            expected,
+        )
         .await
     {
         Ok(response) => (
@@ -537,6 +606,10 @@ struct HistoryQuery {
     limit: i64,
     #[serde(default)]
     offset: i64,
+    #[serde(default)]
+    expected_chapter: Option<i32>,
+    #[serde(default)]
+    expected_reader_character_id: Option<Uuid>,
 }
 
 fn default_limit() -> i64 {
@@ -548,7 +621,7 @@ async fn get_history(
     State(state): State<AppState>,
     Path(character_id): Path<Uuid>,
     headers: HeaderMap,
-    Query(params): Query<HistoryQuery>,
+    query: Result<Query<HistoryQuery>, QueryRejection>,
 ) -> Response {
     let user_id = match extract_user_id(&headers) {
         Some(id) => id,
@@ -564,6 +637,12 @@ async fn get_history(
             )
         }
     };
+    let Ok(Query(params)) = query else {
+        return private_no_store((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": {"code": "validation_error", "message": "Invalid history query"}})),
+        ).into_response());
+    };
     if !(1..=MAX_HISTORY_LIMIT).contains(&params.limit)
         || !(0..=MAX_HISTORY_OFFSET).contains(&params.offset)
     {
@@ -571,10 +650,17 @@ async fn get_history(
             "limit must be between 1 and {MAX_HISTORY_LIMIT}; offset must be between 0 and {MAX_HISTORY_OFFSET}"
         )));
     }
+    let expected = match expected_reading_context(
+        params.expected_chapter,
+        params.expected_reader_character_id.map(Some),
+    ) {
+        Ok(expected) => expected,
+        Err(message) => return private_no_store(validation_error(message)),
+    };
     private_no_store(
         match state
             .handler
-            .get_history(character_id, user_id, params.limit, params.offset)
+            .get_history_with_expected(character_id, user_id, params.limit, params.offset, expected)
             .await
         {
             Ok(messages) => (

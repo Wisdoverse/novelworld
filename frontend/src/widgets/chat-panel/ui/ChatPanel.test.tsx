@@ -1,6 +1,6 @@
 import { beforeEach as beforeLocaleTest } from 'vitest';
 import { setLocale } from '@/shared/lib/i18n';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   chatSessionKey,
@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
     data: [] as ChatMessage[],
     isLoading: false,
     isError: false,
+    error: undefined as unknown,
     refetch: vi.fn(),
   },
   historyByScope: {} as Record<string, ChatMessage[]>,
@@ -37,6 +38,7 @@ vi.mock('@/features/character-chat', async () => {
       mocks.historyScope = identityScope;
       return {
         ...mocks.history,
+        error: mocks.history.error,
         data: mocks.historyByScope[identityScope] ?? mocks.history.data,
       };
     },
@@ -70,6 +72,7 @@ describe('ChatPanel history', () => {
     mocks.history.data = [];
     mocks.history.isLoading = false;
     mocks.history.isError = false;
+    mocks.history.error = undefined;
     mocks.history.refetch.mockReset();
     mocks.historyByScope = {};
     mocks.historyEnabled = false;
@@ -88,6 +91,7 @@ describe('ChatPanel history', () => {
     const session: ChatMessage[] = [
       { ...base, id: 'local-user', turn_id: 'turn-1', role: 'user', content: '重复', chapter_context: 1 },
       { ...base, id: 'future', turn_id: 'turn-2', role: 'character', content: '未来', chapter_context: 2 },
+      { ...base, id: 'unmarked', role: 'character', content: '无章节标记' },
     ];
 
     expect(mergeVisibleChatMessages(history, session, 1).map(message => message.content))
@@ -126,7 +130,7 @@ describe('ChatPanel history', () => {
           payload: {
             novel_id: 'novel',
             message: 'first',
-            current_chapter: 1,
+            current_chapter: 1, expected_chapter: 1,
           },
           error: { code: 'stream_error', message: '生成失败，请重试' },
         },
@@ -156,11 +160,124 @@ describe('ChatPanel history', () => {
     expect(screen.getByRole('button', { name: 'Send message' }).hasAttribute('disabled')).toBe(true);
   });
 
+  it.each(['reading_context_changed', 'not_found'])('hides cached chat on %s until refreshed history succeeds', async code => {
+    setLocale('en');
+    const failedTurn = {
+      turnId: 'context-conflict',
+      sessionKey: selfSession,
+      characterId: character.id,
+      payload: {
+        novel_id: 'novel', message: 'already submitted', current_chapter: 1, expected_chapter: 1,
+      },
+      error: { code, message: 'stale' },
+    };
+    const saved = {
+      id: 'saved', role: 'character', content: 'Cached server reply',
+      character_id: character.id, chapter_context: 1, created_at: '2026-09-05T00:00:00Z',
+    } satisfies ChatMessage;
+    mocks.history.data = [saved];
+    useChatStore.setState({
+      messages: { [selfSession]: [
+        { ...saved, id: 'local', content: 'Cached session reply' },
+        { ...saved, id: 'pending', turn_id: failedTurn.turnId, role: 'user', content: 'Pending user message' },
+      ] },
+      failedTurn: { [selfSession]: failedTurn },
+    });
+    let finishProgress!: (success: false) => void;
+    const progress = new Promise<false>(resolve => { finishProgress = resolve; });
+    const refreshContext = vi.fn().mockReturnValueOnce(progress).mockResolvedValue('unchanged');
+    mocks.history.refetch
+      .mockResolvedValueOnce({ isSuccess: false })
+      .mockResolvedValueOnce({ isSuccess: false, error: {
+        isAxiosError: true, response: { data: { error: { code: 'reading_context_changed' } } },
+      } })
+      .mockResolvedValue({ isSuccess: true });
+
+    render(<ChatPanel character={character} novelId="novel" currentChapter={1}
+      readerIdentityScope="self" canChat isOpen onClose={() => undefined}
+      onRefreshReadingContext={refreshContext} />);
+
+    expect(refreshContext).toHaveBeenCalledOnce();
+    expect(screen.queryByText('Cached server reply')).toBeNull();
+    expect(screen.queryByText('Cached session reply')).toBeNull();
+    expect(screen.queryByText('Pending user message')).toBeNull();
+    expect(screen.getByRole('textbox').hasAttribute('disabled')).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Refresh reading progress' })).toBeNull();
+    await act(async () => { finishProgress(false); });
+
+    expect(screen.queryByText('Cached server reply')).toBeNull();
+    expect(screen.getByRole('textbox').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh reading progress' }));
+    const retryHistory = await screen.findByRole('button', { name: 'Retry loading' });
+    expect(mocks.history.refetch).toHaveBeenCalledOnce();
+    expect(useChatStore.getState().failedTurn[selfSession]).toEqual(failedTurn);
+    expect(screen.queryByText('Cached session reply')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Refresh reading progress' })).toBeNull();
+
+    fireEvent.click(retryHistory);
+    const refreshAgain = await screen.findByRole('button', { name: 'Refresh reading progress' });
+    expect(screen.queryByText('Cached server reply')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry loading' })).toBeNull();
+    fireEvent.click(refreshAgain);
+    expect(await screen.findByText('Cached server reply')).toBeTruthy();
+    expect(screen.getByText('Cached session reply')).toBeTruthy();
+    expect(screen.queryByText('Pending user message')).toBeNull();
+    expect(screen.getByRole('textbox').hasAttribute('disabled')).toBe(false);
+    expect(useChatStore.getState().failedTurn[selfSession]).toBeUndefined();
+    expect(refreshContext.mock.calls).toHaveLength(3);
+    expect(mocks.history.refetch.mock.calls).toHaveLength(3);
+  });
+
+  it('reconciles each new history conflict after recovery and hides an active stream while blocked', async () => {
+    setLocale('en');
+    const contextError = () => ({
+      isAxiosError: true,
+      response: { data: { error: { code: 'reading_context_changed' } } },
+    });
+    const refreshContext = vi.fn().mockResolvedValueOnce('unchanged').mockResolvedValue(false);
+    mocks.history.refetch.mockImplementation(async () => {
+      mocks.history.isError = false;
+      mocks.history.error = undefined;
+      return { isSuccess: true };
+    });
+    useChatStore.setState({
+      streamingText: { [selfSession]: 'Active stream text' },
+      isStreaming: { [selfSession]: true },
+      activeTurn: { [selfSession]: {
+        turnId: 'active', sessionKey: selfSession, characterId: character.id,
+        payload: { novel_id: 'novel', message: 'Question', current_chapter: 1, expected_chapter: 1 },
+      } },
+    });
+    const panel = () => <ChatPanel character={character} novelId="novel" currentChapter={1}
+      readerIdentityScope="self" canChat canReadHistory isOpen onClose={() => undefined}
+      onRefreshReadingContext={refreshContext} />;
+
+    const { rerender } = render(panel());
+    expect(screen.getByText('Active stream text')).toBeTruthy();
+
+    mocks.history.isError = true;
+    mocks.history.error = contextError();
+    rerender(panel());
+    expect(refreshContext).toHaveBeenCalledOnce();
+    expect(screen.queryByText('Active stream text')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Refresh reading progress' })).toBeNull();
+    expect(await screen.findByText('Active stream text')).toBeTruthy();
+
+    mocks.history.isError = true;
+    mocks.history.error = contextError();
+    rerender(panel());
+    expect(await screen.findByRole('button', { name: 'Refresh reading progress' })).toBeTruthy();
+    expect(screen.queryByText('Active stream text')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry loading' })).toBeNull();
+    expect(refreshContext.mock.calls).toHaveLength(2);
+    expect(mocks.history.refetch).toHaveBeenCalledOnce();
+  });
+
   it('updates a cancelled notice without replacing its retry identity or sending a message', () => {
     const cancel = vi.fn();
     const turn = {
       turnId: 'cancelled-turn', sessionKey: selfSession, characterId: character.id,
-      payload: { novel_id: 'novel', message: '原始问题', current_chapter: 1 },
+      payload: { novel_id: 'novel', message: '原始问题', current_chapter: 1, expected_chapter: 1 },
     };
     useChatStore.setState({
       activeTurn: { [selfSession]: turn },
@@ -184,6 +301,14 @@ describe('ChatPanel history', () => {
   });
 
   it('waits for committed reading progress before loading history', () => {
+    mocks.history.data = [{
+      id: 'stale',
+      role: 'character',
+      content: '不应显示的旧对话',
+      character_id: character.id,
+      chapter_context: 2,
+      created_at: '2026-08-23T00:00:00Z',
+    }];
     render(
       <ChatPanel
         character={character}
@@ -197,6 +322,56 @@ describe('ChatPanel history', () => {
     );
 
     expect(mocks.historyEnabled).toBe(false);
+    expect(screen.queryByText('不应显示的旧对话')).toBeNull();
+  });
+
+  it('keeps in-scope history visible and load retryable when sending is unavailable', () => {
+    mocks.history.data = [{
+      id: 'saved',
+      role: 'character',
+      content: '已保存的对话',
+      character_id: character.id,
+      chapter_context: 2,
+      created_at: '2026-08-23T00:00:00Z',
+    }];
+
+    const { rerender } = render(
+      <ChatPanel
+        character={character}
+        novelId="novel"
+        currentChapter={2}
+        readerIdentityScope="self"
+        canChat={false}
+        canReadHistory
+        chatUnavailableReason="read_more"
+        isOpen
+        onClose={() => undefined}
+      />,
+    );
+
+    expect(mocks.historyEnabled).toBe(true);
+    expect(screen.getByText('已保存的对话')).toBeTruthy();
+    expect(screen.getByText(/继续阅读故事后即可解锁发送/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '发送消息' }).hasAttribute('disabled')).toBe(true);
+
+    mocks.history.isError = true;
+    rerender(
+      <ChatPanel
+        character={character}
+        novelId="novel"
+        currentChapter={2}
+        readerIdentityScope="self"
+        canChat={false}
+        canReadHistory
+        chatUnavailableReason="self_mode"
+        isOpen
+        onClose={() => undefined}
+      />,
+    );
+
+    expect(mocks.historyEnabled).toBe(true);
+    expect(screen.getByRole('button', { name: '重试加载' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: '发送消息' }).hasAttribute('disabled')).toBe(true);
   });
 
   it('uses generic role and avatar fallbacks for a progress-redacted character', () => {
@@ -261,7 +436,7 @@ describe('ChatPanel history', () => {
           payload: {
             novel_id: 'novel',
             message: '继续',
-            current_chapter: 2,
+            current_chapter: 2, expected_chapter: 2,
           },
         },
       },
@@ -297,7 +472,7 @@ describe('ChatPanel history', () => {
       isStreaming: { [selfSession]: true },
       activeTurn: { [selfSession]: {
         turnId: 'pending-turn', sessionKey: selfSession, characterId: character.id,
-        payload: { novel_id: 'novel', message: '未提交的问题', current_chapter: 1 },
+        payload: { novel_id: 'novel', message: '未提交的问题', current_chapter: 1, expected_chapter: 1 },
       } },
     });
     render(<ChatPanel character={character} novelId="novel" currentChapter={1}
@@ -323,7 +498,7 @@ describe('ChatPanel history', () => {
           payload: {
             novel_id: 'old-novel',
             message: '继续',
-            current_chapter: 1,
+            current_chapter: 1, expected_chapter: 1,
           },
         },
       },

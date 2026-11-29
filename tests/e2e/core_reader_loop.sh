@@ -111,9 +111,29 @@ pause
   "$api/progress/$novel_id/identity"
 
 pause
+early_characters=$("${curl_cmd[@]}" "${auth[@]}" "$api/novels/$novel_id/characters?chapter_chat=true")
+early_character_id=$(json_get "value[0]['id']" <<<"$early_characters")
+python3 -c 'import json,sys; c=json.load(sys.stdin)[0]; assert c["name"]=="林岚" and c["chapter_chat_through"]==1 and "world_summary" not in c and "chapter_chat_v1" not in c' <<<"$early_characters"
+early_turn_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+early_payload="\"message\":\"你在寻找谁？\",\"novel_id\":\"$novel_id\""
+early_args=(-H 'Content-Type: application/json' -H "Idempotency-Key: $early_turn_id")
+pause
+[ "$(curl --connect-timeout 5 --max-time 120 --silent --show-error --output /dev/null --write-out '%{http_code}' \
+  "${auth[@]}" "${early_args[@]}" --data "{$early_payload,\"current_chapter\":1}" "$api/chat/$early_character_id")" = 426 ]
+pause
+early_chat=$("${curl_cmd[@]}" "${auth[@]}" "${early_args[@]}" --data "{$early_payload,\"expected_chapter\":1}" "$api/chat/$early_character_id")
+python3 -c 'import json,sys; c=json.load(sys.stdin); assert c["committed"] and not c["replayed"] and c["message"]' <<<"$early_chat"
+
+pause
 "${curl_cmd[@]}" --output /dev/null "${auth[@]}" \
   -X PUT -H 'Content-Type: application/json' --data '{"current_chapter":2}' \
   "$api/progress/$novel_id"
+
+pause
+early_calls=$("${curl_cmd[@]}" "$stub/__control__/stats" | json_get "value['calls']['chat']")
+early_replay=$("${curl_cmd[@]}" "${auth[@]}" "${early_args[@]}" --data "{$early_payload,\"expected_chapter\":2}" "$api/chat/$early_character_id")
+python3 -c 'import json,sys; first,replay=map(json.loads,sys.argv[1:]); assert replay["replayed"] and replay["committed"] and replay["message"]==first["message"]' "$early_chat" "$early_replay"
+[ "$("${curl_cmd[@]}" "$stub/__control__/stats" | json_get "value['calls']['chat']")" = "$early_calls" ]
 
 pause
 blocked_branch_status=$(curl --connect-timeout 5 --max-time 120 --silent --show-error \
@@ -169,8 +189,11 @@ grep -Fq 'event: done' <<<"$stream"
 grep -Fq '"committed":true' <<<"$stream"
 
 pause
-history=$("${curl_cmd[@]}" "${auth[@]}" "$api/chat/$character_id/history")
-python3 -c "import json,sys; value=json.load(sys.stdin); assert value['count']==2; assert {m['role'] for m in value['messages']}=={'user','character'}" <<<"$history"
+legacy_history=$("${curl_cmd[@]}" "${auth[@]}" "$api/chat/$character_id/history")
+python3 -c 'import json,sys; value=json.load(sys.stdin); assert value["count"]==2; assert all(m["chapter_context"]==2 for m in value["messages"])' <<<"$legacy_history"
+pause
+history=$("${curl_cmd[@]}" "${auth[@]}" "$api/chat/$character_id/history?expected_chapter=2")
+python3 -c "import json,sys; value=json.load(sys.stdin); assert value['count']==4; assert {(m['role'],m['chapter_context']) for m in value['messages']}=={(role,chapter) for role in ('user','character') for chapter in (1,2)}" <<<"$history"
 
 pause
 node=$("${curl_cmd[@]}" "${auth[@]}" "$api/narrative/$novel_id/1")
