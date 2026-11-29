@@ -1294,9 +1294,12 @@ regenerating or recommitting the world turn. Dependency failure, identity
 change, ambiguous acknowledgement, and invalid persisted data MUST also leave
 the row `pending` rather than discard a committed fact.
 The successful world-turn POST MUST include its terminal
-`memory_projection_status`. A browser that receives that terminal response MAY
-clear the pending request immediately; compatibility with an older response
-shape MAY confirm the journal row before clearing.
+`memory_projection_status`. Before clearing a committed request, the browser
+MUST confirm the exact turn key and a freshly loaded active world view for
+the same user and novel at or beyond the committed turn number. The terminal
+POST establishes projection status even after the bounded journal drops that
+turn. For older POST responses, a matching terminal journal entry establishes
+projection status.
 
 Before sending a world turn, the browser MUST store the bounded, validated
 `(action, expected_turn_number, Idempotency-Key)` tuple per `(user, novel)` in
@@ -1304,9 +1307,9 @@ Before sending a world turn, the browser MUST store the bounded, validated
 the result is ambiguous it MUST prevent a different action, restore the same
 tuple across a same-tab reload or remount, and offer only same-key confirmation.
 A matching committed journal row remains ambiguous while
-`memory_projection_status = pending`; the browser MUST clear the stored request
-only after that row reaches `saved`/`skipped`, or after an explicit terminal
-rejection of the original POST establishes that no commit occurred. When local
+`memory_projection_status = pending`. An explicit terminal rejection of the
+original POST also allows the browser to clear the stored request when the
+rejection establishes that no commit occurred. When local
 storage is absent but the authoritative bounded journal contains its unique
 `pending` row, the browser MUST reconstruct the exact action, turn UUID, and
 `turn_number - 1` expected revision, lock the form, and offer same-key
@@ -1317,13 +1320,14 @@ valid against its sealed entry context. The view MUST reject repeated world-
 state drift rather than mix that claim with another revision. The browser MUST
 prefer either server-owned pending form over stale browser storage, lock the
 form, and require explicit same-key confirmation; expired-lease supersession
-remains unchanged. A failed
-confirmation refresh after a successful POST remains ambiguous regardless of
-that refresh response's status. `sessionStorage` covers the interval before a
+remains unchanged. An unavailable world view, a failed refresh, a different
+user or novel, or a view older than the committed turn leaves the result
+ambiguous after a successful POST. `sessionStorage` covers the interval before a
 commit becomes journal-visible; committed-pending recovery does not depend on
 the original tab. While a matching request remains pending, the current page
 MUST poll the authoritative view at a bounded fixed interval and stop after a
-terminal state. Same-key user confirmation remains a compatibility fallback
+terminal state. A missing world view during same-tab recovery MUST pause world
+entry, branch actions, and chat until the scoped world view returns. Same-key user confirmation remains a compatibility fallback
 alongside the autonomous server scan.
 When first-run setup, login, registration, or session confirmation establishes the authenticated
 principal, the browser MUST remove NovelWorld pending world-turn records for

@@ -159,7 +159,12 @@ Later checks use the committed score. The reader shows the complete latest
 narrative once, with a journal link back to it.
 
 An ambiguous world-action response keeps the original user/novel-scoped key.
-The reader automatically confirms that exact key through the read-only
+A successful turn POST also keeps the key until a refreshed world view for
+the same user and novel reaches the committed turn. A terminal POST can
+confirm its memory projection after the bounded journal drops the turn.
+If a same-tab reload cannot restore the world while that key is stored,
+the reader pauses new actions and automatically retries the world read.
+The reader automatically confirms an unresolved key through the read-only
 `GET /narrative/{novel_id}/world/turns/{turn_id}` endpoint. It returns only owned
 status metadata with a five-second deadline and private, no-store caching.
 Durable failure releases the lock only after the fresh world is visible;

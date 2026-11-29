@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { installStubs } from './stubs';
+import { OPEN_WORLD, WORLD_TURN_RESULT } from './fixtures';
 
 for (const locale of ['en', 'zh-CN'] as const) test.describe(locale, () => {
   test.beforeEach(async ({ page }) => {
@@ -69,6 +70,83 @@ test('reload confirms the exact stored key with reads while a missing result rem
   expect(reads.every(key => key === postedKey)).toBe(true);
   expect(posts).toBe(1);
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('novelworld:pending-world-turn:')))).toEqual([]);
+});
+
+test('a terminal POST recovers the exact key after a 404 and reload', async ({ page }) => {
+  await page.clock.install();
+  await installStubs(page, { openWorld: true });
+  const posts: Array<{ key: string; expectedTurn: number }> = [];
+  const reads: string[] = [];
+  const storageKey = 'novelworld:pending-world-turn:user-1:novel-1';
+  const committed = {
+    ...OPEN_WORLD,
+    session: { ...OPEN_WORLD.session, turn_number: OPEN_WORLD.session.turn_number + 1 },
+    world_state: { ...OPEN_WORLD.world_state, updated_at: '2025-01-01T00:00:01Z' },
+    journal: [],
+  };
+  let worldState: 'initial' | 'missing' | 'committed' = 'initial';
+  let missingReads = 0;
+  const unexpectedWrites: string[] = [];
+  await page.route('**/api/narrative/*/world', route => {
+    if (route.request().method() === 'POST') {
+      unexpectedWrites.push('world started');
+      return route.fallback();
+    }
+    if (worldState === 'missing') {
+      missingReads++;
+      return route.fulfill({ status: 404, json: { error: { code: 'not_found' } } });
+    }
+    return route.fulfill({ json: worldState === 'committed' ? committed : OPEN_WORLD });
+  });
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'POST' && (path.endsWith('/narrative/choose') || path.endsWith('/world/source'))) {
+      unexpectedWrites.push(path);
+    }
+  });
+  await page.route('**/api/narrative/*/world/turns', async route => {
+    const key = route.request().headers()['idempotency-key'];
+    posts.push({ key, expectedTurn: route.request().postDataJSON().expected_turn_number });
+    worldState = 'missing';
+    await route.fulfill({ json: { ...WORLD_TURN_RESULT, turn_id: key, world_state: committed.world_state } });
+  });
+  await page.route('**/api/narrative/*/world/turns/*', async route => {
+    const key = new URL(route.request().url()).pathname.split('/').pop()!;
+    reads.push(key);
+    await route.fulfill({ json: { turn_id: key, status: 'completed', memory_projection_status: 'saved' } });
+  });
+
+  await page.goto('/reader/novel-1/1');
+  await page.getByRole('button', { name: locale === 'en' ? 'Write freely' : '自由输入', exact: true }).click();
+  await page.getByRole('textbox', { name: locale === 'en' ? 'Your intent' : '你的意图' }).fill('寻找当前场景的线索');
+  const execute = page.getByRole('button', { name: locale === 'en' ? 'Execute action' : '执行行动', exact: true });
+  await execute.click();
+
+  const confirm = page.getByRole('button', { name: locale === 'en' ? 'Check result' : '继续确认结果' });
+  await expect(confirm).toBeEnabled();
+  await expect(execute).toBeDisabled();
+  await expect.poll(() => reads.length).toBeGreaterThan(0);
+  const original = await page.evaluate(key => sessionStorage.getItem(key), storageKey);
+  expect(JSON.parse(original!)).toMatchObject({ idempotencyKey: posts[0].key, expectedTurnNumber: posts[0].expectedTurn });
+
+  await page.reload();
+  await expect(page.getByText(locale === 'en' ? 'Open world failed to load. New actions are paused.' : '开放世界加载失败，已暂停新的行动。', { exact: true })).toBeVisible();
+  await expect(execute).toHaveCount(0);
+  await expect(page.locator('#enter-world-title')).toHaveCount(0);
+  expect(await page.evaluate(key => sessionStorage.getItem(key), storageKey)).toBe(original);
+  const missingReadsBeforeRecovery = missingReads;
+  const confirmationReadsBeforeRecovery = reads.length;
+
+  worldState = 'committed';
+  await page.clock.fastForward(10_000);
+  await expect(page.locator('#living-world-title')).toBeVisible();
+  await expect(confirm).toHaveCount(0);
+  await expect.poll(() => page.evaluate(key => sessionStorage.getItem(key), storageKey)).toBeNull();
+  expect(missingReadsBeforeRecovery).toBeGreaterThan(1);
+  expect(reads.length).toBeGreaterThan(confirmationReadsBeforeRecovery);
+  expect(unexpectedWrites).toEqual([]);
+  expect(reads.every(key => key === posts[0].key)).toBe(true);
+  expect(posts).toHaveLength(1);
 });
 
 });
