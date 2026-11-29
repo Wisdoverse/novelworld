@@ -1,7 +1,9 @@
 export {
   advanceWorldSource,
+  confirmWorldSource,
   fetchOpenWorld,
   isNarrativeChoiceConflict,
+  isOpenWorldInScope,
   isWorldTurnOutcomeUnknown,
   narrativeKeys,
   suggestWorldAction,

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::domain::entities::world_source::{
     WorldSourceCommand, WorldSourceDelta, WorldSourceError, WorldSourceOperation,
+    WorldSourceReceipt,
 };
 use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
@@ -144,9 +145,7 @@ impl PgWorldStateRepository {
 
 #[async_trait]
 impl WorldStateRepository for PgWorldStateRepository {
-    async fn get_or_create(&self, user_id: Uuid, novel_id: Uuid) -> Result<WorldState> {
-        self.ensure_default_world_state(user_id, novel_id).await?;
-
+    async fn get(&self, user_id: Uuid, novel_id: Uuid) -> Result<Option<WorldState>> {
         let row = sqlx::query_as::<_, WorldStateRow>(
             r#"
             SELECT user_id, novel_id, state, updated_at
@@ -156,11 +155,20 @@ impl WorldStateRepository for PgWorldStateRepository {
         )
         .bind(user_id)
         .bind(novel_id)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        let state = WorldState::from(row);
-        state.player_entity()?;
+        let state = row.map(WorldState::from);
+        if let Some(state) = &state {
+            state.player_entity()?;
+        }
         Ok(state)
+    }
+
+    async fn get_or_create(&self, user_id: Uuid, novel_id: Uuid) -> Result<WorldState> {
+        self.ensure_default_world_state(user_id, novel_id).await?;
+        self.get(user_id, novel_id)
+            .await?
+            .ok_or_else(|| sqlx::Error::RowNotFound.into())
     }
 
     async fn create_player_entity(&self, player: &PlayerEntity) -> Result<PlayerEntity> {
@@ -271,6 +279,33 @@ impl WorldStateRepository for PgWorldStateRepository {
             "SELECT id,user_id,novel_id,expected_turn_number,previous_source_chapter,source_chapter,source_context,request_fingerprint \
              FROM world_source_operations WHERE id=$1",
         ).bind(operation_id).fetch_optional(&self.pool).await?.map(TryInto::try_into).transpose()
+    }
+
+    async fn confirm_source_operation(
+        &self,
+        user_id: Uuid,
+        novel_id: Uuid,
+        operation_id: Uuid,
+    ) -> Result<Option<WorldSourceReceipt>> {
+        let row = sqlx::query_as::<_, (Uuid, i64, i32, i32)>(
+            "SELECT id, expected_turn_number, previous_source_chapter, source_chapter
+             FROM world_source_operations WHERE user_id = $1 AND novel_id = $2 AND id = $3",
+        )
+        .bind(user_id)
+        .bind(novel_id)
+        .bind(operation_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(
+            |(operation_id, expected_turn_number, previous_source_chapter, source_chapter)| {
+                WorldSourceReceipt {
+                    operation_id,
+                    expected_turn_number,
+                    previous_source_chapter,
+                    source_chapter,
+                }
+            },
+        ))
     }
 
     async fn extend_world_source(

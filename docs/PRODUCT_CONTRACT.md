@@ -78,8 +78,12 @@ world authority. The original entry, rules, character and committed history
 remain intact. Admission itself performs no generation or dice roll. Subsequent
 ordinary actions consume the effective source context; the extract may contain
 no newly eligible event, and failed dice checks retain their usual meaning.
-Unknown or partial outcomes retain the exact operation key. Reading rewinds
-hide later derived content. Matching Novel, Narrative and frontend versions are
+If the admission response is lost, the reader automatically checks the original
+operation key. A committed receipt lets the reader reopen the current authorized
+chapter without another admission or progress write. If refreshing the world
+fails after confirmation, retrying the refresh only reads the current state.
+If the service cannot confirm the key, the reader retains it for explicit
+recovery. Reading rewinds hide later derived content. Matching Novel, Narrative and frontend versions are
 required before exposing this operation; 0036 prevents unsupported rollback.
 [ADR 0013](./adr/0013-same-world-source-progression.md) defines compatibility and
 [evidence issue #467](https://github.com/Wisdoverse/novelworld/issues/467) tracks

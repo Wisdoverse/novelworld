@@ -56,6 +56,16 @@ view is eligible. Unresolved turns, projections, stored requests and source
 operations retain their existing locks. No next-scene click is required during
 normal progression; ambiguous outcomes retain explicit recovery.
 
+On November 29, 2026, the recovery contract gained a read-only receipt lookup.
+Narrative reads the committed turn and chapter coordinates by user, novel and
+operation key. The reader checks the receipt after a lost response or reload.
+It then reads the visible world and saved progress before navigating. Novel
+provides a separate saved-progress read because its ordinary read can create
+the first progress row. An absent receipt leaves the pending key available
+for explicit recovery. Deploy the saved-progress read in Novel, then Narrative,
+then the reader. Roll back in reverse order to keep these reads available.
+[Issue #694](https://github.com/Wisdoverse/novelworld/issues/694) tracks this change.
+
 Source orchestration reads fresh progress before every progress advance,
 including exact-key retries, and pauses an observed automatic rewind. It sends
 the optional `expected_current_chapter` snapshot to Novel. The owner atomically

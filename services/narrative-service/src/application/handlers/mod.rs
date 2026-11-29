@@ -24,7 +24,9 @@ use crate::domain::entities::world_session::{
     MAX_CHARACTER_CONTEXT_TEXT_CHARS, MAX_CHARACTER_RECENT_ACTIONS, MAX_CHARACTER_RECENT_EVENTS,
     MAX_RECENT_WORLD_NARRATIVE_CHARS, MAX_RECENT_WORLD_TURNS,
 };
-use crate::domain::entities::world_source::{WorldSourceCommand, WorldSourceError};
+use crate::domain::entities::world_source::{
+    WorldSourceCommand, WorldSourceError, WorldSourceReceipt,
+};
 use crate::domain::ports::{
     ActionAdjudicationPort, ActionSuggestionPort, AgentMemoryPort, DiceRollerPort, LlmPort,
     NarrativeLlmTask,
@@ -33,9 +35,9 @@ use crate::domain::repositories::{
     BeginWorldTurn, ChapterInfo, ChapterReadRepository, CharacterBrief,
     CharacterContextSnapshotRepository, ChoiceCommit, GameRuleTemplateRequestError,
     MemoryProjectionStatus, NarrativeNodeRepository, NovelInfo, PlayerChapter, PlayerChapterOrigin,
-    PlayerChapterRepository, RecoverableWorldTurn, UserChoiceRecord, UserChoiceRepository,
-    WorldStateRepository, WorldTurnClaim, WorldTurnConfirmation, WorldTurnJournalEntry,
-    WorldTurnRepository, WorldTurnResult,
+    PlayerChapterRepository, ReadingProgressSnapshot, RecoverableWorldTurn, UserChoiceRecord,
+    UserChoiceRepository, WorldStateRepository, WorldTurnClaim, WorldTurnConfirmation,
+    WorldTurnJournalEntry, WorldTurnRepository, WorldTurnResult,
 };
 use crate::domain::services::narrative_engine::{
     build_branch_prompt, build_player_chapter_prompt, is_chinese_narrative, parse_generated_branch,
@@ -44,6 +46,7 @@ use crate::domain::services::narrative_transition::{
     build_transition_prompt, parse_transition, CanonEntityRef, NarrativeTransition,
 };
 
+const WORLD_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_NARRATIVE_PROMPT_BYTES: usize = 32 * 1024;
 const MAX_NARRATIVE_PROMPT_CHARS: usize = 16_000;
 const BRANCH_NODE_TIMEOUT: Duration = Duration::from_secs(280);
@@ -1389,12 +1392,14 @@ impl NarrativeCommandHandler {
         novel_id: Uuid,
     ) -> NarrativeResult<OpenWorldView> {
         self.owned_novel(novel_id, user_id).await?;
-        self.require_self_reader_identity(user_id, novel_id).await?;
+        self.require_saved_progress_visible(user_id, novel_id, None)
+            .await?;
         let state = self
             .world_state_repo
-            .get_or_create(user_id, novel_id)
+            .get(user_id, novel_id)
             .await
-            .map_err(NarrativeError::Internal)?;
+            .map_err(NarrativeError::Internal)?
+            .ok_or(NarrativeError::NotFound)?;
         self.open_world_view(user_id, novel_id, state).await
     }
 
@@ -1404,7 +1409,7 @@ impl NarrativeCommandHandler {
         novel_id: Uuid,
         turn_id: Uuid,
     ) -> NarrativeResult<WorldTurnConfirmation> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(WORLD_CONFIRMATION_TIMEOUT, async {
             self.owned_novel(novel_id, user_id).await?;
             self.require_self_reader_identity(user_id, novel_id).await?;
             let confirmation = self
@@ -1418,23 +1423,69 @@ impl NarrativeCommandHandler {
                 .get_reading_progress(novel_id, user_id)
                 .await
                 .map_err(NarrativeError::Unavailable)?;
-            if !progress.reader_identity_is_self {
-                return Err(NarrativeError::Conflict(
-                    "Player and open-world access require the self reader identity".into(),
-                ));
-            }
-            if confirmation
-                .source_chapter_high_water
-                .is_some_and(|chapter| progress.current_chapter < chapter)
-            {
-                return Err(NarrativeError::ReadingProgressBehindWorld);
-            }
+            Self::require_progress_visible(progress, confirmation.source_chapter_high_water)?;
             Ok(confirmation)
         })
         .await
         .map_err(|_| {
             NarrativeError::Internal(anyhow::anyhow!("world turn confirmation deadline"))
         })?
+    }
+
+    pub async fn confirm_world_source(
+        &self,
+        user_id: Uuid,
+        novel_id: Uuid,
+        operation_id: Uuid,
+    ) -> NarrativeResult<WorldSourceReceipt> {
+        tokio::time::timeout(WORLD_CONFIRMATION_TIMEOUT, async {
+            self.owned_novel(novel_id, user_id).await?;
+            self.require_saved_progress_visible(user_id, novel_id, None)
+                .await?;
+            let receipt = self
+                .world_state_repo
+                .confirm_source_operation(user_id, novel_id, operation_id)
+                .await
+                .map_err(NarrativeError::Internal)?
+                .ok_or(NarrativeError::NotFound)?;
+            self.require_saved_progress_visible(user_id, novel_id, Some(receipt.source_chapter))
+                .await?;
+            Ok(receipt)
+        })
+        .await
+        .map_err(|_| {
+            NarrativeError::Internal(anyhow::anyhow!("world source confirmation deadline"))
+        })?
+    }
+
+    async fn require_saved_progress_visible(
+        &self,
+        user_id: Uuid,
+        novel_id: Uuid,
+        source_chapter: Option<i32>,
+    ) -> NarrativeResult<()> {
+        let progress = self
+            .chapter_repo
+            .get_saved_reading_progress(novel_id, user_id)
+            .await
+            .map_err(NarrativeError::Unavailable)?
+            .ok_or(NarrativeError::NotFound)?;
+        Self::require_progress_visible(progress, source_chapter)
+    }
+
+    fn require_progress_visible(
+        progress: ReadingProgressSnapshot,
+        source_chapter: Option<i32>,
+    ) -> NarrativeResult<()> {
+        if !progress.reader_identity_is_self {
+            return Err(NarrativeError::Conflict(
+                "Player and open-world access require the self reader identity".into(),
+            ));
+        }
+        if source_chapter.is_some_and(|chapter| progress.current_chapter < chapter) {
+            return Err(NarrativeError::ReadingProgressBehindWorld);
+        }
+        Ok(())
     }
 
     pub async fn suggest_world_action(
@@ -1646,7 +1697,10 @@ impl NarrativeCommandHandler {
                 .open_world()
                 .map_err(|error| NarrativeError::Internal(anyhow::anyhow!(error)))?
                 .ok_or(NarrativeError::NotFound)?;
-            self.require_world_source_visible(user_id, novel_id, &world_state)
+            let source_chapter = world_state
+                .source_chapter_high_water()
+                .map_err(|error| NarrativeError::Internal(error.into()))?;
+            self.require_saved_progress_visible(user_id, novel_id, source_chapter)
                 .await?;
             let journal = self
                 .world_turn_repo
@@ -1674,9 +1728,10 @@ impl NarrativeCommandHandler {
                 });
             let latest_world_state = self
                 .world_state_repo
-                .get_or_create(user_id, novel_id)
+                .get(user_id, novel_id)
                 .await
-                .map_err(NarrativeError::Internal)?;
+                .map_err(NarrativeError::Internal)?
+                .ok_or(NarrativeError::NotFound)?;
             if latest_world_state.fingerprint() != world_state.fingerprint() {
                 if attempt == 0 {
                     world_state = latest_world_state;
@@ -1686,10 +1741,8 @@ impl NarrativeCommandHandler {
                     "World state changed while building the view; reload and retry".into(),
                 ));
             }
-            self.require_self_reader_identity(user_id, novel_id).await?;
-            self.require_world_source_visible(user_id, novel_id, &world_state)
+            self.require_saved_progress_visible(user_id, novel_id, source_chapter)
                 .await?;
-            self.require_self_reader_identity(user_id, novel_id).await?;
             return Ok(OpenWorldView {
                 player,
                 session,

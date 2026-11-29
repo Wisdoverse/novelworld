@@ -9503,7 +9503,9 @@ fn source_delta_at(
 
 #[tokio::test]
 async fn world_source_exact_replay_keeps_history_new_turn_uses_new_source_and_erasure_cascades() {
-    use narrative_service::domain::entities::world_source::{WorldSourceCommand, WorldSourceError};
+    use narrative_service::domain::entities::world_source::{
+        WorldSourceCommand, WorldSourceError, WorldSourceReceipt,
+    };
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .connect(&db_url())
@@ -9532,6 +9534,13 @@ async fn world_source_exact_replay_keeps_history_new_turn_uses_new_source_and_er
         blocked.downcast_ref::<WorldSourceError>(),
         Some(WorldSourceError::Busy)
     ));
+    assert_eq!(
+        states
+            .confirm_source_operation(user, novel, key)
+            .await
+            .unwrap(),
+        None
+    );
     turns
         .finish_memory_projection(old_claim.id, user, novel, MemoryProjectionStatus::Saved)
         .await
@@ -9541,6 +9550,19 @@ async fn world_source_exact_replay_keeps_history_new_turn_uses_new_source_and_er
         .extend_world_source(key, user, novel, &command, &source_delta_at(2))
         .await
         .unwrap();
+    let receipt = WorldSourceReceipt {
+        operation_id: key,
+        expected_turn_number: 1,
+        previous_source_chapter: 2,
+        source_chapter: 3,
+    };
+    assert_eq!(
+        states
+            .confirm_source_operation(user, novel, key)
+            .await
+            .unwrap(),
+        Some(receipt.clone())
+    );
     let current = states.get_or_create(user, novel).await.unwrap();
     let session = current.open_world().unwrap().unwrap();
     assert_eq!(session.entry_context, context);
@@ -9588,6 +9610,40 @@ async fn world_source_exact_replay_keeps_history_new_turn_uses_new_source_and_er
         .await
         .unwrap();
     assert_eq!(replay, op);
+    let read_only_pool = PgPoolOptions::new()
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET default_transaction_read_only = on")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&db_url())
+        .await
+        .unwrap();
+    let reader = PgWorldStateRepository::new(read_only_pool);
+    assert_eq!(
+        reader
+            .confirm_source_operation(user, novel, key)
+            .await
+            .unwrap(),
+        Some(receipt)
+    );
+    for (user, novel, key) in [
+        (Uuid::new_v4(), novel, key),
+        (user, Uuid::new_v4(), key),
+        (user, novel, Uuid::new_v4()),
+    ] {
+        assert_eq!(
+            reader
+                .confirm_source_operation(user, novel, key)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(reader.get(user, novel).await.unwrap(), Some(after.clone()));
     assert_eq!(states.get_or_create(user, novel).await.unwrap(), after);
     match turns.begin_turn(&old_claim).await.unwrap() {
         BeginWorldTurn::Completed { result, .. } => assert_eq!(*result, old_result),
@@ -9629,6 +9685,14 @@ async fn world_source_exact_replay_keeps_history_new_turn_uses_new_source_and_er
         .execute(&pool)
         .await
         .unwrap();
+    assert_eq!(reader.get(user, novel).await.unwrap(), None);
+    assert_eq!(
+        reader
+            .confirm_source_operation(user, novel, key)
+            .await
+            .unwrap(),
+        None
+    );
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM world_source_operations WHERE id=$1")
         .bind(key)
         .fetch_one(&pool)

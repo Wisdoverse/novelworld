@@ -5,6 +5,7 @@ use axum::{
         header::{CACHE_CONTROL, RETRY_AFTER},
         HeaderMap, HeaderValue, StatusCode,
     },
+    middleware::map_response,
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
@@ -73,16 +74,22 @@ fn routes() -> Router<AppState> {
         .route("/narrative/{novel_id}/world-state", get(get_world_state))
         .route(
             "/narrative/{novel_id}/world",
-            get(get_open_world).post(start_open_world),
+            get(get_open_world)
+                .layer(map_response(private_no_store))
+                .post(start_open_world),
         )
         .route(
             "/narrative/{novel_id}/world/source",
             post(advance_world_source),
         )
+        .route(
+            "/narrative/{novel_id}/world/source/{operation_id}",
+            get(confirm_world_source).layer(map_response(private_no_store)),
+        )
         .route("/narrative/{novel_id}/world/turns", post(submit_world_turn))
         .route(
             "/narrative/{novel_id}/world/turns/{turn_id}",
-            get(confirm_world_turn),
+            get(confirm_world_turn).layer(map_response(private_no_store)),
         )
         .route(
             "/narrative/{novel_id}/world/action-suggestion",
@@ -686,7 +693,7 @@ async fn confirm_world_turn(
     Path((novel_id, turn_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
 ) -> Response {
-    let mut response = match extract_user_id(&headers) {
+    match extract_user_id(&headers) {
         Some(user_id) => match state
             .handler
             .confirm_world_turn(user_id, novel_id, turn_id)
@@ -700,7 +707,39 @@ async fn confirm_world_turn(
             "unauthorized",
             "Missing or invalid user identity",
         ),
-    };
+    }
+}
+
+async fn confirm_world_source(
+    State(state): State<AppState>,
+    Path((novel_id, operation_id)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+) -> Response {
+    match extract_user_id(&headers) {
+        Some(user_id) => match parse_canonical_uuid_v4(&operation_id) {
+            Some(operation_id) => match state
+                .handler
+                .confirm_world_source(user_id, novel_id, operation_id)
+                .await
+            {
+                Ok(receipt) => Json(receipt).into_response(),
+                Err(error) => narrative_error_response(error),
+            },
+            None => error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Operation ID must be a canonical UUID v4",
+            ),
+        },
+        None => error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Missing or invalid user identity",
+        ),
+    }
+}
+
+async fn private_no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
@@ -879,13 +918,20 @@ fn extract_idempotency_key(headers: &HeaderMap) -> Result<Uuid, &'static str> {
         .to_str()
         .map_err(|_| "Idempotency-Key must be a UUID v4")?;
     let id = Uuid::parse_str(value).map_err(|_| "Idempotency-Key must be a UUID v4")?;
-    if id.get_version() != Some(Version::Random)
-        || id.get_variant() != Variant::RFC4122
-        || id.to_string() != value.to_ascii_lowercase()
-    {
-        return Err("Idempotency-Key must be a canonical UUID v4");
-    }
-    Ok(id)
+    canonical_uuid_v4(id, value)
+        .then_some(id)
+        .ok_or("Idempotency-Key must be a canonical UUID v4")
+}
+
+fn parse_canonical_uuid_v4(value: &str) -> Option<Uuid> {
+    let id = Uuid::parse_str(value).ok()?;
+    canonical_uuid_v4(id, value).then_some(id)
+}
+
+fn canonical_uuid_v4(id: Uuid, value: &str) -> bool {
+    id.get_version() == Some(Version::Random)
+        && id.get_variant() == Variant::RFC4122
+        && id.to_string() == value.to_ascii_lowercase()
 }
 
 fn internal_request_authorized(state: &AppState, headers: &HeaderMap) -> bool {

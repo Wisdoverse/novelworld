@@ -358,6 +358,9 @@ state in two places.
   Fresh progress reads plus Novel's atomic exact-chapter/self guard reject
   another tab's rewind or identity change before any automatic progress write;
   owner PostgreSQL tests cover the read-to-write race.
+  The receipt endpoint and reader recovery in [#694](https://github.com/Wisdoverse/novelworld/issues/694)
+  confirm a committed admission by its original key after response loss.
+  Automatic confirmation uses scoped reads and preserves deliberate rewinds.
   World/turn/source writes
   share world-row-first locking; historical memory source coordinates remain
   attached to committed snapshots. Migration 0036 is a release barrier.
