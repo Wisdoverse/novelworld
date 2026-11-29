@@ -41,6 +41,8 @@ async function sourceWorld(page: Page, options: {
   rewindAfter?: number;
   freshCharacterChapter?: number;
   busyRace?: 'in_progress' | 'pending_projection';
+  chapterRead?: 'generated' | 'error' | 'stale' | 'diverged' | 'empty' | 'hold';
+  legacyTurnSource?: boolean;
 } = {}) {
   await installStubs(page, { openWorld: true });
   let progress = options.freshCharacterChapter ? 3 : options.end ? 5 : 1;
@@ -58,6 +60,8 @@ async function sourceWorld(page: Page, options: {
   const confirmations: string[] = [];
   let releaseConfirmation!: () => void;
   const heldConfirmation = new Promise<void>(resolve => { releaseConfirmation = resolve; });
+  let releaseChapter!: () => void;
+  const heldChapter = new Promise<void>(resolve => { releaseChapter = resolve; });
   let characterIdentity = false;
   const actions: Array<Record<string, unknown>> = [];
   const actionKeys: Array<string | undefined> = [];
@@ -71,9 +75,22 @@ async function sourceWorld(page: Page, options: {
     id: 'next-scene-event', sequence: 2, summary: '第二幕的商船靠岸', character_ids: [],
     location_ids: ['loc-2'], faction_ids: [], death_character_ids: [], source_chapters: [2],
   };
-  let journal = structuredClone(OPEN_WORLD.journal).map(entry => ({ ...entry, expected_source_chapter: 1 })) as WorldTurnJournalEntry[];
+  let journal = structuredClone(OPEN_WORLD.journal).map(entry => ({
+    ...entry,
+    expected_source_chapter: options.legacyTurnSource ? undefined : 1,
+  })) as WorldTurnJournalEntry[];
+  const originalChapter = (number: number) => ({
+    id: `chapter-${number}`, novel_id: 'novel-1', chapter_number: number,
+    title: `原著第 ${number} 章标题`,
+    content: options.chapterRead === 'empty' ? '' : `第 ${number} 章的开场正文。\n\n后续正文不应放在场景预览。`,
+    is_key_node: false,
+  });
   const view = () => ({
     ...OPEN_WORLD,
+    world_state: {
+      ...OPEN_WORLD.world_state,
+      state: { ...OPEN_WORLD.world_state.state, choices: options.chapterRead === 'diverged' ? OPEN_WORLD.world_state.state.choices : [] },
+    },
     session: {
       ...OPEN_WORLD.session,
       turn_number: turn,
@@ -192,13 +209,24 @@ async function sourceWorld(page: Page, options: {
       journal = [...journal, entry] as typeof journal;
       return json({ ...entry, memory_projection_status: 'saved', world_state: view().world_state });
     }
+    if (path === '/narrative/novel-1/world-state') return json(view().world_state);
     if (/^\/novels\/novel-1\/chapters\/\d+$/.test(path)) {
-      return json({ chapter_number: Number(path.split('/').pop()), title: '原著参考', content: '不可变的原著正文', is_key_node: false });
+      return json(originalChapter(Number(path.split('/').pop())));
+    }
+    if (/^\/narrative\/novel-1\/chapters\/\d+$/.test(path)) {
+      const number = Number(path.split('/').pop());
+      if (number > 1 && options.chapterRead === 'hold') await heldChapter;
+      if (number > 1 && options.chapterRead === 'error') return json({ error: { code: 'unavailable' } }, 503);
+      if (number > 1 && options.chapterRead === 'stale') return json({ ...originalChapter(number - 1), generated: false });
+      if (number > 1 && options.chapterRead === 'generated') return json({
+        chapter_number: number, content: '玩家时间线中的新场景开场。', generated: true,
+      });
+      return json({ ...originalChapter(number), generated: false });
     }
     return route.fallback();
   });
   return {
-    sourceCommands, confirmations, progressAdvances, absoluteWrites, actions, actionKeys, recoveryKey, recoveryAction, releaseConfirmation,
+    sourceCommands, confirmations, progressAdvances, absoluteWrites, actions, actionKeys, recoveryKey, recoveryAction, releaseConfirmation, releaseChapter,
     get providerCalls() { return providerCalls; },
     get source() { return source; }, get progressReads() { return progressReads; }, get savedProgressReads() { return savedProgressReads; },
     get worldReadsAfterReceipt() { return worldReadsAfterReceipt; },
@@ -208,14 +236,26 @@ async function sourceWorld(page: Page, options: {
   };
 }
 
-test('turn clock automatically admits chapters 2 and 3 without a scene click', async ({ page }) => {
+test('turn clock automatically admits chapters 2 and 3 without a scene click', async ({ page }, testInfo) => {
   const server = await sourceWorld(page);
   await page.goto('/reader/novel-1/1#world-action-form');
   await expect(page.getByRole('button', { name: '进入下一幕', exact: true })).toHaveCount(0);
   await expect(page).toHaveURL(/\/reader\/novel-1\/2#latest-world-narrative$/);
   await expect(page.locator('li').filter({ hasText: '第二幕的商船靠岸' })).toBeVisible();
   await expect(page.getByText('当前原著进度 · 第 2 章')).toBeVisible();
-  await expect(page.getByText('长行动投影起点', { exact: false })).toBeVisible();
+  const arrival = page.locator('#latest-world-narrative');
+  await expect(arrival.getByRole('heading', { name: '新场景 · 第 2 章' })).toBeInViewport();
+  await expect(arrival.getByText('原著参考', { exact: true })).toBeVisible();
+  await expect(arrival.getByRole('heading', { name: '原著第 2 章标题' })).toBeVisible();
+  await expect(arrival).toContainText('第 2 章的开场正文。');
+  await expect(arrival).not.toContainText('后续正文');
+  await expect(arrival).not.toContainText('第二幕的商船靠岸');
+  await expect(page.locator('#previous-world-narrative')).toContainText('长行动投影起点');
+  await expect(page.getByText('长行动投影起点', { exact: false })).toHaveCount(1);
+  const fullTurn = page.locator('#world-action-journal + [role="log"] a[href="#previous-world-narrative"]');
+  await expect(fullTurn).toHaveCount(1);
+  await fullTurn.click();
+  await expect(page).toHaveURL(/#previous-world-narrative$/);
   expect(server.absoluteWrites).toEqual([]);
   expect(server.actions).toEqual([]);
   expect(server.providerCalls).toBe(0);
@@ -225,8 +265,9 @@ test('turn clock automatically admits chapters 2 and 3 without a scene click', a
   await page.getByRole('combobox', { name: '目标', exact: true }).selectOption('next-scene-event');
   await page.getByLabel('你的意图').fill('观察商船靠岸');
   await page.getByRole('button', { name: '执行行动', exact: true }).click();
-  await expect(page.locator('#latest-world-narrative')).toContainText('第二幕已展开');
   await expect(page).toHaveURL(/\/reader\/novel-1\/3#latest-world-narrative$/);
+  await expect(page.locator('#latest-world-narrative')).toContainText('第 3 章的开场正文。');
+  await expect(page.locator('#previous-world-narrative')).toContainText('第二幕已展开');
   expect(server.actions[0].expected_source_chapter).toBe(2);
   expect(server.sourceCommands).toHaveLength(2);
   expect(server.sourceCommands[1].body).toEqual({ expected_turn_number: 2, expected_source_chapter: 2, target_chapter: 3 });
@@ -236,7 +277,108 @@ test('turn clock automatically admits chapters 2 and 3 without a scene click', a
   expect(server.sourceCommands).toHaveLength(2);
   await settleAnimations(page);
   await expectNoA11yViolations(page);
-  await page.getByRole('region', { name: '世界来源进度' }).screenshot({ path: '/tmp/novelworld-world-source-progression-ui.png' });
+  await page.getByRole('region', { name: '世界来源进度' }).screenshot({ path: testInfo.outputPath('world-source-progression-ui.png') });
+});
+
+test('legacy turn provenance still admits an empty extraction and records a verified player opening', async ({ page }) => {
+  const server = await sourceWorld(page, { empty: true, legacyTurnSource: true, chapterRead: 'generated' });
+  await page.goto('/reader/novel-1/1');
+  await expect(page).toHaveURL(/\/reader\/novel-1\/2#latest-world-narrative$/);
+  const arrival = page.locator('#latest-world-narrative');
+  await expect(arrival.getByText('我的时间线', { exact: true })).toBeVisible();
+  await expect(arrival).toContainText('玩家时间线中的新场景开场。');
+  await expect(arrival).not.toContainText('原著第 2 章标题');
+  await expect(page.locator('#previous-world-narrative')).toContainText('长行动投影起点');
+  expect(server.sourceCommands).toHaveLength(1);
+  expect(server.providerCalls).toBe(0);
+});
+
+for (const chapterRead of ['error', 'stale', 'diverged', 'empty'] as const) {
+  test(`admitted scene keeps the recorded location without an opening on a ${chapterRead} chapter read`, async ({ page }) => {
+    const server = await sourceWorld(page, { chapterRead });
+    const chapterResponse = page.waitForResponse(response => new URL(response.url()).pathname === '/api/narrative/novel-1/chapters/2');
+    await page.goto('/reader/novel-1/1');
+    await expect(page).toHaveURL(/\/reader\/novel-1\/2#latest-world-narrative$/);
+    await chapterResponse;
+    const arrival = page.locator('#latest-world-narrative');
+    await expect(arrival.getByRole('heading', { name: '新场景 · 第 2 章' })).toBeVisible();
+    await expect(arrival).toContainText('你所在的位置：海港');
+    await expect(arrival).not.toContainText('原著参考');
+    await expect(page.locator('#previous-world-narrative')).toContainText('长行动投影起点');
+    expect(server.sourceCommands).toHaveLength(1);
+    expect(server.providerCalls).toBe(0);
+  });
+}
+
+test('a pending chapter read leaves original prose hidden until the exact arrival chapter resolves', async ({ page }) => {
+  const server = await sourceWorld(page, { chapterRead: 'hold' });
+  await page.goto('/reader/novel-1/1');
+  const arrival = page.locator('#latest-world-narrative');
+  try {
+    await expect(arrival.getByRole('heading', { name: '新场景 · 第 2 章' })).toBeVisible();
+    await expect(arrival).not.toContainText('原著参考');
+  } finally {
+    server.releaseChapter();
+  }
+  await expect(arrival).toContainText('第 2 章的开场正文。');
+});
+
+test('arrival and previous-turn links survive a held background world refresh', async ({ page }) => {
+  await sourceWorld(page);
+  await page.goto('/reader/novel-1/1');
+  const arrival = page.locator('#latest-world-narrative');
+  await expect(arrival).toContainText('第 2 章的开场正文。');
+  await expect(arrival).toBeFocused();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const requested = new Promise<void>(resolve => { started = resolve; });
+  await page.route('**/api/narrative/novel-1/world', async route => {
+    started();
+    await held;
+    await route.fallback();
+  }, { times: 1 });
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    window.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    window.dispatchEvent(new Event('visibilitychange'));
+    Reflect.deleteProperty(document, 'visibilityState');
+  });
+  try {
+    await requested;
+    await expect(arrival.getByRole('heading', { name: '新场景 · 第 2 章' })).toBeVisible();
+    await expect(arrival).toBeFocused();
+    await expect(arrival).not.toContainText('第 2 章的开场正文。');
+    await expect(page.locator('a[href="#previous-world-narrative"]')).toHaveCount(1);
+    await expect(page.locator('#previous-world-narrative')).toContainText('长行动投影起点');
+  } finally {
+    release();
+  }
+  await expect(arrival).toContainText('第 2 章的开场正文。');
+  await expect(arrival).toBeFocused();
+});
+
+test('a stored ambiguous action prevents an arrival opening and autofocus on reload', async ({ page }) => {
+  const server = await sourceWorld(page);
+  await page.goto('/reader/novel-1/1');
+  const arrival = page.locator('#latest-world-narrative');
+  await expect(arrival).toContainText('第 2 章的开场正文。');
+  await page.evaluate(() => {
+    sessionStorage.setItem('novelworld:pending-world-turn:user-1:novel-1', JSON.stringify({
+      action: { kind: 'travel', target_id: 'loc-2', intent: 'Previous ambiguous action' },
+      idempotencyKey: 'a733c562-44d3-4ae0-83b8-33a28c7be35a',
+      expectedTurnNumber: 1, expectedSourceChapter: 2,
+    }));
+  });
+  await page.reload();
+  await expect(page.getByRole('button', { name: '恢复原行动', exact: true })).toBeVisible();
+  await expect(arrival.getByRole('heading', { name: '新场景 · 第 2 章' })).toBeVisible();
+  await expect(arrival).not.toContainText('第 2 章的开场正文。');
+  await expect(arrival).not.toBeFocused();
+  await expect(page.locator('#previous-world-narrative')).toContainText('长行动投影起点');
+  expect(server.actions).toEqual([]);
+  expect(server.sourceCommands).toHaveLength(1);
 });
 
 test('a fresh character identity and rewind keep original reading usable without a stale progress write', async ({ page }) => {

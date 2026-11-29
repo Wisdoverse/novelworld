@@ -23,6 +23,7 @@ import {
   useSubmitNarrativeChoice,
   useWorldState,
   isNarrativeChoiceConflict,
+  isOpenWorldInScope,
 } from '@/entities/narrative';
 import { ChatPanel } from '@/widgets/chat-panel';
 import { BranchChoice } from '@/widgets/branch-choice';
@@ -70,7 +71,7 @@ export function ReaderPage() {
   const locale = useLocale();
   const { novelId, chapterNum } = useParams<{ novelId: string; chapterNum: string }>();
   const navigate = useNavigate();
-  const { key: locationKey } = useLocation();
+  const { key: locationKey, hash: locationHash } = useLocation();
   const authenticatedUserId = useAuthStore(state => state.user?.id);
   // Resolve retained recovery before any endpoint that can initialize progress.
   const savedProgressOnly = Boolean(novelId && readPendingWorldSource(authenticatedUserId, novelId));
@@ -127,12 +128,15 @@ export function ReaderPage() {
   const {
     data: chapter,
     isLoading,
+    isFetching: isChapterFetching,
     isError: isChapterError,
     refetch: refetchChapter,
   } = useChapter(novelId!, savedProgressOnly && !readingProgress ? 0 : currentChapter);
   const {
     data: effectiveChapter,
     isLoading: isEffectiveChapterLoading,
+    isFetching: isEffectiveChapterFetching,
+    isPlaceholderData: isEffectiveChapterPlaceholder,
     isError: isEffectiveChapterError,
     refetch: refetchEffectiveChapter,
   } = useEffectiveChapter(
@@ -157,6 +161,7 @@ export function ReaderPage() {
   const {
     data: playerEntry,
     isLoading: isPlayerEntryLoading,
+    isFetching: isPlayerEntryFetching,
     isError: isPlayerEntryError,
     refetch: refetchPlayerEntry,
   } = usePlayerEntry(
@@ -217,6 +222,58 @@ export function ReaderPage() {
     ? cachedOpenWorld : null;
   const dashboardWorld = openWorld ?? sourceRecoveryWorld;
   const [worldActionLocked, setWorldActionLocked] = useState(false);
+  const session = openWorld?.session;
+  const currentSource = session?.source_context?.unlocked_through_chapter;
+  const journal = openWorld?.journal;
+  const latest = journal?.[journal.length - 1];
+  const turnSource = latest?.expected_source_chapter ?? session?.entry_context?.unlocked_through_chapter;
+  const admittedChapter = openWorld && session && latest && authenticatedUserId && novelId
+    && latest.turn_number === session.turn_number
+    && (latest.memory_projection_status === 'saved' || latest.memory_projection_status === 'skipped')
+    && !openWorld.recoverable_turn && !journal?.some(entry => entry.memory_projection_status === 'pending')
+    && typeof turnSource === 'number' && Number.isInteger(turnSource) && turnSource >= 1
+    && currentSource === turnSource + 1 && routeChapter === currentSource
+    && isOpenWorldInScope(openWorld, authenticatedUserId, novelId)
+    && openWorld.player.id === playerEntry?.player?.id
+    && playerEntry.player.user_id === authenticatedUserId && playerEntry.player.novel_id === novelId
+    && !isProgressError && !isProgressSaveError && !isOpenWorldError
+    ? currentSource : undefined;
+  const recoveringAction = worldActionLocked || Boolean(authenticatedUserId && novelId
+    && readPendingWorldTurnRequest(authenticatedUserId, novelId));
+  const arrivalFresh = admittedChapter !== undefined && !recoveringAction
+    && !isProgressFetching && !isOpenWorldLoading && !isOpenWorldFetching
+    && !isPlayerEntryLoading && !isPlayerEntryFetching && !isPlayerEntryError;
+
+  let admittedOpening;
+  if (arrivalFresh && effectiveChapter?.chapter_number === admittedChapter
+    && !isEffectiveChapterLoading && !isEffectiveChapterFetching && !isEffectiveChapterError
+    && !isEffectiveChapterPlaceholder) {
+    const opening = effectiveChapter.content.trimStart().slice(0, 562).split(/\r?\n[^\S\r\n]*\r?\n/, 1)[0].trimEnd();
+    const characters = Array.from(opening);
+    const passage = characters.length > 280 ? `${characters.slice(0, 280).join('')}…` : opening;
+    if (opening && effectiveChapter.generated === true) {
+      admittedOpening = { label: t("My timeline"), passage };
+    } else if (opening && effectiveChapter.generated === false
+      && !isLoading && !isChapterFetching && !isChapterError
+      && chapter && chapter.novel_id === novelId && chapter.chapter_number === admittedChapter
+      && chapter.content === effectiveChapter.content
+      && ![openWorld?.world_state.state.choices, worldState?.state.choices].some(
+        choices => choices?.some(choice => choice.chapter <= admittedChapter),
+      )) {
+      admittedOpening = { label: t("Original reference"), title: chapter.title, passage };
+    }
+  }
+
+  const focusedAdmissionLocation = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (admittedChapter === undefined || locationHash !== '#latest-world-narrative'
+      || focusedAdmissionLocation.current === locationKey || (!arrivalFresh && !recoveringAction)) return;
+    // Recovery controls keep focus even if a pending action resolves later.
+    focusedAdmissionLocation.current = locationKey;
+    if (arrivalFresh) focusSection('latest-world-narrative');
+  }, [admittedChapter, arrivalFresh, locationHash, locationKey, recoveringAction]);
+
+
   useEffect(() => {
     if (openWorld && novel && !isNovelError && !isProgressError && !isProgressSaveError
       && !isOpenWorldLoading && !isOpenWorldFetching && !isOpenWorldError
@@ -717,6 +774,7 @@ export function ReaderPage() {
             onActionLockChange={setWorldActionLocked}
             onReviewJournal={openWorld ? goBack : undefined}
             sourceProgressContent={sourceProgressContent}
+            admittedScene={admittedChapter === undefined ? undefined : { chapter: admittedChapter, opening: admittedOpening }}
           />
         ) : null}
         {isLoading || (worldSourceVisible && isEffectiveChapterLoading) ? (
