@@ -92,8 +92,9 @@ export async function installStubs(page: Page, opts: StubOptions = {}): Promise<
       worldState = OPEN_WORLD.world_state;
       return json(200, openWorld);
     }],
-    ['POST', /^\/narrative\/[^/]+\/world\/turns$/, () => {
-      worldState = WORLD_TURN_RESULT.world_state;
+    ['POST', /^\/narrative\/[^/]+\/world\/turns$/, req => {
+      const result = { ...WORLD_TURN_RESULT, turn_id: req.headers()['idempotency-key'] };
+      worldState = result.world_state;
       openWorld = {
         ...OPEN_WORLD,
         action_suggestions_available: opts.actionSuggestions ?? false,
@@ -101,10 +102,10 @@ export async function installStubs(page: Page, opts: StubOptions = {}): Promise<
         world_state: worldState,
         journal: [
           ...OPEN_WORLD.journal,
-          { ...JOURNAL_ENTRY, turn_id: WORLD_TURN_RESULT.turn_id, turn_number: 2 },
+          { ...JOURNAL_ENTRY, turn_id: result.turn_id, turn_number: 2 },
         ],
       };
-      return json(200, WORLD_TURN_RESULT);
+      return json(200, result);
     }],
     ['POST', /^\/narrative\/choose$/, () => {
       worldState = CHOICE_RESULT.world_state;

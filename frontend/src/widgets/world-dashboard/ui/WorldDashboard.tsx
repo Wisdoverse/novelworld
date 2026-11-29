@@ -7,7 +7,12 @@ import { getApiErrorMessage } from '@/shared/api/client';
 import { effectiveWorldContext } from '@/shared/lib/worldSourceContext';
 import { localWorldCharacterIds } from '@/shared/lib/localWorldCharacters';
 import {
+  isPendingWorldTurnRequest,
+  readPendingWorldTurnRequest,
   removeWorldTurnPendingRequest,
+  storePendingWorldTurnRequest,
+  worldTurnRecoveryIntervalMs,
+  type PendingWorldTurnRequest,
   worldTurnPendingStorageKey,
 } from '@/shared/lib/worldTurnStorage';
 import type { ActionCheck, OpenWorldView, WorldAction } from '@/shared/types';
@@ -24,87 +29,6 @@ interface WorldDashboardProps {
   sourceProgressContent?: ReactNode;
 }
 
-interface PendingRequest {
-  action: WorldAction;
-  idempotencyKey: string;
-  expectedTurnNumber: number;
-  expectedSourceChapter?: number;
-}
-
-const maxStoredRequestLength = 4_096;
-const pendingRefreshIntervalMs = 10_000;
-const actionKinds: WorldAction['kind'][] = [
-  'travel',
-  'investigate',
-  'converse',
-  'ally',
-  'oppose',
-  'advance_thread',
-  'resolve_thread',
-  'pursue_goal',
-];
-
-function isPendingRequest(value: unknown): value is PendingRequest {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const request = value as Record<string, unknown>;
-  if ((Object.keys(request).length !== 3 && Object.keys(request).length !== 4)
-    || typeof request.idempotencyKey !== 'string'
-    || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-      .test(request.idempotencyKey)
-    || typeof request.expectedTurnNumber !== 'number'
-    || !Number.isSafeInteger(request.expectedTurnNumber)
-    || request.expectedTurnNumber < 0
-    || (request.expectedSourceChapter !== undefined
-      && (!Number.isSafeInteger(request.expectedSourceChapter) || Number(request.expectedSourceChapter) < 1))
-    || !request.action
-    || typeof request.action !== 'object'
-    || Array.isArray(request.action)) return false;
-
-  const action = request.action as Record<string, unknown>;
-  const targetValid = action.target_id === null || (
-    typeof action.target_id === 'string'
-    && action.target_id.length > 0
-    && [...action.target_id].length <= 200
-    && action.target_id.trim() === action.target_id
-    && !/[\u0000-\u001f\u007f]/.test(action.target_id)
-  );
-  return Object.keys(action).length === 3
-    && typeof action.kind === 'string'
-    && actionKinds.includes(action.kind as WorldAction['kind'])
-    && targetValid
-    && typeof action.intent === 'string'
-    && action.intent.trim() === action.intent
-    && action.intent.length > 0
-    && [...action.intent].length <= 500
-    && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(action.intent);
-}
-
-function readStoredPendingRequest(userId: string, novelId: string): PendingRequest | null {
-  try {
-    const stored = window.sessionStorage.getItem(worldTurnPendingStorageKey(userId, novelId));
-    if (!stored) return null;
-    if (stored.length <= maxStoredRequestLength) {
-      const parsed: unknown = JSON.parse(stored);
-      if (isPendingRequest(parsed)) return parsed;
-    }
-  } catch {
-    // Invalid or inaccessible storage is treated as absent.
-  }
-  removeWorldTurnPendingRequest(userId, novelId);
-  return null;
-}
-
-function storePendingRequest(userId: string, novelId: string, request: PendingRequest) {
-  try {
-    window.sessionStorage.setItem(
-      worldTurnPendingStorageKey(userId, novelId),
-      JSON.stringify(request),
-    );
-  } catch {
-    // The in-memory lock still protects the current mount when storage is unavailable.
-  }
-}
-
 function actionCheckSummary(check: ActionCheck) {
   const decision = check.adjudication?.decision;
   if (decision === 'impossible') return t("Action impossible · No dice check");
@@ -119,7 +43,7 @@ function actionCheckSummary(check: ActionCheck) {
   return `${formula} · ${check.succeeded ? t("Success") : t("Failure")}${decision === 'template_fallback' ? t(" · Using the template check") : ''}`;
 }
 
-function pendingRequestFromView(view: OpenWorldView): PendingRequest | null {
+function pendingRequestFromView(view: OpenWorldView): PendingWorldTurnRequest | null {
   const entry = view.journal.find(item => item.memory_projection_status === 'pending');
   const request = entry && entry.turn_number >= 1
     ? {
@@ -134,7 +58,7 @@ function pendingRequestFromView(view: OpenWorldView): PendingRequest | null {
       expectedTurnNumber: view.recoverable_turn.expected_turn_number,
       ...(view.recoverable_turn.expected_source_chapter == null ? {} : { expectedSourceChapter: view.recoverable_turn.expected_source_chapter }),
     };
-  return isPendingRequest(request) ? request : null;
+  return isPendingWorldTurnRequest(request) ? request : null;
 }
 
 const eventStatus = {
@@ -160,17 +84,17 @@ export function WorldDashboard({
   sourceProgressContent,
 }: WorldDashboardProps) {
   const locale = useLocale();
-  const turn = useSubmitWorldTurn(novelId);
+  const turn = useSubmitWorldTurn(novelId, view.player.user_id);
   const storageKey = worldTurnPendingStorageKey(view.player.user_id, novelId);
   const serverPendingRequest = pendingRequestFromView(view);
   const [pendingState, setPendingState] = useState(() => ({
     storageKey,
     request: serverPendingRequest
-      ?? readStoredPendingRequest(view.player.user_id, novelId),
+      ?? readPendingWorldTurnRequest(view.player.user_id, novelId),
   }));
   const restoredPendingRequest = pendingState.storageKey === storageKey
     ? pendingState.request
-    : readStoredPendingRequest(view.player.user_id, novelId);
+    : readPendingWorldTurnRequest(view.player.user_id, novelId);
   // The server owns the unresolved authority slot. A stale request from
   // another tab can never overtake its active or committed pending turn.
   const pendingRequest = serverPendingRequest ?? restoredPendingRequest;
@@ -216,13 +140,13 @@ export function WorldDashboard({
       && event.actor_character_ids.some(id => localCharacterIds.has(id))
   )) ?? [];
 
-  const rememberPendingRequest = (request: PendingRequest) => {
-    storePendingRequest(view.player.user_id, novelId, request);
+  const rememberPendingRequest = (request: PendingWorldTurnRequest) => {
+    storePendingWorldTurnRequest(view.player.user_id, novelId, request);
     setPendingState({ storageKey, request });
   };
 
   const clearPendingRequest = (turnId: string | undefined = pendingRequest?.idempotencyKey) => {
-    const stored = readStoredPendingRequest(view.player.user_id, novelId);
+    const stored = readPendingWorldTurnRequest(view.player.user_id, novelId);
     if (!stored || stored.idempotencyKey === turnId) {
       removeWorldTurnPendingRequest(view.player.user_id, novelId);
     }
@@ -241,7 +165,7 @@ export function WorldDashboard({
       expectedTurnNumber: serverPendingRevision,
       ...(serverPendingSource === undefined ? {} : { expectedSourceChapter: serverPendingSource }),
     };
-    storePendingRequest(view.player.user_id, novelId, authoritative);
+    storePendingWorldTurnRequest(view.player.user_id, novelId, authoritative);
     setPendingState(current => (
       current.storageKey === storageKey
         && JSON.stringify(current.request) === JSON.stringify(authoritative)
@@ -296,11 +220,11 @@ export function WorldDashboard({
 
   useEffect(() => {
     if (!pendingRequest?.idempotencyKey || !onRefresh) return;
-    const interval = window.setInterval(onRefresh, pendingRefreshIntervalMs);
+    const interval = window.setInterval(onRefresh, worldTurnRecoveryIntervalMs);
     return () => window.clearInterval(interval);
   }, [onRefresh, pendingRequest?.idempotencyKey]);
 
-  const run = async (request: PendingRequest) => {
+  const run = async (request: PendingWorldTurnRequest) => {
     rememberPendingRequest(request);
     setError(undefined);
     try {

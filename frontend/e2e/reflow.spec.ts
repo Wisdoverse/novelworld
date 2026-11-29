@@ -121,7 +121,7 @@ test('a committed turn awaiting memory explains the lock and replays the origina
       ...entry.action, expected_turn_number: entry.turn_number - 1,
     });
     recovered = true;
-    await route.fulfill({ json: { ...entry, memory_projection_status: 'saved' } });
+    await route.fulfill({ json: { ...entry, memory_projection_status: 'saved', world_state: OPEN_WORLD.world_state } });
   });
   await page.goto('/reader/novel-1/1#latest-world-narrative');
   await expect(page.locator('#world-action-form')).toBeVisible();

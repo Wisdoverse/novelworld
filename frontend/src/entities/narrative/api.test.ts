@@ -6,6 +6,7 @@ beforeLocaleTest(() => setLocale('zh-CN'));
 import React, { type PropsWithChildren } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook, waitFor } from '@testing-library/react';
+import { AxiosError, AxiosHeaders } from 'axios';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { apiClient } from '@/shared/api/client';
@@ -33,13 +34,13 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-const axiosError = (status?: number, code?: string) => ({
-  isAxiosError: true,
-  response: status === undefined ? undefined : {
-    status,
-    data: { error: { code } },
-  },
-});
+function axiosError(status?: number, code?: string) {
+  const headers = new AxiosHeaders();
+  const config = { headers };
+  return new AxiosError('Request failed', undefined, config, undefined, status === undefined
+    ? undefined
+    : { status, statusText: String(status), config, headers, data: { error: { code } } });
+}
 
 const worldTurnRequest = {
   action: { kind: 'travel' as const, target_id: 'gate', intent: '前往城门' },
@@ -60,6 +61,15 @@ const terminalWorldTurnResult = {
   ...worldTurnResult,
   memory_projection_status: 'saved' as const,
 };
+
+function worldTurnView(turnNumber: number, userId = 'user', novelId = 'novel') {
+  return {
+    player: { user_id: userId, novel_id: novelId },
+    session: { turn_number: turnNumber },
+    world_state: { ...worldTurnResult.world_state, user_id: userId, novel_id: novelId },
+    journal: [],
+  };
+}
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -225,173 +235,164 @@ describe('narrative error recovery', () => {
     });
   });
 
-  it('keeps a world-turn mutation pending until the authoritative view refreshes', async () => {
-    let finishRefresh!: () => void;
-    const refresh = new Promise<void>((resolve) => {
-      finishRefresh = resolve;
-    });
-    const invalidate = vi.spyOn(queryClient, 'invalidateQueries').mockImplementation(async () => {
-      await refresh;
-      queryClient.setQueryData(narrativeKeys.openWorld('novel'), {
-        journal: [{
-          turn_id: worldTurnResult.turn_id,
-          memory_projection_status: 'saved',
-        }],
-      });
-    });
-    vi.spyOn(apiClient, 'post').mockResolvedValue({
-      data: worldTurnResult,
-    } as never);
-    const { result } = renderHook(() => useSubmitWorldTurn('novel'), { wrapper });
-    let mutation!: Promise<unknown>;
+  it('reports an initial 404 as absent when the reader has no pending action', async () => {
+    const get = vi.spyOn(apiClient, 'get').mockRejectedValue(axiosError(404));
+    const { result } = renderHook(() => useOpenWorld('novel', 'user'), { wrapper });
 
-    act(() => {
-      mutation = result.current.mutateAsync(worldTurnRequest);
-    });
-
-    await waitFor(() => expect(invalidate).toHaveBeenCalledWith(
-      { queryKey: narrativeKeys.openWorld('novel'), refetchType: 'active' },
-      { throwOnError: true },
-    ));
-    expect(result.current.isPending).toBe(true);
-
-    finishRefresh();
-    await act(async () => {
-      await mutation;
-    });
-    await waitFor(() => expect(result.current.isPending).toBe(false));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data).toBeNull();
+    expect(get).toHaveBeenCalledOnce();
   });
 
-  it('accepts a terminal POST after the active view refreshes even without its journal entry', async () => {
-    const invalidate = vi.spyOn(queryClient, 'invalidateQueries').mockResolvedValue();
-    queryClient.setQueryData(narrativeKeys.openWorld('novel'), { journal: [] });
-    vi.spyOn(apiClient, 'post').mockResolvedValue({ data: terminalWorldTurnResult } as never);
-    const { result } = renderHook(() => useSubmitWorldTurn('novel'), { wrapper });
+  it('does not expose a cached world when the same observer changes principal', async () => {
+    const ownedView = worldTurnView(1);
+    vi.spyOn(apiClient, 'get').mockResolvedValue({ data: ownedView });
+    const { result, rerender } = renderHook(({ userId }) => useOpenWorld('novel', userId), {
+      wrapper, initialProps: { userId: 'user' },
+    });
+    await waitFor(() => expect(result.current.data).toEqual(ownedView));
 
+    rerender({ userId: 'other' });
+    expect(result.current.data).toBeUndefined();
+  });
+
+  it('keeps the legacy mutation pending until the active view confirms its journal entry', async () => {
+    const refreshed = worldTurnView(2);
+    const refresh = deferred<{ data: unknown }>();
+    const get = vi.spyOn(apiClient, 'get')
+      .mockResolvedValueOnce({ data: worldTurnView(1) })
+      .mockReturnValueOnce(refresh.promise);
+    vi.spyOn(apiClient, 'post').mockResolvedValue({ data: worldTurnResult });
+    const { result } = renderHook(() => ({
+      world: useOpenWorld('novel', 'user'),
+      turn: useSubmitWorldTurn('novel', 'user'),
+    }), { wrapper });
+
+    await waitFor(() => expect(result.current.world.isSuccess).toBe(true));
+    let mutation!: Promise<unknown>;
+    act(() => {
+      mutation = result.current.turn.mutateAsync(worldTurnRequest);
+    });
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    expect(result.current.turn.isPending).toBe(true);
+
+    refresh.resolve({ data: {
+      ...refreshed,
+      journal: [{ turn_id: worldTurnResult.turn_id, memory_projection_status: 'saved' }],
+    } });
     await act(async () => {
-      await expect(result.current.mutateAsync(worldTurnRequest)).resolves.toEqual(
-        terminalWorldTurnResult,
-      );
+      await expect(mutation).resolves.toEqual(worldTurnResult);
+    });
+  });
+
+  it.each([
+    { label: 'the GET returns 404', readError: axiosError(404), view: worldTurnView(1) },
+    { label: 'the GET returns 503', readError: axiosError(503), view: worldTurnView(1) },
+    { label: 'the view has not reached the committed revision', view: worldTurnView(1) },
+    { label: 'the view player belongs to another reader', foreignView: { ...worldTurnView(2), player: { user_id: 'other', novel_id: 'novel' } }, view: worldTurnView(1) },
+    { label: 'the view world state belongs to another novel', foreignView: { ...worldTurnView(2), world_state: { ...worldTurnResult.world_state, novel_id: 'other' } }, view: worldTurnView(1) },
+    { label: 'the POST returns a different turn key', view: worldTurnView(2), post: { ...terminalWorldTurnResult, turn_id: 'other' } },
+    { label: 'the POST returns a different scope', view: worldTurnView(2), post: { ...terminalWorldTurnResult, world_state: { ...worldTurnResult.world_state, user_id: 'other' } } },
+  ])('keeps a terminal POST ambiguous when $label', async ({ readError, view, post, foreignView }) => {
+    const get = vi.spyOn(apiClient, 'get').mockResolvedValueOnce({ data: worldTurnView(1) });
+    if (readError) get.mockRejectedValueOnce(readError);
+    else get.mockResolvedValueOnce({ data: foreignView ?? view });
+    const submit = vi.spyOn(apiClient, 'post').mockResolvedValueOnce({ data: post ?? terminalWorldTurnResult });
+    const { result } = renderHook(() => ({
+      world: useOpenWorld('novel', 'user'),
+      turn: useSubmitWorldTurn('novel', 'user'),
+    }), { wrapper });
+
+    await waitFor(() => expect(result.current.world.isSuccess).toBe(true));
+    await act(async () => {
+      const error = await result.current.turn.mutateAsync(worldTurnRequest).catch(error => error);
+      expect(error.message).toBe('已提交行动尚无法从最新世界状态确认');
+      expect(isWorldTurnOutcomeUnknown(error)).toBe(true);
+    });
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(queryClient.getQueryData(narrativeKeys.openWorld('novel'))).toEqual(view);
+  });
+
+  it.each([2, 3])('accepts a terminal POST at active revision %i without its journal entry', async turnNumber => {
+    const get = vi.spyOn(apiClient, 'get')
+      .mockResolvedValueOnce({ data: worldTurnView(1) })
+      .mockResolvedValueOnce({ data: worldTurnView(turnNumber) });
+    const post = vi.spyOn(apiClient, 'post').mockResolvedValueOnce({ data: terminalWorldTurnResult });
+    const { result } = renderHook(() => ({
+      world: useOpenWorld('novel', 'user'),
+      turn: useSubmitWorldTurn('novel', 'user'),
+    }), { wrapper });
+
+    await waitFor(() => expect(result.current.world.isSuccess).toBe(true));
+    await act(async () => {
+      await expect(result.current.turn.mutateAsync(worldTurnRequest)).resolves.toEqual(terminalWorldTurnResult);
     });
 
-    expect(invalidate).toHaveBeenCalledWith(
-      { queryKey: narrativeKeys.openWorld('novel'), refetchType: 'active' },
-      { throwOnError: true },
-    );
-    expect(apiClient.post).toHaveBeenCalledWith(
+    expect(get.mock.calls.map(([path]) => path)).toEqual(['/narrative/novel/world', '/narrative/novel/world']);
+    expect(post).toHaveBeenCalledExactlyOnceWith(
       '/narrative/novel/world/turns',
-      {
-        kind: 'travel',
-        target_id: 'gate',
-        intent: '前往城门',
-        expected_turn_number: 1,
-      },
-      expect.objectContaining({
-        headers: { 'Idempotency-Key': worldTurnRequest.idempotencyKey },
-      }),
+      { ...worldTurnRequest.action, expected_turn_number: 1 },
+      expect.objectContaining({ headers: { 'Idempotency-Key': worldTurnRequest.idempotencyKey } }),
     );
+    await waitFor(() => expect(result.current.world.data?.session.turn_number).toBe(turnNumber));
   });
 
-  it('keeps a terminal POST pending until the active world view refreshes', async () => {
-    let finishRefresh!: () => void;
-    const refresh = new Promise<void>((resolve) => {
-      finishRefresh = resolve;
+  it.each([
+    { journal: [], message: '已提交行动尚未出现在最新世界状态中' },
+    { journal: [{ turn_id: worldTurnResult.turn_id, memory_projection_status: 'pending' }], message: '已提交行动的记忆投影尚未确认' },
+  ])('keeps legacy responses ambiguous without a matching terminal journal entry', async ({ journal, message }) => {
+    vi.spyOn(apiClient, 'get')
+      .mockResolvedValueOnce({ data: worldTurnView(1) })
+      .mockResolvedValueOnce({ data: { ...worldTurnView(2), journal } });
+    vi.spyOn(apiClient, 'post').mockResolvedValueOnce({ data: worldTurnResult });
+    const { result } = renderHook(() => ({
+      world: useOpenWorld('novel', 'user'),
+      turn: useSubmitWorldTurn('novel', 'user'),
+    }), { wrapper });
+
+    await waitFor(() => expect(result.current.world.isSuccess).toBe(true));
+    await act(async () => {
+      const error = await result.current.turn.mutateAsync(worldTurnRequest).catch(error => error);
+      expect(error.message).toBe(message);
+      expect(isWorldTurnOutcomeUnknown(error)).toBe(true);
     });
-    vi.spyOn(queryClient, 'invalidateQueries').mockImplementation(async () => {
-      await refresh;
-    });
-    vi.spyOn(apiClient, 'post').mockResolvedValue({ data: terminalWorldTurnResult } as never);
-    const { result } = renderHook(() => useSubmitWorldTurn('novel'), { wrapper });
+  });
+
+  it('keeps the original scope and rejects confirmation if navigation leaves only a cached view', async () => {
+    const response = deferred<{ data: unknown }>();
+    const get = vi.spyOn(apiClient, 'get')
+      .mockResolvedValueOnce({ data: worldTurnView(3) })
+      .mockResolvedValueOnce({ data: worldTurnView(5, 'user', 'next') });
+    const post = vi.spyOn(apiClient, 'post').mockReturnValueOnce(response.promise);
+    const { result, rerender } = renderHook(({ novelId }) => ({
+      world: useOpenWorld(novelId, 'user'),
+      turn: useSubmitWorldTurn(novelId, 'user'),
+    }), { initialProps: { novelId: 'novel' }, wrapper });
+
+    await waitFor(() => expect(result.current.world.data?.session.turn_number).toBe(3));
     let mutation!: Promise<unknown>;
-
     act(() => {
-      mutation = result.current.mutateAsync(worldTurnRequest);
+      mutation = result.current.turn.mutateAsync(worldTurnRequest);
     });
-    await waitFor(() => expect(result.current.isPending).toBe(true));
-
-    finishRefresh();
-    await act(async () => mutation);
-    await waitFor(() => expect(result.current.isPending).toBe(false));
-  });
-
-  it('keeps a terminal committed request ambiguous when the active view refresh fails', async () => {
-    vi.spyOn(queryClient, 'invalidateQueries').mockRejectedValue(
-      axiosError(404, 'confirmation_rejected'),
-    );
-    vi.spyOn(apiClient, 'post').mockResolvedValue({ data: terminalWorldTurnResult } as never);
-    const { result } = renderHook(() => useSubmitWorldTurn('novel'), { wrapper });
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+    rerender({ novelId: 'next' });
+    await waitFor(() => expect(result.current.world.data?.player.novel_id).toBe('next'));
 
     await act(async () => {
-      await expect(result.current.mutateAsync(worldTurnRequest))
-        .rejects.toThrow('已提交行动尚无法从最新世界状态确认');
+      response.resolve({ data: terminalWorldTurnResult });
+      expect(isWorldTurnOutcomeUnknown(await mutation.catch(error => error))).toBe(true);
     });
-  });
-
-  it('rejects a committed response while the refreshed view is still stale', async () => {
-    vi.spyOn(queryClient, 'invalidateQueries').mockResolvedValue();
-    queryClient.setQueryData(narrativeKeys.openWorld('novel'), { journal: [] });
-    vi.spyOn(apiClient, 'post').mockResolvedValue({ data: worldTurnResult } as never);
-    const { result } = renderHook(() => useSubmitWorldTurn('novel'), { wrapper });
-
-    let mutationError: unknown;
-    await act(async () => {
-      mutationError = await result.current.mutateAsync(worldTurnRequest).catch(error => error);
-    });
-    expect(mutationError).toEqual(expect.objectContaining({
-      message: '已提交行动尚未出现在最新世界状态中',
-    }));
-    expect(isWorldTurnOutcomeUnknown(mutationError)).toBe(true);
-  });
-
-  it.each([401, 404])(
-    'keeps a committed turn ambiguous when its confirmation GET returns %i',
-    async status => {
-      const confirmationError = axiosError(status, 'confirmation_rejected');
-      vi.spyOn(queryClient, 'invalidateQueries').mockRejectedValue(confirmationError);
-      vi.spyOn(apiClient, 'post').mockResolvedValue({ data: worldTurnResult } as never);
-      const { result } = renderHook(() => useSubmitWorldTurn('novel'), { wrapper });
-      let mutationError: unknown;
-
-      await act(async () => {
-        mutationError = await result.current
-          .mutateAsync(worldTurnRequest)
-          .catch(error => error);
-      });
-
-      expect(mutationError).not.toBe(confirmationError);
-      expect(mutationError).toEqual(expect.objectContaining({
-        message: '已提交行动尚无法从最新世界状态确认',
-      }));
-      expect(isWorldTurnOutcomeUnknown(mutationError)).toBe(true);
-    },
-  );
-
-  it('keeps the request ambiguous while its committed memory projection is pending', async () => {
-    vi.spyOn(queryClient, 'invalidateQueries').mockResolvedValue();
-    queryClient.setQueryData(narrativeKeys.openWorld('novel'), {
-      journal: [{
-        turn_id: worldTurnResult.turn_id,
-        memory_projection_status: 'pending',
-      }],
-    });
-    vi.spyOn(apiClient, 'post').mockResolvedValue({ data: worldTurnResult } as never);
-    const { result } = renderHook(() => useSubmitWorldTurn('novel'), { wrapper });
-
-    let mutationError: unknown;
-    await act(async () => {
-      mutationError = await result.current.mutateAsync(worldTurnRequest).catch(error => error);
-    });
-    expect(mutationError).toEqual(expect.objectContaining({
-      message: '已提交行动的记忆投影尚未确认',
-    }));
-    expect(isWorldTurnOutcomeUnknown(mutationError)).toBe(true);
+    expect(get.mock.calls.map(([path]) => path)).toEqual(['/narrative/novel/world', '/narrative/next/world']);
+    expect(queryClient.getQueryState(narrativeKeys.openWorld('novel'))?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(narrativeKeys.openWorld('next'))?.isInvalidated).toBe(false);
   });
 
   it('refreshes the authoritative journal when another turn already owns the slot', async () => {
     const error = axiosError(409, 'turn_in_progress');
     const invalidate = vi.spyOn(queryClient, 'invalidateQueries').mockResolvedValue();
     vi.spyOn(apiClient, 'post').mockRejectedValue(error);
-    const { result } = renderHook(() => useSubmitWorldTurn('novel'), { wrapper });
+    const { result } = renderHook(() => useSubmitWorldTurn('novel', 'user'), { wrapper });
 
     await act(async () => {
       await expect(result.current.mutateAsync(worldTurnRequest)).rejects.toBe(error);
@@ -513,7 +514,9 @@ describe('narrative error recovery', () => {
   it('cannot publish a delayed world turn after the principal cache is cleared', async () => {
     const response = deferred<unknown>();
     vi.spyOn(apiClient, 'post').mockReturnValue(response.promise as never);
-    const turn = renderHook(() => useSubmitWorldTurn('novel'), { wrapper });
+    const turn = renderHook(({ userId }) => useSubmitWorldTurn('novel', userId), {
+      wrapper, initialProps: { userId: 'principal-a' },
+    });
     let mutation!: Promise<unknown>;
 
     act(() => {
@@ -522,13 +525,10 @@ describe('narrative error recovery', () => {
     await waitFor(() => expect(apiClient.post).toHaveBeenCalledOnce());
 
     queryClient.clear();
-    const currentView = {
-      session: { turn_number: 8 },
-      world_state: { user_id: 'principal-b', state: { choices: [] } },
-      journal: [],
-    };
+    turn.rerender({ userId: 'principal-b' });
+    const currentView = worldTurnView(8, 'principal-b');
     vi.spyOn(apiClient, 'get').mockResolvedValue({ data: currentView } as never);
-    const principalB = renderHook(() => useOpenWorld('novel', true), { wrapper });
+    const principalB = renderHook(() => useOpenWorld('novel', 'principal-b'), { wrapper });
     await waitFor(() => expect(principalB.result.current.data).toEqual(currentView));
 
     response.resolve({
@@ -541,7 +541,9 @@ describe('narrative error recovery', () => {
         },
       },
     });
-    await act(async () => mutation);
+    await act(async () => {
+      expect(isWorldTurnOutcomeUnknown(await mutation.catch(error => error))).toBe(true);
+    });
 
     await waitFor(() => expect(apiClient.get).toHaveBeenCalledTimes(2));
     expect(principalB.result.current.data).toEqual(currentView);
