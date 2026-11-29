@@ -321,8 +321,10 @@ state in two places.
   Idempotency-Key)` pair per user and novel in browser `sessionStorage`. It is
   retained while a matching journal row remains projection-`pending`; a
   terminal POST reports `saved`/`skipped` directly, with journal confirmation
-  retained for older response shapes. It is otherwise cleared only by terminal
-  projection status or explicit terminal rejection. Authentication principal
+  retained for older response shapes. Clearing a committed action also requires
+  a refreshed active world view for the original user and novel at or beyond
+  the committed turn. An explicit terminal rejection can clear an uncommitted
+  action. Authentication principal
   confirmation keeps the confirmed principal's recovery keys and removes other
   principals', while synchronously clearing private query/chat cache before the
   new principal is exposed. Delayed old-principal mutation results cannot write

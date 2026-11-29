@@ -2,6 +2,7 @@ import { UiMessageError, type MessageKey } from '@/shared/lib/i18n';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import axios from 'axios';
 import { apiClient, getApiErrorCode } from '@/shared/api/client';
+import { readPendingWorldTurnRequest, worldTurnRecoveryIntervalMs } from '@/shared/lib/worldTurnStorage';
 import type {
   WorldSourceAdvanceRequest,
   WorldSourceAdvanceResult,
@@ -98,6 +99,16 @@ export interface WorldTurnConfirmation {
   memory_projection_status?: 'pending' | 'saved' | 'skipped';
 }
 
+function isOpenWorldInScope(
+  view: OpenWorldView | null | undefined, userId: string | undefined, novelId: string,
+): view is OpenWorldView {
+  return !!userId
+    && view?.player?.user_id === userId
+    && view.player.novel_id === novelId
+    && view.world_state?.user_id === userId
+    && view.world_state.novel_id === novelId;
+}
+
 export function useWorldTurnConfirmation(
   novelId: string, userId: string, turnId: string | undefined, enabled: boolean,
 ) {
@@ -122,16 +133,14 @@ export function useWorldTurnConfirmation(
           `/narrative/${novelId}/world`, { signal, timeout: 5_000 },
         );
         signal.throwIfAborted();
-        if (refreshedWorld.player.user_id !== userId
-          || refreshedWorld.player.novel_id !== novelId) {
+        if (!isOpenWorldInScope(refreshedWorld, userId, novelId)) {
           throw new WorldTurnConfirmationUnknownError('The latest world belongs to another reader');
         }
         // A cancelled query or cleared session must never repopulate another
         // principal's world cache with a late confirmation response.
         const key = narrativeKeys.openWorld(novelId);
         const current = queryClient.getQueryData<OpenWorldView | null>(key);
-        if (current?.player.user_id !== userId
-          || current.player.novel_id !== novelId
+        if (!isOpenWorldInScope(current, userId, novelId)
           || current.session.turn_number > refreshedWorld.session.turn_number
           || Date.parse(current.world_state.updated_at) > Date.parse(refreshedWorld.world_state.updated_at)) {
           return { confirmation };
@@ -148,7 +157,7 @@ export function useWorldTurnConfirmation(
     enabled: enabled && !!turnId,
     retry: false,
     staleTime: 0,
-    refetchInterval: 10_000,
+    refetchInterval: worldTurnRecoveryIntervalMs,
   });
 }
 
@@ -254,19 +263,36 @@ export function useWorldState(novelId: string, enabled: boolean) {
   });
 }
 
-export function useOpenWorld(novelId: string, enabled: boolean) {
+export function useOpenWorld(novelId: string, userId: string | undefined) {
+  const queryClient = useQueryClient();
+  const queryKey = narrativeKeys.openWorld(novelId);
   return useQuery({
-    queryKey: narrativeKeys.openWorld(novelId),
-    queryFn: async () => {
+    queryKey,
+    queryFn: async ({ signal }) => {
       try {
-        return (await apiClient.get<OpenWorldView>(`/narrative/${novelId}/world`)).data;
+        const { data } = await apiClient.get<OpenWorldView>(
+          `/narrative/${novelId}/world`, { signal },
+        );
+        if (!isOpenWorldInScope(data, userId, novelId)) {
+          throw new WorldTurnConfirmationUnknownError('The latest world belongs to another reader');
+        }
+        return data;
       } catch (error) {
-        if (axios.isAxiosError(error) && error.response?.status === 404) return null;
+        if (axios.isAxiosError(error) && error.response?.status === 404) {
+          const current = queryClient.getQueryData<OpenWorldView | null>(queryKey);
+          if (!isOpenWorldInScope(current, userId, novelId)
+            && (!userId || !readPendingWorldTurnRequest(userId, novelId))) return null;
+        }
         throw error;
       }
     },
-    enabled: enabled && !!novelId,
+    select: view => view === null || isOpenWorldInScope(view, userId, novelId) ? view : undefined,
+    enabled: !!userId && !!novelId,
     retry: false,
+    // The dashboard cannot poll until a view is available after a reload.
+    refetchInterval: query => userId && query.state.status === 'error'
+      && !isOpenWorldInScope(query.state.data, userId, novelId)
+      && readPendingWorldTurnRequest(userId, novelId) ? worldTurnRecoveryIntervalMs : false,
   });
 }
 
@@ -300,9 +326,10 @@ export async function suggestWorldAction(novelId: string, intent: string, signal
   return data.kind;
 }
 
-export function useSubmitWorldTurn(novelId: string) {
+export function useSubmitWorldTurn(novelId: string, userId: string) {
   const queryClient = useQueryClient();
   return useMutation({
+    mutationKey: ['narrative', novelId, 'submit-world-turn', userId],
     mutationFn: ({ action, idempotencyKey, expectedTurnNumber, expectedSourceChapter }: {
       action: WorldAction;
       idempotencyKey: string;
@@ -318,10 +345,8 @@ export function useSubmitWorldTurn(novelId: string) {
         timeout: 120_000,
       })
       .then(response => response.data),
-    onSuccess: async result => {
+    onSuccess: async (result, { idempotencyKey, expectedTurnNumber }) => {
       const openWorldKey = narrativeKeys.openWorld(novelId);
-      const projectionIsTerminal = result.memory_projection_status === 'saved'
-        || result.memory_projection_status === 'skipped';
       try {
         await queryClient.invalidateQueries(
           { queryKey: openWorldKey, refetchType: 'active' },
@@ -336,12 +361,25 @@ export function useSubmitWorldTurn(novelId: string) {
         queryKey: narrativeKeys.worldState(novelId),
         refetchType: 'active',
       });
-      // A terminal POST is authoritative even after its turn falls outside the
-      // bounded journal, but the active view must still advance before the
-      // form unlocks and accepts an action based on that view.
-      if (projectionIsTerminal) return;
-      const view = queryClient.getQueryData<OpenWorldView | null>(openWorldKey);
-      const journalEntry = view?.journal.find(entry => entry.turn_id === result.turn_id);
+      const activeView = queryClient.getQueryCache().find<OpenWorldView | null>({
+        queryKey: openWorldKey, type: 'active',
+      })?.state;
+      const view = activeView?.data;
+      const viewedTurn = view?.session?.turn_number ?? -1;
+      if (result?.turn_id !== idempotencyKey
+        || result.world_state?.user_id !== userId
+        || result.world_state?.novel_id !== novelId
+        || activeView?.status !== 'success'
+        || activeView.isInvalidated
+        || !isOpenWorldInScope(view, userId, novelId)
+        || !Number.isSafeInteger(viewedTurn)
+        || viewedTurn <= expectedTurnNumber) {
+        throw new WorldTurnConfirmationUnknownError("The committed action cannot yet be confirmed from the latest world state");
+      }
+
+      // A terminal POST still confirms the projection after the journal entry expires.
+      if (result.memory_projection_status === 'saved' || result.memory_projection_status === 'skipped') return;
+      const journalEntry = view.journal.find(entry => entry.turn_id === idempotencyKey);
       if (!journalEntry) {
         throw new WorldTurnConfirmationUnknownError("The committed action is not yet present in the latest world state");
       }
