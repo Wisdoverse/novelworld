@@ -81,7 +81,7 @@ async fn initial_admin_is_durable_and_single_winner() {
 
     let empty_handler = AuthHandler {
         user_repo: Arc::new(PgUserRepository::new(pool.clone(), CONFIG_KEY).unwrap()),
-        jwt: Arc::new(JwtService::new("setup-contract-secret-is-long-enough", 60)),
+        jwt: Arc::new(JwtService::new("setup-contract-secret-is-long-enough", 60).unwrap()),
         llm_tester: Arc::new(LlmClientTester),
         privacy_cleanup: Arc::new(RecordingPrivacyCleanup::default()),
         environment_llm_config: None,
@@ -342,10 +342,7 @@ async fn account_erasure_fails_closed_cascades_owned_data_and_resets_final_setup
     let last_admin_cleanup = Arc::new(RecordingPrivacyCleanup::default());
     let handler = |privacy_cleanup: Arc<dyn PrivacyCleanupPort>| AuthHandler {
         user_repo: Arc::new(PgUserRepository::new(pool.clone(), CONFIG_KEY).unwrap()),
-        jwt: Arc::new(JwtService::new(
-            "privacy-contract-secret-is-long-enough",
-            60,
-        )),
+        jwt: Arc::new(JwtService::new("privacy-contract-secret-is-long-enough", 60).unwrap()),
         llm_tester: Arc::new(LlmClientTester),
         privacy_cleanup,
         environment_llm_config: None,
