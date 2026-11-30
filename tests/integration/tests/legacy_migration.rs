@@ -90,6 +90,8 @@ const WORLD_SOURCE_PROGRESSION_MIGRATION: &str =
     include_str!("../../../infra/postgres/migrations/0036_world_source_progression.sql");
 const DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION: &str =
     include_str!("../../../infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql");
+const WORLD_TURN_COMPLETION_MIGRATION: &str =
+    include_str!("../../../infra/postgres/migrations/0038_world_turn_completion_check.sql");
 /// Migration 0028 as released before 0037: it restores a positive lower bound.
 const PRE_ZERO_COST_DIAGNOSTIC_COST_MIGRATION: &str =
     include_str!("../fixtures/pre_0037_diagnostic_cost.sql");
@@ -137,6 +139,7 @@ const ALL_MIGRATIONS: &[&str] = &[
     WORLD_SERIES_CONTRIBUTIONS_MIGRATION,
     WORLD_SOURCE_PROGRESSION_MIGRATION,
     DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION,
+    WORLD_TURN_COMPLETION_MIGRATION,
 ];
 
 async fn assert_progress_migration_fails_and_rolls_back(pool: &sqlx::PgPool, expected_error: &str) {
@@ -1293,6 +1296,10 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
             .await
             .unwrap();
         sqlx::raw_sql(DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION)
+            .execute(&fresh)
+            .await
+            .unwrap();
+        sqlx::raw_sql(WORLD_TURN_COMPLETION_MIGRATION)
             .execute(&fresh)
             .await
             .unwrap();
@@ -2705,6 +2712,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         "0035_world_series_contributions.sql",
         "0036_world_source_progression.sql",
         "0037_diagnostic_zero_cost_reservation.sql",
+        "0038_world_turn_completion_check.sql",
     ] {
         let migration_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../infra/postgres/migrations")
@@ -2884,6 +2892,10 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
             .await
             .unwrap();
         sqlx::raw_sql(DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION)
+            .execute(&mut *non_default_path)
+            .await
+            .unwrap();
+        sqlx::raw_sql(WORLD_TURN_COMPLETION_MIGRATION)
             .execute(&mut *non_default_path)
             .await
             .unwrap();
@@ -4276,6 +4288,396 @@ mod zero_cost_diagnostic {
             .execute(&admin)
             .await
             .unwrap();
+        }
+    }
+}
+
+mod world_turn_completion {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const STATE_CHECK: &str = "world_turns_state_check";
+    const STRICT_STATE_CHECK: &str = "CHECK (((((status)::text = 'in_progress'::text) \
+        AND (lease_expires_at IS NOT NULL) AND (transition IS NULL) AND (result IS NULL) \
+        AND (failure_code IS NULL) AND (completed_at IS NULL)) \
+        OR (((status)::text = 'completed'::text) AND (lease_expires_at IS NULL) \
+        AND (transition IS NOT NULL) AND (result IS NOT NULL) \
+        AND (jsonb_typeof(transition) = 'object'::text) AND (jsonb_typeof(result) = 'object'::text) \
+        AND (failure_code IS NULL) AND (completed_at IS NOT NULL)) \
+        OR (((status)::text = 'failed'::text) AND (lease_expires_at IS NULL) \
+        AND (transition IS NULL) AND (result IS NULL) AND (failure_code IS NOT NULL) \
+        AND ((failure_code)::text <> ''::text) AND (completed_at IS NULL))))";
+    /// The completed branch as released before 0038: SQL NULL makes it unknown.
+    const WEAK_STATE_CHECK: &str = "CHECK (((((status)::text = 'in_progress'::text) \
+        AND (lease_expires_at IS NOT NULL) AND (transition IS NULL) AND (result IS NULL) \
+        AND (failure_code IS NULL) AND (completed_at IS NULL)) \
+        OR (((status)::text = 'completed'::text) AND (lease_expires_at IS NULL) \
+        AND (jsonb_typeof(transition) = 'object'::text) AND (jsonb_typeof(result) = 'object'::text) \
+        AND (failure_code IS NULL) AND (completed_at IS NOT NULL)) \
+        OR (((status)::text = 'failed'::text) AND (lease_expires_at IS NULL) \
+        AND (transition IS NULL) AND (result IS NULL) AND (failure_code IS NOT NULL) \
+        AND ((failure_code)::text <> ''::text) AND (completed_at IS NULL))))";
+    const PREFLIGHT_ERROR: &str = "cannot tighten world turn completion: \
+        a completed world turn lacks an object transition or result";
+    const PAYLOAD_MARKER: &str = "payload-marker-707";
+    const PROJECTIONS: [&str; 3] = ["pending", "saved", "skipped"];
+
+    struct Turn {
+        status: &'static str,
+        transition: Option<Value>,
+        result: Option<Value>,
+        projection: &'static str,
+    }
+
+    fn completed(
+        transition: Option<Value>,
+        result: Option<Value>,
+        projection: &'static str,
+    ) -> Turn {
+        Turn {
+            status: "completed",
+            transition,
+            result,
+            projection,
+        }
+    }
+
+    fn object() -> Value {
+        json!({"marker": PAYLOAD_MARKER})
+    }
+
+    /// Every completed transition/result pair the check must reject.
+    fn invalid_pairs() -> Vec<(Option<Value>, Option<Value>)> {
+        vec![
+            (None, Some(object())),
+            (Some(object()), None),
+            (None, None),
+            (Some(Value::Null), Some(object())),
+            (Some(object()), Some(Value::Null)),
+            (Some(json!([])), Some(object())),
+            (Some(object()), Some(json!("text"))),
+            (Some(json!(1)), Some(object())),
+            (Some(object()), Some(json!(true))),
+        ]
+    }
+
+    /// In progress, failed, then completed with each projection state.
+    fn valid_turns() -> Vec<Turn> {
+        let mut turns = vec![
+            Turn {
+                status: "in_progress",
+                transition: None,
+                result: None,
+                projection: "pending",
+            },
+            Turn {
+                status: "failed",
+                transition: None,
+                result: None,
+                projection: "pending",
+            },
+        ];
+        for projection in PROJECTIONS {
+            turns.push(completed(Some(object()), Some(object()), projection));
+        }
+        turns
+    }
+
+    async fn database(admin: &sqlx::PgPool, name: &str, schema: &'static str) -> sqlx::PgPool {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+        )))
+        .execute(admin)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(admin)
+            .await
+            .unwrap();
+        let options = PgConnectOptions::from_str(&db_url())
+            .unwrap()
+            .database(name);
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::raw_sql(schema).execute(&pool).await.unwrap();
+        pool
+    }
+
+    /// A legacy runtime schema upgraded by the full chain as released before
+    /// 0038. Migration 0013 creates world_turns there with the weak check.
+    async fn pre_fix_database(admin: &sqlx::PgPool, name: &str) -> sqlx::PgPool {
+        let pool = database(admin, name, LEGACY_SCHEMA).await;
+        for migration in ALL_MIGRATIONS
+            .iter()
+            .filter(|migration| **migration != WORLD_TURN_COMPLETION_MIGRATION)
+        {
+            sqlx::raw_sql(*migration).execute(&pool).await.unwrap();
+        }
+        assert_eq!(definition(&pool).await, WEAK_STATE_CHECK);
+        pool
+    }
+
+    async fn apply(pool: &sqlx::PgPool, migrations: &[&'static str]) {
+        for migration in migrations {
+            sqlx::raw_sql(*migration).execute(pool).await.unwrap();
+        }
+    }
+
+    async fn definition(pool: &sqlx::PgPool) -> String {
+        sqlx::query_scalar(
+            "SELECT pg_catalog.pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint \
+             WHERE conrelid = 'public.world_turns'::pg_catalog.regclass AND conname = $1",
+        )
+        .bind(STATE_CHECK)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn replace_check(pool: &sqlx::PgPool, definition: &str) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE public.world_turns DROP CONSTRAINT {STATE_CHECK}, \
+             ADD CONSTRAINT {STATE_CHECK} {definition}"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn ready(pool: &sqlx::PgPool) -> bool {
+        NarrativeReadinessPort::is_ready(&NarrativePgReadinessProbe::new(pool.clone())).await
+    }
+
+    async fn turns_hash(pool: &sqlx::PgPool) -> String {
+        sqlx::query_scalar(
+            "SELECT md5(COALESCE(jsonb_agg(to_jsonb(turn) ORDER BY turn.id), '[]'::jsonb)::text) \
+             FROM public.world_turns AS turn",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Each turn gets its own world: one live turn per world is indexed.
+    async fn insert(pool: &sqlx::PgPool, turn: &Turn) -> Result<uuid::Uuid, sqlx::Error> {
+        let (user, novel, id) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        sqlx::query(
+            "INSERT INTO public.users (id, email, password_hash) VALUES ($1, $2, 'synthetic')",
+        )
+        .bind(user)
+        .bind(format!("turn-{user}@test.invalid"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO public.novels (id, user_id, title, status) \
+             VALUES ($1, $2, 'World turn completion', 'ready')",
+        )
+        .bind(novel)
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO public.world_states (id, user_id, novel_id) VALUES ($1, $2, $3)")
+            .bind(uuid::Uuid::new_v4())
+            .bind(user)
+            .bind(novel)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO public.world_turns ( \
+                 id, user_id, novel_id, request_fingerprint, action, expected_turn_number, \
+                 status, lease_expires_at, transition, result, failure_code, completed_at, \
+                 memory_projection_status, memory_projection_completed_at \
+             ) VALUES ( \
+                 $1, $2, $3, $4, '{}'::jsonb, 0, $5::text, \
+                 CASE WHEN $5::text = 'in_progress' THEN NOW() + INTERVAL '5 minutes' END, \
+                 $6, $7, \
+                 CASE WHEN $5::text = 'failed' THEN 'provider_unavailable' END, \
+                 CASE WHEN $5::text = 'completed' THEN NOW() END, \
+                 $8::text, CASE WHEN $8::text <> 'pending' THEN NOW() END)",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(novel)
+        .bind(vec![7_u8; 32])
+        .bind(turn.status)
+        .bind(turn.transition.clone())
+        .bind(turn.result.clone())
+        .bind(turn.projection)
+        .execute(pool)
+        .await
+        .map(|_| id)
+    }
+
+    fn assert_rejected<T: std::fmt::Debug>(outcome: Result<T, sqlx::Error>, case: &str) {
+        let error = outcome.expect_err(case);
+        let database_error = error.as_database_error().expect(case);
+        assert_eq!(
+            database_error.code().as_deref(),
+            Some("23514"),
+            "{case}: {error}"
+        );
+        assert_eq!(
+            database_error.constraint(),
+            Some(STATE_CHECK),
+            "{case}: {error}"
+        );
+    }
+
+    /// Rejects every malformed completed turn on INSERT and UPDATE, and
+    /// accepts every valid branch.
+    async fn assert_completion_contract(pool: &sqlx::PgPool) {
+        for projection in PROJECTIONS {
+            for (transition, result) in invalid_pairs() {
+                let case = format!("insert {projection} {transition:?} {result:?}");
+                let outcome = insert(pool, &completed(transition, result, projection)).await;
+                assert_rejected(outcome, &case);
+            }
+        }
+
+        let mut accepted = Vec::new();
+        for turn in valid_turns() {
+            accepted.push(insert(pool, &turn).await.unwrap());
+        }
+        let before = turns_hash(pool).await;
+        for (transition, result) in invalid_pairs() {
+            let outcome = sqlx::query(
+                "UPDATE public.world_turns SET status = 'completed', lease_expires_at = NULL, \
+                     transition = $2, result = $3, completed_at = NOW() WHERE id = $1",
+            )
+            .bind(accepted[0])
+            .bind(transition.clone())
+            .bind(result.clone())
+            .execute(pool)
+            .await;
+            assert_rejected(outcome, &format!("complete {transition:?} {result:?}"));
+        }
+        for column in ["transition", "result"] {
+            for completed_turn in &accepted[2..] {
+                let outcome = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE public.world_turns SET {column} = NULL WHERE id = $1"
+                )))
+                .bind(completed_turn)
+                .execute(pool)
+                .await;
+                assert_rejected(outcome, &format!("clear {column}"));
+            }
+        }
+        assert_eq!(turns_hash(pool).await, before);
+    }
+
+    /// Readiness requires the exact strict check, rejects the weak one, and
+    /// accepts the strict check after the pg_dump deparse/reparse round trip.
+    async fn assert_readiness_contract(pool: &sqlx::PgPool) {
+        assert_eq!(definition(pool).await, STRICT_STATE_CHECK);
+        assert!(ready(pool).await);
+        replace_check(pool, WEAK_STATE_CHECK).await;
+        assert_eq!(definition(pool).await, WEAK_STATE_CHECK);
+        assert!(!ready(pool).await, "readiness accepted the weak check");
+        apply(pool, &[WORLD_TURN_COMPLETION_MIGRATION]).await;
+        assert_eq!(definition(pool).await, STRICT_STATE_CHECK);
+        assert!(ready(pool).await);
+        // A restore reloads the text pg_dump deparsed from the catalog.
+        let dumped = definition(pool).await;
+        replace_check(pool, &dumped).await;
+        assert_eq!(definition(pool).await, STRICT_STATE_CHECK);
+        assert!(ready(pool).await);
+    }
+
+    async fn assert_replay_preserves_rows(pool: &sqlx::PgPool) {
+        let before = turns_hash(pool).await;
+        for _ in 0..2 {
+            apply(pool, &[WORLD_TURN_COMPLETION_MIGRATION]).await;
+        }
+        for _ in 0..2 {
+            apply(pool, ALL_MIGRATIONS).await;
+        }
+        assert_eq!(turns_hash(pool).await, before);
+        assert_eq!(definition(pool).await, STRICT_STATE_CHECK);
+        assert!(ready(pool).await);
+        for (transition, result) in invalid_pairs() {
+            let outcome = insert(pool, &completed(transition, result, "pending")).await;
+            assert_rejected(outcome, "after replay");
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_world_turns_require_object_transition_and_result() {
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&db_url())
+            .await
+            .unwrap();
+
+        // Fresh schema: init.sql only.
+        let fresh = database(&admin, "novelworld_world_turn_fresh", FRESH_SCHEMA).await;
+        assert_completion_contract(&fresh).await;
+        assert_readiness_contract(&fresh).await;
+        assert_replay_preserves_rows(&fresh).await;
+
+        // Pre-fix upgraded schema, populated with every valid state before 0038.
+        let upgraded = pre_fix_database(&admin, "novelworld_world_turn_upgrade").await;
+        for turn in valid_turns() {
+            insert(&upgraded, &turn).await.unwrap();
+        }
+        let populated = turns_hash(&upgraded).await;
+        apply(&upgraded, ALL_MIGRATIONS).await;
+        assert_eq!(turns_hash(&upgraded).await, populated);
+        assert_completion_contract(&upgraded).await;
+        assert_readiness_contract(&upgraded).await;
+        assert_replay_preserves_rows(&upgraded).await;
+    }
+
+    #[tokio::test]
+    async fn malformed_completed_turns_abort_the_migration_unchanged() {
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&db_url())
+            .await
+            .unwrap();
+        let pool = pre_fix_database(&admin, "novelworld_world_turn_malformed").await;
+        // The weak check stores these rows: SQL NULL makes it unknown.
+        let malformed = [(None, Some(object())), (Some(object()), None), (None, None)];
+        for ((transition, result), projection) in malformed.into_iter().zip(PROJECTIONS) {
+            insert(&pool, &completed(transition, result, projection))
+                .await
+                .unwrap();
+        }
+        for turn in valid_turns() {
+            insert(&pool, &turn).await.unwrap();
+        }
+        let before = turns_hash(&pool).await;
+
+        // 0038 alone, then the full chain that every migration and restore runs.
+        let mut connection = pool.acquire().await.unwrap();
+        for chain in [&[WORLD_TURN_COMPLETION_MIGRATION][..], ALL_MIGRATIONS] {
+            let mut failure = None;
+            for migration in chain {
+                if let Err(error) = sqlx::raw_sql(*migration).execute(&mut *connection).await {
+                    failure = Some(error.to_string());
+                    break;
+                }
+            }
+            let failure = failure.expect("0038 accepted a malformed completed turn");
+            assert!(failure.contains(PREFLIGHT_ERROR), "{failure}");
+            assert!(!failure.contains(PAYLOAD_MARKER), "{failure}");
+            // Clear the aborted transaction on the same session.
+            sqlx::query("ROLLBACK")
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+            assert_eq!(turns_hash(&pool).await, before);
+            assert_eq!(definition(&pool).await, WEAK_STATE_CHECK);
+            assert!(!ready(&pool).await);
         }
     }
 }

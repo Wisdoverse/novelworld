@@ -595,7 +595,7 @@ the input bound. Choose narrative mode or wait for corrected canonical source.
 For v2, claim admission uses one five-second PostgreSQL transaction attempt;
 never retry an uncertain commit or dispatch provider work after unknown outcome.
 An ambiguous durable claim may remain and is not budget-refilled. Before applying
-0030, the release target must contain all six required barriers (0021/0024/0025/0030/0036/0037);
+0030, the release target must contain all seven required barriers (0021/0024/0025/0030/0036/0037/0038);
 old Novel and Narrative writers must both be stopped and drained, then restarted
 as compatible versions. Template generation failure and dependency failures are
 separate cases. Migration 0031 adds series tables through the normal managed
@@ -666,6 +666,21 @@ not a general repair for an arbitrary partial historical migration. The
 `full_migration_replay_preserves_incomplete_progress_and_terminal_imports` integration regression
 covers repeated full migration replay and detached-shelf preservation. Issue
 #424 tracks the final CI and live deployment evidence.
+
+### Migration 0038 rejects a completed world turn
+
+Migration 0038 aborts, unchanged, when a completed `world_turns` row has a
+`NULL` or non-object `transition` or `result`. The error is `cannot tighten
+world turn completion: a completed world turn lacks an object transition or
+result`. The transaction rolls back, so rows and the old check stay in place,
+and the services that wait on migration stay stopped. A restore from an older
+artifact can stop at the same migration step with the restored data loaded.
+Take and verify a PostgreSQL backup first. Do not delete those rows, fabricate
+a transition or result, change their status, or weaken the check to make 0038
+pass. Collect only aggregate counts by missing column and memory projection
+status; keep player actions, world state, and generated text out of logs and
+review artifacts. Apply only a reviewed repair with explicit authority, then
+rerun the managed migration. See [DEPLOY.md](../DEPLOY.md#world-turn-completion-check-migration-0038).
 
 ### Series recognition abstains
 
