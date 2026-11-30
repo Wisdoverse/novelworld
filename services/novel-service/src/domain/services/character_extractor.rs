@@ -7,7 +7,7 @@ use crate::domain::entities::chapter::Chapter;
 const SUMMARY_SAMPLE_BYTES: usize = 8_000;
 const SCAN_CHUNK_BYTES: usize = 24_000;
 const SCAN_OVERLAP_BYTES: usize = 256;
-pub const CHARACTER_EXTRACTION_PROMPT_VERSION: &str = "character-extraction-v11";
+pub const CHARACTER_EXTRACTION_PROMPT_VERSION: &str = "character-extraction-v12";
 const CHARACTER_DESCRIPTION_RULE: &str = r#"所有角色描述字段及关系描述只能包含给定文本明确支持的信息；保留人物、行为主体、所有者及关系归属，不得把他人的经历或物品移到该角色名下。对话、传闻、猜测和承诺须保留原有说话者、归属、条件与不确定性；除非文本另有明确证实，不得改写为已发生或无条件成立的事实。保留原文支持的具体细节；未说明的外貌、性格、背景或说话风格用空字符串，不为满足字数、细节数量或画像需要补造。
 
 Each relationship description must contain at least one non-whitespace character.
@@ -22,7 +22,9 @@ Do not infer: Zed's aunt owns the ring.
 Conditional example source: 苒苒承诺：如果包裹送达，就付钟明报酬。
 Preserve: 苒苒承诺若包裹送达则付钟明报酬。
 Do not infer: 苒苒已向钟明支付报酬。"#;
-const CHARACTER_OUTPUT_RULE: &str = "完整 JSON 控制在 3000 token 内；不得为控制篇幅省略符合条件的角色或明确关系。保留原文支持的具体事实，删去重复措辞；每个角色描述字段及关系描述最多 30 字，world_summary 最多 600 字，绝不输出截断的 JSON。";
+const CHARACTER_OUTPUT_RULE: &str = "完整 JSON 控制在 3000 token 内；不得为控制篇幅省略符合条件的角色或关系。保留原文支持的具体事实，删去重复措辞；每个角色描述字段及关系描述最多 30 字，world_summary 最多 600 字，绝不输出截断的 JSON。";
+const CHARACTER_IMPORTANCE_RULE: &str = "A unique title establishes identity, not narrative importance. Omit a one-scene background speaker with no independent goal, continuing role, or explicitly established obligation toward a retained character. Retain consequential characters identified by stable titles.";
+const RELATIONSHIP_CONSOLIDATION_RULE: &str = "Consolidate duplicate statements of one relationship into one entry. Keep a separate entry for an independently meaningful change in authority, obligation, or relationship type that the text explicitly establishes, even between characters who are already related.";
 const MIN_SCAN_SPLIT_BYTES: usize = 1_500;
 
 /// SPEC 5.4: the extractor returns at most 50 characters per novel to bound
@@ -384,7 +386,7 @@ pub fn build_extraction_prompt(novel_title: &str, sample_text: &str) -> String {
 }}
 
 要求：
-1. 返回 0–12 个真正重要的角色。只保留原文明示的专名角色，或稳定且唯一指向同一人物的专属称谓；不要为凑数补充角色，省略一次性匿名职业、泛称、背景人物和偶发说话者。含职业的稳定唯一称谓不等于一次性匿名职业，仍须满足来源和重要性要求。主角只有在原文明确存在时才包含
+1. 返回 0–12 个真正重要的角色。只保留原文明示的专名角色，或稳定且唯一指向同一人物的专属称谓；不要为凑数补充角色，省略一次性匿名职业、泛称、背景人物和偶发说话者。含职业的稳定唯一称谓不等于一次性匿名职业，仍须满足来源和重要性要求。{CHARACTER_IMPORTANCE_RULE} 主角只有在原文明确存在时才包含
 2. 外貌描述仅保留原文明示的细节；画像需要不构成补造依据
 3. 说话风格仅保留所给文本明确支持的表达特点，未说明则为空字符串
 4. For `world_summary`, summarize only facts established by the supplied text.
@@ -394,7 +396,7 @@ pub fn build_extraction_prompt(novel_title: &str, sample_text: &str) -> String {
    An independently established persistent constraint remains eligible, including one conveyed in dialogue.
    Omit unsupported dimensions instead of inventing details.
    Keep `world_summary` at or below 2,000 characters.
-5. relationships 只提取原文明示或无歧义建立的关系；仅凭前后任、同属组织、同处一地或同场、共同线索、一次合作或角色顺序不足以建立关系，不得据此推断。原文明示的角色间权责关系，不因建立该关系的互动只发生一次而排除；仍须有明确来源，不得补造关系。没有明确关系时返回 []。relationship_type 使用原文语言中简短、稳定的关系名，strength 为 0-100 的关系密切度
+5. relationships 只提取原文明示或无歧义建立的关系；仅凭前后任、同属组织、同处一地或同场、共同线索、一次合作或角色顺序不足以建立关系，不得据此推断。原文明示的角色间权责关系，不因建立该关系的互动只发生一次而排除；仍须有明确来源，不得补造关系。没有明确关系时返回 []。{RELATIONSHIP_CONSOLIDATION_RULE} relationship_type 使用原文语言中简短、稳定的关系名，strength 为 0-100 的关系密切度
 6. 文本中的 `Chapter N` 是真实章节号，first_appearance_chapter 必须填写角色或关系在所给文本中首次明确出现的 N（关系不能早于其双方角色的首次出现章节）
 7. aliases 只收原文明确使用的姓名或称谓，不要收“他/她/那人”等代词
 8. relationships 的两端必须同时出现在本次 characters 的 name 或 aliases 中；只引用符合上述来源和重要性要求的角色，不得为补齐端点编造角色
@@ -444,8 +446,8 @@ pub fn build_chunk_extraction_prompt(
 1. 文本中的 `Chapter N` 是真实章节号，first_appearance_chapter 填该角色或关系在本段首次明确出现的最小 N（关系不能早于其双方角色的首次出现章节）
 2. aliases 只收原文明确使用的姓名或称谓，不要收“他/她/那人”等代词
 3. role 只能是 protagonist、antagonist、supporting、minor
-4. 返回 0–12 个真正重要的角色。只保留原文明示的专名角色，或稳定且唯一指向同一人物的专属称谓；不要为凑数补充角色，省略一次性匿名职业、泛称、背景人物和偶发说话者。含职业的稳定唯一称谓不等于一次性匿名职业，仍须满足来源和重要性要求。各描述字段保持在 1 句话内
-5. relationships 只提取原文明示或无歧义建立的关系；仅凭前后任、同属组织、同处一地或同场、共同线索、一次合作或角色顺序不足以建立关系，不得据此推断。原文明示的角色间权责关系，不因建立该关系的互动只发生一次而排除；仍须有明确来源，不得补造关系。没有明确关系时返回 []。relationship_type 使用原文语言中简短、稳定的关系名
+4. 返回 0–12 个真正重要的角色。只保留原文明示的专名角色，或稳定且唯一指向同一人物的专属称谓；不要为凑数补充角色，省略一次性匿名职业、泛称、背景人物和偶发说话者。含职业的稳定唯一称谓不等于一次性匿名职业，仍须满足来源和重要性要求。{CHARACTER_IMPORTANCE_RULE} 各描述字段保持在 1 句话内
+5. relationships 只提取原文明示或无歧义建立的关系；仅凭前后任、同属组织、同处一地或同场、共同线索、一次合作或角色顺序不足以建立关系，不得据此推断。原文明示的角色间权责关系，不因建立该关系的互动只发生一次而排除；仍须有明确来源，不得补造关系。没有明确关系时返回 []。{RELATIONSHIP_CONSOLIDATION_RULE} relationship_type 使用原文语言中简短、稳定的关系名
 6. 只返回 JSON，不要有其他文字。
 
 小说：{title}
@@ -664,10 +666,13 @@ pub fn merge_extractions(
             if relationship.from_character == relationship.to_character {
                 return None;
             }
+            // Only an identical statement is a duplicate: a same-type change in
+            // authority or obligation carries a different description.
             let key = (
                 relationship.from_character.to_lowercase(),
                 relationship.to_character.to_lowercase(),
                 relationship.relationship_type.to_lowercase(),
+                relationship.description.clone(),
             );
             seen.insert(key).then_some(relationship)
         })
@@ -1304,11 +1309,26 @@ mod tests {
         let chunk_prompt = build_chunk_extraction_prompt("北塔旧事", "Chapter 1 文本。", 0);
         assert_eq!(
             CHARACTER_EXTRACTION_PROMPT_VERSION,
-            "character-extraction-v11"
+            "character-extraction-v12"
         );
         for text in [&prompt, &chunk_prompt] {
             assert_eq!(text.matches(CHARACTER_DESCRIPTION_RULE).count(), 1);
             assert_eq!(text.matches(CHARACTER_OUTPUT_RULE).count(), 1);
+            assert_eq!(text.matches(CHARACTER_IMPORTANCE_RULE).count(), 1);
+            assert_eq!(text.matches(RELATIONSHIP_CONSOLIDATION_RULE).count(), 1);
+            for rule in [
+                "A unique title establishes identity, not narrative importance.",
+                "Omit a one-scene background speaker with no independent goal, continuing role, or explicitly established obligation toward a retained character.",
+                "Retain consequential characters identified by stable titles.",
+                "Consolidate duplicate statements of one relationship into one entry.",
+                "Keep a separate entry for an independently meaningful change in authority, obligation, or relationship type",
+                "even between characters who are already related.",
+                "不得为控制篇幅省略符合条件的角色或关系",
+            ] {
+                assert!(text.contains(rule), "character prompt must contain {rule}");
+            }
+            // The output budget must not override relationship consolidation.
+            assert!(!text.contains("符合条件的角色或明确关系"));
             assert!(text.contains(
                 "Each relationship description must contain at least one non-whitespace character."
             ));
@@ -1526,6 +1546,99 @@ mod tests {
         assert_eq!(merged.relationships.len(), 1);
         assert_eq!(merged.relationships[0].from_character, "Alice");
         assert_eq!(merged.relationships[0].to_character, "Bob");
+    }
+
+    #[test]
+    fn merge_keeps_a_changed_relationship_type_between_related_characters() {
+        let relationship = |kind: &str, description: &str| CharacterRelationship {
+            from_character: "Alice".into(),
+            to_character: "Bob".into(),
+            relationship_type: kind.into(),
+            description: description.into(),
+            strength: 50,
+            first_appearance_chapter: Some(1),
+        };
+        let base = ExtractionResult {
+            characters: vec![
+                character("Alice", &[], "protagonist"),
+                character("Bob", &[], "supporting"),
+            ],
+            world_summary: "world".into(),
+            genre: "fantasy".into(),
+            relationships: vec![relationship("mentor", "Alice teaches Bob.")],
+        };
+        let chunk = ChunkExtractionResult {
+            characters: vec![],
+            relationships: vec![
+                relationship("Mentor", " Alice teaches Bob. "),
+                relationship("employer", "Alice hires Bob as her steward."),
+            ],
+        };
+        let merged = merge_extractions(base, vec![chunk]);
+        let kept = merged
+            .relationships
+            .iter()
+            .map(|relationship| {
+                (
+                    relationship.relationship_type.as_str(),
+                    relationship.description.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        // An identical statement collapses to its first occurrence; a new
+        // authority or obligation between the same pair stays separate.
+        assert_eq!(
+            kept,
+            [
+                ("mentor", "Alice teaches Bob."),
+                ("employer", "Alice hires Bob as her steward.")
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_keeps_a_same_type_authority_change_between_related_characters() {
+        let relationship = |description: &str| CharacterRelationship {
+            from_character: "Alice".into(),
+            to_character: "Bob".into(),
+            relationship_type: "employer".into(),
+            description: description.into(),
+            strength: 50,
+            first_appearance_chapter: Some(1),
+        };
+        let base = ExtractionResult {
+            characters: vec![
+                character("Alice", &[], "protagonist"),
+                character("Bob", &[], "supporting"),
+            ],
+            world_summary: "world".into(),
+            genre: "fantasy".into(),
+            relationships: vec![relationship("Alice employs Bob as a clerk.")],
+        };
+        let chunks = vec![
+            ChunkExtractionResult {
+                characters: vec![],
+                relationships: vec![relationship("Alice employs Bob as a clerk.")],
+            },
+            ChunkExtractionResult {
+                characters: vec![],
+                relationships: vec![relationship(
+                    "Alice appoints Bob steward with hiring authority.",
+                )],
+            },
+        ];
+        let merged = merge_extractions(base, chunks);
+        assert_eq!(
+            merged
+                .relationships
+                .iter()
+                .map(|relationship| relationship.description.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Alice employs Bob as a clerk.",
+                "Alice appoints Bob steward with hiring authority."
+            ]
+        );
     }
 
     #[test]

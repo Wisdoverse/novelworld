@@ -172,6 +172,23 @@ state in two places.
   pass the existing local validators. Offline structure checks do not establish
   Beta compatibility, attribution accuracy, or H1 live acceptance. See
   [provider configuration](./LLM_PROVIDERS.md).
+- Extraction is selective. The current prompts are
+  `character-extraction-v12`, `canon-chunk-v13`, and
+  `canon-event-grouping-v6`; stored Canon records
+  `canon-chunk-v13+event-grouping-v6`. Character extraction asks the model to
+  consolidate duplicate statements of one relationship and keep an
+  independently meaningful change in authority, obligation, or relationship
+  type; the merger removes only identical statements. Canon chunk
+  extraction asks for attribution in every free-text field, separates a
+  character's warning or prediction from a setting rule, and asks for one latest
+  explicit state per selected character within the existing four-item ceiling.
+  Event grouping asks the model to merge the
+  components of one local milestone and keep independent decisions separate;
+  the existing bounded merger applies the groups, with no count cap or Rust
+  semantic heuristic. Existing Canon is not re-extracted, and checkpoints are
+  reused only under the exact prompt version that wrote them. Prompt tests prove
+  instruction wiring and merger tests prove mechanics only; model compliance
+  and live H1 acceptance remain unverified.
 - Self-mode prompt context currently retrieves two independently bounded permanent
   candidate buckets: the ten most recently created UUIDv5 journey candidates
   and ten non-v5 legacy rows by importance/recency. Rust then authenticates the
