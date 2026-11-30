@@ -420,6 +420,16 @@ pair. All failed, Frozen, consumed, and expired packets remain terminal. Exact
 registration review and explicit authorization remain required before paid
 execution. Parent #378 stays open.
 
+The V4 profile reserves local embedding at zero micro-CNY. Before #706,
+PostgreSQL rejected that reservation, so every embedding dispatch was denied.
+Both B and C must contain migration 0037 and the edited 0028 from #706. The
+source review must verify these exact migration bytes. A prestart database must
+replay that full chain. After a zero-cost receipt exists, an older migration
+bundle cannot replay. Recovery is forward only; see
+[DEPLOY](../DEPLOY.md#zero-cost-diagnostic-reservation-migration-0037). This
+fix changes no profile, registration, budget, or consumed record. It authorizes
+no rerun and no paid execution.
+
 As checked on 2026-09-26, DeepSeek's [Models & Pricing
 documentation](https://api-docs.deepseek.com/quick_start/pricing/) lists
 `deepseek-flash` as DeepSeek-V4.1-Flash and says the retired

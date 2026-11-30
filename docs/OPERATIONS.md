@@ -595,7 +595,7 @@ the input bound. Choose narrative mode or wait for corrected canonical source.
 For v2, claim admission uses one five-second PostgreSQL transaction attempt;
 never retry an uncertain commit or dispatch provider work after unknown outcome.
 An ambiguous durable claim may remain and is not budget-refilled. Before applying
-0030, the release target must contain all five required barriers (0021/0024/0025/0030/0036);
+0030, the release target must contain all six required barriers (0021/0024/0025/0030/0036/0037);
 old Novel and Narrative writers must both be stopped and drained, then restarted
 as compatible versions. Template generation failure and dependency failures are
 separate cases. Migration 0031 adds series tables through the normal managed

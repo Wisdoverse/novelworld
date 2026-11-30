@@ -433,6 +433,11 @@ remote_pre_world_source=$(git -C "$fetch_seed" rev-parse HEAD)
 printf '%s\n' '-- remote-only same-world source contract' \
   >"$fetch_seed/infra/postgres/migrations/0036_world_source_progression.sql"
 git -C "$fetch_seed" add infra/postgres/migrations/0036_world_source_progression.sql
+git -C "$fetch_seed" commit -m pre-zero-cost-diagnostic >/dev/null
+remote_pre_zero_cost=$(git -C "$fetch_seed" rev-parse HEAD)
+printf '%s\n' '-- remote-only zero-cost Diagnostic reservation contract' \
+  >"$fetch_seed/infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql"
+git -C "$fetch_seed" add infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql
 git -C "$fetch_seed" commit -m candidate >/dev/null
 remote_candidate=$(git -C "$fetch_seed" rev-parse HEAD)
 git -C "$fetch_seed" push origin main >/dev/null
@@ -482,6 +487,14 @@ expect_fail 'adopt requires migration 0036 after existing barriers' \
   'adopt target predates the same-world source progression contract' \
   bash -c 'cd "$1"; RELEASE_STATE_DIR="$2" "$3" adopt "$4"' \
   _ "$fetch_client" "$pre_world_source_state" "$release" "$pre_world_source_manifest"
+
+pre_zero_cost_manifest=$(mktemp "$work/pre-zero-cost.XXXXXX")
+write_manifest "$pre_zero_cost_manifest" "$remote_pre_zero_cost"
+pre_zero_cost_state=$(new_state)
+expect_fail 'adopt requires migration 0037 after existing barriers' \
+  'adopt target predates the zero-cost Diagnostic reservation contract' \
+  bash -c 'cd "$1"; RELEASE_STATE_DIR="$2" "$3" adopt "$4"' \
+  _ "$fetch_client" "$pre_zero_cost_state" "$release" "$pre_zero_cost_manifest"
 
 pre_chat_world_manifest=$(mktemp "$work/pre-chat-world.XXXXXX")
 write_manifest "$pre_chat_world_manifest" "$remote_pre_chat_world"
@@ -580,7 +593,10 @@ printf '%s\n' '-- initial versioned basic game-rule contract' \
   >"$roll_repo/infra/postgres/migrations/0030_versioned_game_rule_templates.sql"
 printf '%s\n' '-- initial same-world source contract' \
   >"$roll_repo/infra/postgres/migrations/0036_world_source_progression.sql"
+printf '%s\n' '-- initial zero-cost Diagnostic reservation contract' \
+  >"$roll_repo/infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql"
 git -C "$roll_repo" add \
+  infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql \
   infra/postgres/migrations/0036_world_source_progression.sql \
   infra/postgres/migrations/0021_world_turn_memory_projection.sql \
   infra/postgres/migrations/0024_persona_provenance.sql \
@@ -1132,8 +1148,20 @@ while IFS='|' read -r barrier migration_number contract; do
     state_schema_rollback=$(new_state)
     cp "$schema_current" "$state_schema_rollback/current.env"
     cp "$schema_candidate" "$state_schema_rollback/previous.env"
-    RELEASE_STATE_DIR=$state_schema_rollback expect_fail "rollback cannot cross migration $migration_number" \
+    rollback_docker_log=$(mktemp "$work/rollback-docker.XXXXXX")
+    rollback_head=$(git rev-parse HEAD)
+    PATH="$roll_bin:$PATH" MOCK_DOCKER_LOG=$rollback_docker_log \
+      RELEASE_STATE_DIR=$state_schema_rollback expect_fail "rollback cannot cross migration $migration_number" \
       "$schema_error" "$release" rollback "$before_introduction"
+    # The guard runs before checkout, any service stop, and the transition marker.
+    if [ "$(git rev-parse HEAD)" != "$rollback_head" ] \
+      || [ -s "$rollback_docker_log" ] \
+      || [ -e "$state_schema_rollback/schema-transition.pending" ] \
+      || ! cmp -s "$schema_current" "$state_schema_rollback/current.env"; then
+      printf 'drill: FAIL rollback across migration %s changed state before rejection\n' \
+        "$migration_number" >&2
+      exit 1
+    fi
 
     state_schema_restore_backwards=$(new_state)
     cp "$schema_current" "$state_schema_restore_backwards/current.env"
@@ -1149,6 +1177,7 @@ infra/postgres/migrations/0024_persona_provenance.sql|0024|persona-provenance
 infra/postgres/migrations/0025_chat_world_revision.sql|0025|chat-world revision
 infra/postgres/migrations/0030_versioned_game_rule_templates.sql|0030|versioned basic game-rule
 infra/postgres/migrations/0036_world_source_progression.sql|0036|same-world source progression
+infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql|0037|zero-cost Diagnostic reservation
 EOF
 
 if git cat-file -e "HEAD:infra/postgres/migrations/0021_world_turn_memory_projection.sql" 2>/dev/null; then

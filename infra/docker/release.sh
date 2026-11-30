@@ -30,6 +30,7 @@ schema_barrier_migrations=(
   infra/postgres/migrations/0025_chat_world_revision.sql
   infra/postgres/migrations/0030_versioned_game_rule_templates.sql
   infra/postgres/migrations/0036_world_source_progression.sql
+  infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql
 )
 minimal_bootstrap_adr=docs/adr/0002-minimal-bootstrap-and-deferred-runtime-configuration.md
 
@@ -396,6 +397,7 @@ require_schema_safe_rollback() {
         *0025_chat_world_revision.sql) contract='chat-world revision' ;;
         *0030_versioned_game_rule_templates.sql) contract='versioned basic game-rule' ;;
         *0036_world_source_progression.sql) contract='same-world source progression' ;;
+        *0037_diagnostic_zero_cost_reservation.sql) contract='zero-cost Diagnostic reservation' ;;
       esac
       die "rollback target predates the $contract contract; use the separately approved database compatibility procedure"
     fi
@@ -412,6 +414,7 @@ require_schema_barriers_present() {
         *0025_chat_world_revision.sql) contract='chat-world revision' ;;
         *0030_versioned_game_rule_templates.sql) contract='versioned basic game-rule' ;;
         *0036_world_source_progression.sql) contract='same-world source progression' ;;
+        *0037_diagnostic_zero_cost_reservation.sql) contract='zero-cost Diagnostic reservation' ;;
       esac
       die "$context predates the $contract contract"
     fi
