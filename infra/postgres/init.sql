@@ -683,6 +683,8 @@ CREATE TABLE world_turns (
         OR (
             status = 'completed'
             AND lease_expires_at IS NULL
+            AND transition IS NOT NULL
+            AND result IS NOT NULL
             AND jsonb_typeof(transition) = 'object'
             AND jsonb_typeof(result) = 'object'
             AND failure_code IS NULL
