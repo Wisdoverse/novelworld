@@ -2703,6 +2703,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         "0033_deferred_series_rules.sql",
         "0034_pending_series_background.sql",
         "0035_world_series_contributions.sql",
+        "0036_world_source_progression.sql",
         "0037_diagnostic_zero_cost_reservation.sql",
     ] {
         let migration_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

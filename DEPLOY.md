@@ -160,7 +160,7 @@ JSON。首次明确进入下一幕后，session 使用 schema v2 和独立 activ
 Narrative，再发布客户端，停止并 drain Novel/Agent，执行 migration 后启动匹配版本。
 新 UI 只能配合支持来源扩展的 Novel/Narrative 使用。
 
-release 的五个 barriers 必须齐全。即使 0036 SQL 是 additive，也不能在世界扩展后
+release 的全部 required barriers 必须齐全。即使 0036 SQL 是 additive，也不能在世界扩展后
 恢复旧 Narrative reader；rollback/marked restore 拒绝跨过 0036。保留数据库与操作
 key，通过兼容版本向前恢复，不能删除 source_context、重置角色或手写 JSON 回退。
 读取进度后退时只隐藏后续派生内容，不能删除已接入来源。
@@ -171,18 +171,26 @@ key，通过兼容版本向前恢复，不能删除 source_context、重置角�
 Diagnostic profiles v3 and v4 price local embedding at zero micro-CNY.
 Migration 0037 lets `diagnostic_llm_attempts.reservation_cost_micro_cny` store
 zero. The same change edits 0028 to the zero-inclusive bound. Every managed
-migration, desktop startup, and restore replays the full chain. The old 0028
-would fail on a stored zero-cost receipt before 0037 runs.
+Compose migration and restore replays the full chain. The old 0028 would fail
+on a stored zero-cost receipt before 0037 runs.
 
 - Replay prerequisite: apply the full chain from a release that contains the
   edited 0028 and 0037. Do not mix migration files from different releases.
 - Lock: 0037 scans `diagnostic_llm_attempts` under `ACCESS EXCLUSIVE`. The
   migration stops after a 5-second lock wait or a 30-second statement time.
   It changes no rows.
+- Release barrier: 0037 is a required schema barrier in
+  `infra/docker/release.sh`. Adopt requires it. Upgrade, rollback, and marked
+  restore reject a target without it before checkout, service stop, or marker
+  creation.
 - Rollback boundary: after a zero-cost receipt exists, a migration bundle
   without these changes cannot replay. Recovery is forward only. Keep the
   database and every receipt. Do not delete receipts or weaken the constraint
   by hand.
+- Desktop: desktop startup applies `init.sql` once, then an embedded subset of
+  migrations. That subset excludes the Diagnostic migrations 0026, 0028, 0029,
+  and 0037. Desktop startup configures no Diagnostic budget. A new desktop
+  database gets the zero bound from `init.sql`.
 
 This change keeps all other ledger constraints, profile bytes, registrations,
 and consumed records. It authorizes no Diagnostic rerun.
@@ -263,7 +271,7 @@ Jenkins 前，应确认选用的受信任分支或提交已通过 CI。每次成
 
 0030 改变 Novel Service 的模板写入契约，旧 Novel writer 与新 schema 不兼容。
 升级时先关闭入口写入并停止、排空 Novel 和 Narrative 两个服务；不能只停
-Narrative。候选 release 必须包含完整的 0021、0024、0025、0030、0036 五个 required
+Narrative。候选 release 必须包含完整的 0021、0024、0025、0030、0036、0037 六个 required
 schema barriers；应用完整候选 release 后再启动兼容版本，避免旧 writer 在迁移后写入。现有 v1 profiles 和 sessions 保留原绑定，继续按 v1 读取；
 不要重写为 v2。数据库只前向迁移，旧版 rollback 不受支持，故障恢复使用兼容
 release 前向修复。此要求是 rollout 契约，不代表该迁移已在生产执行。

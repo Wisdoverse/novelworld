@@ -155,12 +155,6 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0036_world_source_progression.sql",
         include_str!("../../../infra/postgres/migrations/0036_world_source_progression.sql"),
     ),
-    (
-        "0037_diagnostic_zero_cost_reservation.sql",
-        include_str!(
-            "../../../infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql"
-        ),
-    ),
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -513,7 +507,7 @@ mod tests {
         assert_eq!(MIGRATIONS.first().unwrap().0, "0001_runtime_contract.sql");
         assert_eq!(
             MIGRATIONS.last().unwrap().0,
-            "0037_diagnostic_zero_cost_reservation.sql"
+            "0036_world_source_progression.sql"
         );
         assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
     }
