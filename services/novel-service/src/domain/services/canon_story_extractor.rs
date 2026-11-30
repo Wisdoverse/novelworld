@@ -1280,7 +1280,14 @@ fn collect_relationships(
         for relationship in &extraction.relationships {
             let from = resolve_character(&relationship.from_character, characters)?;
             let to = resolve_character(&relationship.to_character, characters)?;
-            let key = (from, to, normalize(&relationship.kind));
+            // Only an identical statement is a duplicate: a same-type change in
+            // authority or obligation carries a different description.
+            let key = (
+                from,
+                to,
+                normalize(&relationship.kind),
+                relationship.description.trim().to_owned(),
+            );
             if seen.insert(key) {
                 relationships.push(CanonRelationship {
                     id: format!("relationship-{}", relationships.len() + 1),
@@ -2750,5 +2757,123 @@ mod tests {
         let source = BTreeMap::from([(1, first_source.into()), (2, final_source.into())]);
         let character_ids = characters.iter().map(|character| character.id).collect();
         model.validate(&source, &character_ids).unwrap();
+    }
+
+    #[test]
+    fn assembly_keeps_a_same_type_authority_change_for_every_relationship_consumer() {
+        use crate::domain::services::canon_story_context::{
+            build_character_canon_grounding, build_source_relationship_graph,
+        };
+        let novel_id = Uuid::new_v4();
+        let mut hero = Character::new(novel_id, "Hero".into(), CharacterRole::Protagonist);
+        let mut ward = Character::new(novel_id, "Ward".into(), CharacterRole::Supporting);
+        hero.first_appearance_chapter = Some(1);
+        ward.first_appearance_chapter = Some(1);
+        let clerk = "The hero employs Ward as a clerk.";
+        let steward = "The hero appoints Ward steward with hiring authority.";
+        let relationship = |description: &str, excerpt: &str| ExtractedRelationship {
+            from_character: "Hero".into(),
+            to_character: "Ward".into(),
+            kind: "employer".into(),
+            description: description.into(),
+            evidence: extracted_evidence(excerpt),
+        };
+        let mut first = base_extraction(clerk, false);
+        first.relationships = vec![relationship("The hero employs Ward as a clerk.", clerk)];
+        let final_source = format!("{steward} {clerk}");
+        let mut last = base_extraction(steward, true);
+        last.relationships = vec![
+            relationship(
+                "The hero appoints Ward steward with hiring authority.",
+                steward,
+            ),
+            // Identical statement control: it collapses to the first citation.
+            relationship(" The hero employs Ward as a clerk. ", clerk),
+        ];
+        let chunks = vec![
+            (
+                CanonSourceChunk {
+                    chapter_number: 1,
+                    chunk_index: 0,
+                    is_final: false,
+                    content: clerk.into(),
+                },
+                first,
+            ),
+            (
+                CanonSourceChunk {
+                    chapter_number: 2,
+                    chunk_index: 0,
+                    is_final: true,
+                    content: final_source.clone(),
+                },
+                last,
+            ),
+        ];
+        let characters = vec![hero.clone(), ward.clone()];
+        let model = assemble_model(novel_id, 1, &chunks, &characters).unwrap();
+        let source = BTreeMap::from([(1, clerk.to_owned()), (2, final_source)]);
+        let character_ids = characters.iter().map(|character| character.id).collect();
+        model.validate(&source, &character_ids).unwrap();
+        let expected = [
+            (
+                clerk,
+                SourceCitation {
+                    chapter_number: 1,
+                    excerpt: clerk.into(),
+                },
+            ),
+            (
+                steward,
+                SourceCitation {
+                    chapter_number: 2,
+                    excerpt: steward.into(),
+                },
+            ),
+        ];
+        assert_eq!(
+            model
+                .content
+                .relationships
+                .iter()
+                .map(|relationship| (
+                    relationship.description.as_str(),
+                    relationship.evidence.provenance.clone()
+                ))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(description, citation)| (*description, vec![citation.clone()]))
+                .collect::<Vec<_>>()
+        );
+
+        let grounding = build_character_canon_grounding(&model, &characters, hero.id, 2).unwrap();
+        assert_eq!(
+            grounding
+                .relationships
+                .iter()
+                .map(|relationship| (
+                    relationship.description.as_str(),
+                    relationship.source_chapters.clone()
+                ))
+                .collect::<Vec<_>>(),
+            [(clerk, vec![1]), (steward, vec![2])]
+        );
+
+        let graph = build_source_relationship_graph(&model, &characters, &source, 2).unwrap();
+        assert_eq!(
+            graph
+                .relationships
+                .iter()
+                .map(|relationship| (
+                    relationship.description.as_str(),
+                    relationship.source_citations.clone()
+                ))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(description, citation)| (*description, vec![citation.clone()]))
+                .collect::<Vec<_>>()
+        );
     }
 }
