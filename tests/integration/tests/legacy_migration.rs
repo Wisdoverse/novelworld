@@ -88,6 +88,11 @@ const WORLD_SERIES_CONTRIBUTIONS_MIGRATION: &str =
     include_str!("../../../infra/postgres/migrations/0035_world_series_contributions.sql");
 const WORLD_SOURCE_PROGRESSION_MIGRATION: &str =
     include_str!("../../../infra/postgres/migrations/0036_world_source_progression.sql");
+const DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION: &str =
+    include_str!("../../../infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql");
+/// Migration 0028 as released before 0037: it restores a positive lower bound.
+const PRE_ZERO_COST_DIAGNOSTIC_COST_MIGRATION: &str =
+    include_str!("../fixtures/pre_0037_diagnostic_cost.sql");
 
 fn db_url() -> String {
     std::env::var("TEST_DATABASE_URL")
@@ -131,6 +136,7 @@ const ALL_MIGRATIONS: &[&str] = &[
     PENDING_SERIES_BACKGROUND_MIGRATION,
     WORLD_SERIES_CONTRIBUTIONS_MIGRATION,
     WORLD_SOURCE_PROGRESSION_MIGRATION,
+    DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION,
 ];
 
 async fn assert_progress_migration_fails_and_rolls_back(pool: &sqlx::PgPool, expected_error: &str) {
@@ -1286,6 +1292,10 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
             .execute(&fresh)
             .await
             .unwrap();
+        sqlx::raw_sql(DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION)
+            .execute(&fresh)
+            .await
+            .unwrap();
     }
 
     let fresh_diagnostic_schema = diagnostic_budget_schema_signature(&fresh).await;
@@ -1307,6 +1317,10 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
             .await
             .unwrap();
         sqlx::raw_sql(BUDGETED_EMBEDDING_MIGRATION)
+            .execute(&fresh)
+            .await
+            .unwrap();
+        sqlx::raw_sql(DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION)
             .execute(&fresh)
             .await
             .unwrap();
@@ -2689,6 +2703,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         "0033_deferred_series_rules.sql",
         "0034_pending_series_background.sql",
         "0035_world_series_contributions.sql",
+        "0037_diagnostic_zero_cost_reservation.sql",
     ] {
         let migration_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../infra/postgres/migrations")
@@ -2864,6 +2879,10 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
             .await
             .unwrap();
         sqlx::raw_sql(BUDGETED_EMBEDDING_MIGRATION)
+            .execute(&mut *non_default_path)
+            .await
+            .unwrap();
+        sqlx::raw_sql(DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION)
             .execute(&mut *non_default_path)
             .await
             .unwrap();
@@ -3863,4 +3882,399 @@ async fn world_source_progression_migration_replays_without_rewriting_origin_or_
         .execute(&admin)
         .await
         .unwrap();
+}
+
+mod zero_cost_diagnostic {
+    use super::*;
+    use user_service::{
+        domain::{
+            entities::diagnostic_budget::{
+                Amount, Attempt, BudgetError, Profile, Registration, Settlement,
+            },
+            repositories::diagnostic_budget::DiagnosticBudgetRepository,
+        },
+        infrastructure::{
+            diagnostic_budget::profile_sha256_for,
+            persistence::pg_diagnostic_budget::PgDiagnosticBudgetRepository,
+        },
+    };
+
+    const LOCAL_EMBEDDING_PROFILES: [&str; 2] = [
+        "four-layer-journey-diagnostic-v3",
+        "four-layer-journey-diagnostic-v4",
+    ];
+    const ZERO_COST_QUOTE: Amount = Amount {
+        attempts: 1,
+        tokens: 4096,
+        cost_micro_cny: 0,
+    };
+
+    async fn database(admin: &sqlx::PgPool, name: &str) -> sqlx::PgPool {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+        )))
+        .execute(admin)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(admin)
+            .await
+            .unwrap();
+        let options = PgConnectOptions::from_str(&db_url())
+            .unwrap()
+            .database(name);
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::raw_sql(FRESH_SCHEMA).execute(&pool).await.unwrap();
+        pool
+    }
+
+    async fn apply(pool: &sqlx::PgPool, migrations: &[&'static str]) {
+        for migration in migrations {
+            sqlx::raw_sql(*migration).execute(pool).await.unwrap();
+        }
+    }
+
+    fn registration(profile: &str, limits: Option<Amount>) -> Registration {
+        let compiled = Profile::compiled_named(profile).unwrap();
+        Registration {
+            budget_id: uuid::Uuid::new_v4(),
+            contract: compiled.contract,
+            profile: compiled.profile.clone(),
+            profile_sha256: profile_sha256_for(&compiled.profile),
+            limits: limits.unwrap_or(compiled.max_limits),
+            expires_at: chrono::DateTime::from_timestamp(
+                (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
+                0,
+            )
+            .unwrap(),
+        }
+    }
+
+    fn attempt(operation: &str, output_limit: u32) -> Attempt {
+        Attempt {
+            attempt_id: uuid::Uuid::new_v4(),
+            operation: operation.into(),
+            output_limit,
+        }
+    }
+
+    fn embedding() -> Attempt {
+        attempt("embedding", 0)
+    }
+
+    fn embedded(profile: &str, input_tokens: u64) -> Settlement {
+        Settlement {
+            model: Profile::compiled_named(profile)
+                .unwrap()
+                .embedding_model
+                .unwrap(),
+            input_tokens,
+            output_tokens: 0,
+            cached_input_tokens: None,
+        }
+    }
+
+    fn amount(attempts: u64, tokens: u64) -> Amount {
+        Amount {
+            attempts,
+            tokens,
+            cost_micro_cny: 0,
+        }
+    }
+
+    async fn reservation_cost_definition(pool: &sqlx::PgPool) -> String {
+        sqlx::query_scalar(
+            "SELECT pg_catalog.pg_get_constraintdef(oid, false) FROM pg_catalog.pg_constraint \
+             WHERE conrelid = 'public.diagnostic_llm_attempts'::pg_catalog.regclass \
+               AND conname = 'diagnostic_llm_attempts_reservation_cost_micro_cny_check'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn ledger_hash(pool: &sqlx::PgPool) -> String {
+        sqlx::query_scalar(
+            "SELECT md5(pg_catalog.jsonb_build_array( \
+                 (SELECT COALESCE(jsonb_agg(to_jsonb(budget) ORDER BY budget.budget_id), '[]'::jsonb) \
+                  FROM public.diagnostic_llm_budgets AS budget), \
+                 (SELECT COALESCE(jsonb_agg(to_jsonb(receipt) \
+                                  ORDER BY receipt.budget_id, receipt.attempt_id), '[]'::jsonb) \
+                  FROM public.diagnostic_llm_attempts AS receipt))::text)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Exercises zero-cost local embedding for v3 and v4. Returns each
+    /// registration it charged with the exact charged total it observed.
+    async fn assert_zero_cost_contract(pool: &sqlx::PgPool) -> Vec<(Registration, Amount)> {
+        let repo = PgDiagnosticBudgetRepository::new(pool.clone());
+        let mut ledgers = Vec::new();
+        for profile in LOCAL_EMBEDDING_PROFILES {
+            assert_eq!(
+                Profile::compiled_named(profile)
+                    .unwrap()
+                    .quote("embedding", 0)
+                    .unwrap(),
+                ZERO_COST_QUOTE
+            );
+
+            // Reservation, duplicate, partial settlement and idempotency.
+            let budget = registration(profile, None);
+            repo.provision(&budget).await.unwrap();
+            let work = embedding();
+            let reservation = repo.reserve(&budget, &work).await.unwrap();
+            assert_eq!(reservation.amount, ZERO_COST_QUOTE);
+            assert_eq!(repo.read(&budget).await.unwrap().charged, ZERO_COST_QUOTE);
+            assert_eq!(
+                repo.reserve(&budget, &work).await,
+                Err(BudgetError::Conflict)
+            );
+            for _ in 0..2 {
+                repo.settle(&budget, work.attempt_id, &embedded(profile, 7))
+                    .await
+                    .unwrap();
+                assert_eq!(repo.read(&budget).await.unwrap().charged, amount(1, 7));
+            }
+            assert_eq!(
+                repo.settle(&budget, work.attempt_id, &embedded(profile, 8))
+                    .await,
+                Err(BudgetError::Conflict)
+            );
+            assert_eq!(repo.read(&budget).await.unwrap().charged, amount(1, 7));
+            let stored: (i64, bool, Option<i64>) = sqlx::query_as(
+                "SELECT reservation_cost_micro_cny, settled, input_tokens \
+                 FROM public.diagnostic_llm_attempts WHERE budget_id = $1 AND attempt_id = $2",
+            )
+            .bind(budget.budget_id)
+            .bind(work.attempt_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(stored, (0, true, Some(7)));
+            ledgers.push((budget, amount(1, 7)));
+
+            // The attempt allowance binds although tokens remain and cost is zero.
+            let budget = registration(profile, Some(amount(2, 4 * 4096)));
+            repo.provision(&budget).await.unwrap();
+            let first = embedding();
+            repo.reserve(&budget, &first).await.unwrap();
+            repo.reserve(&budget, &embedding()).await.unwrap();
+            assert_eq!(
+                repo.reserve(&budget, &embedding()).await,
+                Err(BudgetError::Exhausted)
+            );
+            repo.settle(&budget, first.attempt_id, &embedded(profile, 1))
+                .await
+                .unwrap();
+            assert_eq!(
+                repo.reserve(&budget, &embedding()).await,
+                Err(BudgetError::Exhausted)
+            );
+            assert_eq!(
+                repo.read(&budget).await.unwrap().charged,
+                amount(2, 1 + 4096)
+            );
+            ledgers.push((budget, amount(2, 1 + 4096)));
+
+            // The token allowance binds although attempts remain. Settlement
+            // refunds unused tokens but never the attempt.
+            let budget = registration(profile, Some(amount(8, 2 * 4096)));
+            repo.provision(&budget).await.unwrap();
+            let (first, second, third) = (embedding(), embedding(), embedding());
+            repo.reserve(&budget, &first).await.unwrap();
+            repo.reserve(&budget, &second).await.unwrap();
+            assert_eq!(
+                repo.reserve(&budget, &third).await,
+                Err(BudgetError::Exhausted)
+            );
+            for work in [&first, &second] {
+                repo.settle(&budget, work.attempt_id, &embedded(profile, 7))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(repo.read(&budget).await.unwrap().charged, amount(2, 14));
+            repo.reserve(&budget, &third).await.unwrap();
+            assert_eq!(
+                repo.reserve(&budget, &embedding()).await,
+                Err(BudgetError::Exhausted)
+            );
+            repo.settle(&budget, third.attempt_id, &embedded(profile, 4096))
+                .await
+                .unwrap();
+            assert_eq!(
+                repo.reserve(&budget, &embedding()).await,
+                Err(BudgetError::Exhausted)
+            );
+            assert_eq!(
+                repo.read(&budget).await.unwrap().charged,
+                amount(3, 14 + 4096)
+            );
+            ledgers.push((budget, amount(3, 14 + 4096)));
+        }
+
+        for cost in [-1_i64, 4_292_609] {
+            let error = sqlx::query(
+                "INSERT INTO public.diagnostic_llm_attempts \
+                 (budget_id, attempt_id, ordinal, operation, output_limit, \
+                  reservation_tokens, reservation_cost_micro_cny) \
+                 VALUES ($1, $2, 2000, 'embedding', 0, 4096, $3)",
+            )
+            .bind(ledgers[0].0.budget_id)
+            .bind(uuid::Uuid::new_v4())
+            .bind(cost)
+            .execute(pool)
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error
+                    .as_database_error()
+                    .and_then(|error| error.constraint()),
+                Some("diagnostic_llm_attempts_reservation_cost_micro_cny_check"),
+                "{error}"
+            );
+        }
+        ledgers
+    }
+
+    /// Replays the full chain twice; receipts, totals and seals must survive.
+    async fn assert_replay_preserves_ledger(
+        pool: &sqlx::PgPool,
+        ledgers: &[(Registration, Amount)],
+    ) {
+        let repo = PgDiagnosticBudgetRepository::new(pool.clone());
+        let zero_cost_receipts: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM public.diagnostic_llm_attempts \
+             WHERE reservation_cost_micro_cny = 0",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(zero_cost_receipts > 0);
+        let before = ledger_hash(pool).await;
+        let mut snapshots = Vec::new();
+        for (registration, _) in ledgers {
+            snapshots.push(repo.read(registration).await.unwrap());
+        }
+        for _ in 0..2 {
+            apply(pool, ALL_MIGRATIONS).await;
+        }
+        assert_eq!(ledger_hash(pool).await, before);
+        for ((registration, charged), snapshot) in ledgers.iter().zip(snapshots) {
+            let replayed = repo.read(registration).await.unwrap();
+            assert_eq!(replayed.charged, *charged);
+            assert_eq!(replayed, snapshot);
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_cost_reservations_work_on_fresh_and_upgraded_schemas_and_replay() {
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&db_url())
+            .await
+            .unwrap();
+        let zero_bound = "CHECK (((reservation_cost_micro_cny >= 0) \
+                          AND (reservation_cost_micro_cny <= 4292608)))";
+
+        // Fresh schema: init.sql followed by the current migration chain.
+        let fresh = database(&admin, "novelworld_zero_cost_fresh").await;
+        apply(&fresh, ALL_MIGRATIONS).await;
+        let fresh_ledgers = assert_zero_cost_contract(&fresh).await;
+        assert_eq!(reservation_cost_definition(&fresh).await, zero_bound);
+        let fresh_repo = PgDiagnosticBudgetRepository::new(fresh.clone());
+        fresh_repo.seal(&fresh_ledgers[0].0).await.unwrap();
+        assert_replay_preserves_ledger(&fresh, &fresh_ledgers).await;
+        assert!(fresh_repo.read(&fresh_ledgers[0].0).await.unwrap().sealed);
+
+        // Pre-fix populated schema: the bundle as released before 0037.
+        let upgraded = database(&admin, "novelworld_zero_cost_upgrade").await;
+        let pre_fix: Vec<&'static str> = ALL_MIGRATIONS
+            .iter()
+            .filter(|migration| **migration != DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION)
+            .map(|migration| {
+                if *migration == DEEPSEEK_V41_DIAGNOSTIC_COST_MIGRATION {
+                    PRE_ZERO_COST_DIAGNOSTIC_COST_MIGRATION
+                } else {
+                    migration
+                }
+            })
+            .collect();
+        apply(&upgraded, &pre_fix).await;
+        assert_eq!(
+            reservation_cost_definition(&upgraded).await,
+            "CHECK (((reservation_cost_micro_cny >= 1) \
+             AND (reservation_cost_micro_cny <= 4292608)))"
+        );
+        let repo = PgDiagnosticBudgetRepository::new(upgraded.clone());
+        let mut ledgers = Vec::new();
+        // A settled, sealed v2 budget with a positive embedding charge.
+        let priced = registration("four-layer-journey-diagnostic-v2", None);
+        repo.provision(&priced).await.unwrap();
+        let priced_work = embedding();
+        repo.reserve(&priced, &priced_work).await.unwrap();
+        repo.settle(
+            &priced,
+            priced_work.attempt_id,
+            &embedded("four-layer-journey-diagnostic-v2", 7),
+        )
+        .await
+        .unwrap();
+        repo.seal(&priced).await.unwrap();
+        ledgers.push((
+            priced,
+            Amount {
+                attempts: 1,
+                tokens: 7,
+                cost_micro_cny: 7,
+            },
+        ));
+        // An unsettled v1 chat reservation.
+        let chat = registration("vision-journey-diagnostic-v1", None);
+        repo.provision(&chat).await.unwrap();
+        let chat_quote = repo
+            .reserve(&chat, &attempt("setup_connection", 8))
+            .await
+            .unwrap()
+            .amount;
+        ledgers.push((chat, chat_quote));
+        // The defect: the pre-fix schema denies zero-cost local embedding.
+        let denied = registration("four-layer-journey-diagnostic-v4", None);
+        repo.provision(&denied).await.unwrap();
+        assert_eq!(
+            repo.reserve(&denied, &embedding()).await,
+            Err(BudgetError::Unavailable)
+        );
+        assert_eq!(repo.read(&denied).await.unwrap().charged, Amount::default());
+        ledgers.push((denied, Amount::default()));
+
+        let pre_fix_ledger = ledger_hash(&upgraded).await;
+        apply(&upgraded, ALL_MIGRATIONS).await;
+        assert_eq!(ledger_hash(&upgraded).await, pre_fix_ledger);
+        assert_eq!(reservation_cost_definition(&upgraded).await, zero_bound);
+        assert_eq!(
+            diagnostic_budget_schema_signature(&upgraded).await,
+            diagnostic_budget_schema_signature(&fresh).await
+        );
+        ledgers.extend(assert_zero_cost_contract(&upgraded).await);
+        assert_replay_preserves_ledger(&upgraded, &ledgers).await;
+        assert!(repo.read(&ledgers[0].0).await.unwrap().sealed);
+
+        fresh.close().await;
+        upgraded.close().await;
+        for name in ["novelworld_zero_cost_fresh", "novelworld_zero_cost_upgrade"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE {name} WITH (FORCE)"
+            )))
+            .execute(&admin)
+            .await
+            .unwrap();
+        }
+    }
 }

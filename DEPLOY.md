@@ -166,6 +166,27 @@ key，通过兼容版本向前恢复，不能删除 source_context、重置角�
 读取进度后退时只隐藏后续派生内容，不能删除已接入来源。
 参见 [ADR 0013](docs/adr/0013-same-world-source-progression.md)。
 
+## Zero-cost Diagnostic reservation migration 0037
+
+Diagnostic profiles v3 and v4 price local embedding at zero micro-CNY.
+Migration 0037 lets `diagnostic_llm_attempts.reservation_cost_micro_cny` store
+zero. The same change edits 0028 to the zero-inclusive bound. Every managed
+migration, desktop startup, and restore replays the full chain. The old 0028
+would fail on a stored zero-cost receipt before 0037 runs.
+
+- Replay prerequisite: apply the full chain from a release that contains the
+  edited 0028 and 0037. Do not mix migration files from different releases.
+- Lock: 0037 scans `diagnostic_llm_attempts` under `ACCESS EXCLUSIVE`. The
+  migration stops after a 5-second lock wait or a 30-second statement time.
+  It changes no rows.
+- Rollback boundary: after a zero-cost receipt exists, a migration bundle
+  without these changes cannot replay. Recovery is forward only. Keep the
+  database and every receipt. Do not delete receipts or weaken the constraint
+  by hand.
+
+This change keeps all other ledger constraints, profile bytes, registrations,
+and consumed records. It authorizes no Diagnostic rerun.
+
 ---
 
 ## Jenkins 服务端部署（可选）
