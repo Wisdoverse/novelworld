@@ -580,17 +580,26 @@ CREATE TABLE user_choices (
     CONSTRAINT user_choices_transition_check CHECK (
         jsonb_typeof(transition) = 'object'
         AND transition @> '{"schema_version": 1}'::jsonb
+        AND transition ? 'prompt_version'
         AND jsonb_typeof(transition -> 'prompt_version') = 'string'
+        AND transition ? 'canon_model_version'
         AND jsonb_typeof(transition -> 'canon_model_version') = 'number'
+        AND transition ? 'canonical_checkpoint_chapter'
         AND jsonb_typeof(transition -> 'canonical_checkpoint_chapter') = 'number'
+        AND transition ? 'rendered_narrative'
         AND jsonb_typeof(transition -> 'rendered_narrative') = 'string'
+        AND transition ? 'events'
         AND jsonb_typeof(transition -> 'events') = 'array'
+        AND transition ? 'relationship_changes'
         AND jsonb_typeof(transition -> 'relationship_changes') = 'array'
+        AND transition ? 'location_changes'
         AND jsonb_typeof(transition -> 'location_changes') = 'array'
+        AND transition ? 'thread_changes'
         AND jsonb_typeof(transition -> 'thread_changes') = 'array'
     ),
     CONSTRAINT user_choices_transition_projection_check CHECK (
-        transition ->> 'rendered_narrative' = consequence
+        (transition ->> 'rendered_narrative') IS NOT NULL
+        AND transition ->> 'rendered_narrative' = consequence
     )
 );
 
@@ -802,6 +811,7 @@ CREATE TABLE novel_game_rule_templates (
         (status = 'generating' AND lease_expires_at IS NOT NULL
             AND content IS NULL AND failure_code IS NULL AND completed_at IS NULL)
         OR (status = 'ready' AND lease_expires_at IS NULL
+            AND content IS NOT NULL
             AND jsonb_typeof(content) = 'object' AND failure_code IS NULL
             AND completed_at IS NOT NULL)
         OR (status = 'failed' AND lease_expires_at IS NULL

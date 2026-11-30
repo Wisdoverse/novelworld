@@ -595,7 +595,7 @@ the input bound. Choose narrative mode or wait for corrected canonical source.
 For v2, claim admission uses one five-second PostgreSQL transaction attempt;
 never retry an uncertain commit or dispatch provider work after unknown outcome.
 An ambiguous durable claim may remain and is not budget-refilled. Before applying
-0030, the release target must contain all seven required barriers (0021/0024/0025/0030/0036/0037/0038);
+0030, the release target must contain all eight required barriers (0021/0024/0025/0030/0036/0037/0038/0039);
 old Novel and Narrative writers must both be stopped and drained, then restarted
 as compatible versions. Template generation failure and dependency failures are
 separate cases. Migration 0031 adds series tables through the normal managed
@@ -681,6 +681,27 @@ pass. Collect only aggregate counts by missing column and memory projection
 status; keep player actions, world state, and generated text out of logs and
 review artifacts. Apply only a reviewed repair with explicit authority, then
 rerun the managed migration. See [DEPLOY.md](../DEPLOY.md#world-turn-completion-check-migration-0038).
+
+### Migration 0012 or 0039 rejects a choice or template
+
+Migration 0039 aborts, unchanged, when a `user_choices` transition lacks a
+required key or a value of the required JSON type, when its rendered narrative
+is missing or differs from the consequence, or when a `ready`
+`novel_game_rule_templates` row has `NULL` or non-object content. The error is
+`cannot tighten choice transition checks: an existing choice violates required
+values` or `cannot tighten game rule template state: an existing template
+violates the state contract`. A replayed 0012 runs the same choice check first
+and fails with the same choice error. The transaction rolls back, so rows and
+the old checks stay in place, and the services that wait on migration stay
+stopped. A restore from an older artifact can stop at the same migration step
+with the restored data loaded. Take and verify a PostgreSQL backup first. Do not
+delete those choices or templates, fabricate transition values or content, reset
+a template's status or attempt, disable ready-template immutability, or weaken a
+check to make the migration pass. Collect only aggregate counts by missing key
+and template status; keep choice text, consequences, transitions, and template
+content out of logs and review artifacts. Apply only a reviewed repair with
+explicit authority, then rerun the managed migration. See
+[DEPLOY.md](../DEPLOY.md#required-choice-and-template-values-migration-0039).
 
 ### Series recognition abstains
 

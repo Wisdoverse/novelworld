@@ -229,6 +229,58 @@ objects, so this is a defense-in-depth fix, not a repair of observed data.
   desktop database skips `init.sql` and gets the new check from 0038. A new
   desktop database gets it from `init.sql`.
 
+## Required choice and template values migration 0039
+
+Migration 0039 replaces three checks that let SQL `NULL` through:
+
+- `user_choices_transition_check` now requires each of `prompt_version`,
+  `canon_model_version`, `canonical_checkpoint_chapter`, `rendered_narrative`,
+  `events`, `relationship_changes`, `location_changes`, and `thread_changes`,
+  each with its JSON type. A missing key used to make the check unknown.
+- `user_choices_transition_projection_check` now requires a non-`NULL`
+  rendered narrative.
+- `novel_game_rule_templates_state_check` now requires non-`NULL` content for a
+  `ready` template. The generating and failed branches are unchanged.
+
+Current application code always writes complete values, so this is a
+defense-in-depth fix, not a repair of observed data. Migration 0012 reinstalls
+the choice checks on every replay, so it now installs the same strict checks
+and runs the same choice preflight before its legacy backfill. That backfill
+still fills choices without a transition. It no longer adds missing canonical
+fields to a stored transition; such a row now aborts 0012. Migration 0020 is
+unchanged: its `CREATE TABLE IF NOT EXISTS` never reinstalls the template check.
+
+- Lock: 0039 takes `user_choices` and then `novel_game_rule_templates` in
+  `ACCESS EXCLUSIVE` mode, checks every row, and replaces the checks. 0012 takes
+  `user_choices` the same way. Each migration stops after a 5-second lock wait
+  or a 30-second statement time. Neither changes a row it checked.
+- Existing or restored violating rows: the preflight aborts the whole migration
+  with `cannot tighten choice transition checks: an existing choice violates
+  required values` or `cannot tighten game rule template state: an existing
+  template violates the state contract`. The transaction rolls back, so the rows
+  and the old checks stay unchanged. In a full replay, 0012 stops first on a
+  choice. The migration container fails and the services stay stopped. A
+  restore from an older artifact can stop at the same point in
+  `infra/backup/restore.sh`, with the restored data loaded and services stopped.
+- Recovery: do not delete such choices or templates, fabricate transition
+  values or template content, reset a template's status or attempt, disable the
+  ready-template immutability trigger, or weaken a check by hand. Keep the
+  database and a verified backup. Collect only aggregate counts, such as
+  choices by missing key and ready templates without content. Keep choice text,
+  consequences, transitions, and template content out of logs and review
+  artifacts. Choose a reviewed repair that has explicit authority, then rerun
+  the managed migration.
+- Release barrier: 0039 is a required schema barrier in
+  `infra/docker/release.sh`. Narrative readiness requires the exact new choice
+  checks, so an older Narrative reports unready against the migrated schema.
+  An older 0012 would also reinstall the weak choice checks. Adopt requires
+  0039. Upgrade, rollback, and marked restore reject a target without it
+  before checkout, service stop, or marker creation. Recovery is forward only.
+- Desktop: the embedded desktop migration list includes 0039. Both tables exist
+  on desktop through 0012 and 0020. An existing desktop database skips
+  `init.sql` and gets the new checks from 0039. A new desktop database gets them
+  from `init.sql`.
+
 ---
 
 ## Jenkins 服务端部署（可选）
@@ -305,7 +357,7 @@ Jenkins 前，应确认选用的受信任分支或提交已通过 CI。每次成
 
 0030 改变 Novel Service 的模板写入契约，旧 Novel writer 与新 schema 不兼容。
 升级时先关闭入口写入并停止、排空 Novel 和 Narrative 两个服务；不能只停
-Narrative。候选 release 必须包含完整的 0021、0024、0025、0030、0036、0037、0038 七个 required
+Narrative。候选 release 必须包含完整的 0021、0024、0025、0030、0036、0037、0038、0039 八个 required
 schema barriers；应用完整候选 release 后再启动兼容版本，避免旧 writer 在迁移后写入。现有 v1 profiles 和 sessions 保留原绑定，继续按 v1 读取；
 不要重写为 v2。数据库只前向迁移，旧版 rollback 不受支持，故障恢复使用兼容
 release 前向修复。此要求是 rollout 契约，不代表该迁移已在生产执行。
