@@ -666,10 +666,13 @@ pub fn merge_extractions(
             if relationship.from_character == relationship.to_character {
                 return None;
             }
+            // Only an identical statement is a duplicate: a same-type change in
+            // authority or obligation carries a different description.
             let key = (
                 relationship.from_character.to_lowercase(),
                 relationship.to_character.to_lowercase(),
                 relationship.relationship_type.to_lowercase(),
+                relationship.description.clone(),
             );
             seen.insert(key).then_some(relationship)
         })
@@ -1567,7 +1570,7 @@ mod tests {
         let chunk = ChunkExtractionResult {
             characters: vec![],
             relationships: vec![
-                relationship("Mentor", "Alice still teaches Bob."),
+                relationship("Mentor", " Alice teaches Bob. "),
                 relationship("employer", "Alice hires Bob as her steward."),
             ],
         };
@@ -1582,13 +1585,58 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        // A restated relationship collapses to its first statement; a new
+        // An identical statement collapses to its first occurrence; a new
         // authority or obligation between the same pair stays separate.
         assert_eq!(
             kept,
             [
                 ("mentor", "Alice teaches Bob."),
                 ("employer", "Alice hires Bob as her steward.")
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_keeps_a_same_type_authority_change_between_related_characters() {
+        let relationship = |description: &str| CharacterRelationship {
+            from_character: "Alice".into(),
+            to_character: "Bob".into(),
+            relationship_type: "employer".into(),
+            description: description.into(),
+            strength: 50,
+            first_appearance_chapter: Some(1),
+        };
+        let base = ExtractionResult {
+            characters: vec![
+                character("Alice", &[], "protagonist"),
+                character("Bob", &[], "supporting"),
+            ],
+            world_summary: "world".into(),
+            genre: "fantasy".into(),
+            relationships: vec![relationship("Alice employs Bob as a clerk.")],
+        };
+        let chunks = vec![
+            ChunkExtractionResult {
+                characters: vec![],
+                relationships: vec![relationship("Alice employs Bob as a clerk.")],
+            },
+            ChunkExtractionResult {
+                characters: vec![],
+                relationships: vec![relationship(
+                    "Alice appoints Bob steward with hiring authority.",
+                )],
+            },
+        ];
+        let merged = merge_extractions(base, chunks);
+        assert_eq!(
+            merged
+                .relationships
+                .iter()
+                .map(|relationship| relationship.description.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Alice employs Bob as a clerk.",
+                "Alice appoints Bob steward with hiring authority."
             ]
         );
     }

@@ -175,12 +175,14 @@ state in two places.
 - Extraction is selective. The current prompts are
   `character-extraction-v12`, `canon-chunk-v13`, and
   `canon-event-grouping-v6`; stored Canon records
-  `canon-chunk-v13+event-grouping-v6`. Character extraction consolidates
-  duplicate statements of one relationship and keeps an independently
-  meaningful change in authority, obligation, or relationship type. Canon chunk
+  `canon-chunk-v13+event-grouping-v6`. Character extraction asks the model to
+  consolidate duplicate statements of one relationship and keep an
+  independently meaningful change in authority, obligation, or relationship
+  type; the merger removes only identical statements. Canon chunk
   extraction asks for attribution in every free-text field, separates a
-  character's warning or prediction from a setting rule, and keeps the latest
-  explicit character state. Event grouping asks the model to merge the
+  character's warning or prediction from a setting rule, and asks for one latest
+  explicit state per selected character within the existing four-item ceiling.
+  Event grouping asks the model to merge the
   components of one local milestone and keep independent decisions separate;
   the existing bounded merger applies the groups, with no count cap or Rust
   semantic heuristic. Existing Canon is not re-extracted, and checkpoints are

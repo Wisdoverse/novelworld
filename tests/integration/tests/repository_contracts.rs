@@ -10317,6 +10317,16 @@ async fn canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints()
                 .await;
         }
 
+        let snapshot = || {
+            sqlx::query_as::<_, (Uuid, i32, i32, String, String)>(
+                "SELECT id, model_version, schema_version, prompt_version, content::text \
+                 FROM canon_story_models WHERE novel_id = $1",
+            )
+            .bind(novel_id)
+            .fetch_all(&pool)
+        };
+        let before = snapshot().await.unwrap();
+
         let llm = Arc::new(CountingCanonLlm(std::sync::atomic::AtomicUsize::new(0)));
         let mut handler = blocking_import_handler(&pool, None);
         Arc::get_mut(&mut handler).unwrap().llm = llm.clone();
@@ -10328,21 +10338,30 @@ async fn canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints()
         assert_eq!(state.2, terminal, "case {position}");
         assert_eq!(llm.0.load(Ordering::SeqCst), calls, "case {position}");
 
-        let stored = sqlx::query_as::<_, (Uuid, String)>(
-            "SELECT id, prompt_version FROM canon_story_models WHERE novel_id = $1",
-        )
-        .bind(novel_id)
-        .fetch_all(&pool)
-        .await
-        .unwrap();
+        let stored = snapshot().await.unwrap();
         match &existing_model {
-            // Existing Canon is neither re-extracted nor rewritten.
-            Some(model) => assert_eq!(stored, [(model.id, old_model.to_owned())]),
+            // Existing Canon is neither re-extracted nor rewritten: identity,
+            // versions, and stored content are byte-for-byte unchanged.
+            Some(model) => {
+                assert_eq!(before.len(), 1);
+                assert_eq!(
+                    (&before[0].0, before[0].1, &before[0].3),
+                    (&model.id, 1, &old_model.to_owned())
+                );
+                assert_eq!(before[0].2, model.schema_version);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&before[0].4).unwrap(),
+                    // Parse the inserted text too, so f32 confidences compare
+                    // through the same decimal representation.
+                    serde_json::from_str::<serde_json::Value>(
+                        &serde_json::to_string(&model.content).unwrap()
+                    )
+                    .unwrap()
+                );
+                assert_eq!(stored, before);
+            }
             None if terminal == "completed" => assert_eq!(
-                stored
-                    .iter()
-                    .map(|(_, version)| version.as_str())
-                    .collect::<Vec<_>>(),
+                stored.iter().map(|row| row.3.as_str()).collect::<Vec<_>>(),
                 [canon_story_extractor::CANON_EXTRACTION_PROMPT_VERSION]
             ),
             None => assert!(stored.is_empty(), "case {position}"),
