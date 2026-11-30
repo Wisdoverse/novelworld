@@ -92,9 +92,14 @@ const DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION: &str =
     include_str!("../../../infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql");
 const WORLD_TURN_COMPLETION_MIGRATION: &str =
     include_str!("../../../infra/postgres/migrations/0038_world_turn_completion_check.sql");
+const REQUIRED_VALUES_MIGRATION: &str =
+    include_str!("../../../infra/postgres/migrations/0039_required_choice_and_template_values.sql");
 /// Migration 0028 as released before 0037: it restores a positive lower bound.
 const PRE_ZERO_COST_DIAGNOSTIC_COST_MIGRATION: &str =
     include_str!("../fixtures/pre_0037_diagnostic_cost.sql");
+/// Migration 0012 as released before 0039: it reinstalls the weak choice checks.
+const PRE_REQUIRED_VALUES_TRANSITION_MIGRATION: &str =
+    include_str!("../fixtures/pre_0039_narrative_transitions.sql");
 
 fn db_url() -> String {
     std::env::var("TEST_DATABASE_URL")
@@ -140,6 +145,7 @@ const ALL_MIGRATIONS: &[&str] = &[
     WORLD_SOURCE_PROGRESSION_MIGRATION,
     DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION,
     WORLD_TURN_COMPLETION_MIGRATION,
+    REQUIRED_VALUES_MIGRATION,
 ];
 
 async fn assert_progress_migration_fails_and_rolls_back(pool: &sqlx::PgPool, expected_error: &str) {
@@ -2713,6 +2719,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         "0036_world_source_progression.sql",
         "0037_diagnostic_zero_cost_reservation.sql",
         "0038_world_turn_completion_check.sql",
+        "0039_required_choice_and_template_values.sql",
     ] {
         let migration_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../infra/postgres/migrations")
@@ -4383,7 +4390,11 @@ mod world_turn_completion {
         turns
     }
 
-    async fn database(admin: &sqlx::PgPool, name: &str, schema: &'static str) -> sqlx::PgPool {
+    pub(super) async fn database(
+        admin: &sqlx::PgPool,
+        name: &str,
+        schema: &'static str,
+    ) -> sqlx::PgPool {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
         )))
@@ -4679,5 +4690,738 @@ mod world_turn_completion {
             assert_eq!(definition(&pool).await, WEAK_STATE_CHECK);
             assert!(!ready(&pool).await);
         }
+    }
+}
+
+mod required_choice_and_template_values {
+    use super::world_turn_completion::database;
+    use super::*;
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    const TRANSITION_CHECK: &str = "user_choices_transition_check";
+    const PROJECTION_CHECK: &str = "user_choices_transition_projection_check";
+    const TEMPLATE_CHECK: &str = "novel_game_rule_templates_state_check";
+    const STRICT_TRANSITION_CHECK: &str = "CHECK (((jsonb_typeof(transition) = 'object'::text) \
+        AND (transition @> '{\"schema_version\": 1}'::jsonb) \
+        AND (transition ? 'prompt_version'::text) \
+        AND (jsonb_typeof((transition -> 'prompt_version'::text)) = 'string'::text) \
+        AND (transition ? 'canon_model_version'::text) \
+        AND (jsonb_typeof((transition -> 'canon_model_version'::text)) = 'number'::text) \
+        AND (transition ? 'canonical_checkpoint_chapter'::text) \
+        AND (jsonb_typeof((transition -> 'canonical_checkpoint_chapter'::text)) = 'number'::text) \
+        AND (transition ? 'rendered_narrative'::text) \
+        AND (jsonb_typeof((transition -> 'rendered_narrative'::text)) = 'string'::text) \
+        AND (transition ? 'events'::text) \
+        AND (jsonb_typeof((transition -> 'events'::text)) = 'array'::text) \
+        AND (transition ? 'relationship_changes'::text) \
+        AND (jsonb_typeof((transition -> 'relationship_changes'::text)) = 'array'::text) \
+        AND (transition ? 'location_changes'::text) \
+        AND (jsonb_typeof((transition -> 'location_changes'::text)) = 'array'::text) \
+        AND (transition ? 'thread_changes'::text) \
+        AND (jsonb_typeof((transition -> 'thread_changes'::text)) = 'array'::text)))";
+    /// The transition check as released before 0039: a missing key is unknown.
+    const WEAK_TRANSITION_CHECK: &str = "CHECK (((jsonb_typeof(transition) = 'object'::text) \
+        AND (transition @> '{\"schema_version\": 1}'::jsonb) \
+        AND (jsonb_typeof((transition -> 'prompt_version'::text)) = 'string'::text) \
+        AND (jsonb_typeof((transition -> 'canon_model_version'::text)) = 'number'::text) \
+        AND (jsonb_typeof((transition -> 'canonical_checkpoint_chapter'::text)) = 'number'::text) \
+        AND (jsonb_typeof((transition -> 'rendered_narrative'::text)) = 'string'::text) \
+        AND (jsonb_typeof((transition -> 'events'::text)) = 'array'::text) \
+        AND (jsonb_typeof((transition -> 'relationship_changes'::text)) = 'array'::text) \
+        AND (jsonb_typeof((transition -> 'location_changes'::text)) = 'array'::text) \
+        AND (jsonb_typeof((transition -> 'thread_changes'::text)) = 'array'::text)))";
+    const STRICT_PROJECTION_CHECK: &str = "CHECK ((((transition ->> 'rendered_narrative'::text) \
+        IS NOT NULL) AND ((transition ->> 'rendered_narrative'::text) = consequence)))";
+    /// The projection check as released before 0039: a missing narrative is unknown.
+    const WEAK_PROJECTION_CHECK: &str =
+        "CHECK (((transition ->> 'rendered_narrative'::text) = consequence))";
+    const STRICT_TEMPLATE_CHECK: &str = "CHECK (((((status)::text = 'generating'::text) \
+        AND (lease_expires_at IS NOT NULL) AND (content IS NULL) AND (failure_code IS NULL) \
+        AND (completed_at IS NULL)) \
+        OR (((status)::text = 'ready'::text) AND (lease_expires_at IS NULL) \
+        AND (content IS NOT NULL) AND (jsonb_typeof(content) = 'object'::text) \
+        AND (failure_code IS NULL) AND (completed_at IS NOT NULL)) \
+        OR (((status)::text = 'failed'::text) AND (lease_expires_at IS NULL) \
+        AND (content IS NULL) AND (failure_code IS NOT NULL) \
+        AND ((failure_code)::text <> ''::text) AND (completed_at IS NULL))))";
+    /// The ready branch as released before 0039: SQL NULL content is unknown.
+    const WEAK_TEMPLATE_CHECK: &str = "CHECK (((((status)::text = 'generating'::text) \
+        AND (lease_expires_at IS NOT NULL) AND (content IS NULL) AND (failure_code IS NULL) \
+        AND (completed_at IS NULL)) \
+        OR (((status)::text = 'ready'::text) AND (lease_expires_at IS NULL) \
+        AND (jsonb_typeof(content) = 'object'::text) \
+        AND (failure_code IS NULL) AND (completed_at IS NOT NULL)) \
+        OR (((status)::text = 'failed'::text) AND (lease_expires_at IS NULL) \
+        AND (content IS NULL) AND (failure_code IS NOT NULL) \
+        AND ((failure_code)::text <> ''::text) AND (completed_at IS NULL))))";
+    const CHOICE_PREFLIGHT_ERROR: &str =
+        "cannot tighten choice transition checks: an existing choice violates required values";
+    const TEMPLATE_PREFLIGHT_ERROR: &str = "cannot tighten game rule template state: \
+        an existing template violates the state contract";
+    const PAYLOAD_MARKER: &str = "payload-marker-710";
+    const LEGACY_CHOICE: &str = "00000000-0000-0000-0000-000000000022";
+
+    const STRICT: [&str; 3] = [
+        STRICT_TRANSITION_CHECK,
+        STRICT_PROJECTION_CHECK,
+        STRICT_TEMPLATE_CHECK,
+    ];
+    const WEAK: [&str; 3] = [
+        WEAK_TRANSITION_CHECK,
+        WEAK_PROJECTION_CHECK,
+        WEAK_TEMPLATE_CHECK,
+    ];
+
+    /// Each required key with a value of the wrong JSON type.
+    fn required_keys() -> [(&'static str, Value); 8] {
+        [
+            ("prompt_version", json!(1)),
+            ("canon_model_version", json!("1")),
+            ("canonical_checkpoint_chapter", json!("1")),
+            ("rendered_narrative", json!(1)),
+            ("events", json!({})),
+            ("relationship_changes", json!({})),
+            ("location_changes", json!({})),
+            ("thread_changes", json!({})),
+        ]
+    }
+
+    /// A complete transition whose narrative matches the stored consequence.
+    fn transition() -> Value {
+        json!({
+            "schema_version": 1,
+            "prompt_version": PAYLOAD_MARKER,
+            "canon_model_version": 1,
+            "canonical_checkpoint_chapter": 1,
+            "rendered_narrative": PAYLOAD_MARKER,
+            "events": [{"summary": PAYLOAD_MARKER}],
+            "relationship_changes": [],
+            "location_changes": [],
+            "thread_changes": []
+        })
+    }
+
+    fn with(key: &str, value: Option<Value>) -> Value {
+        let mut transition = transition();
+        let object = transition.as_object_mut().unwrap();
+        match value {
+            Some(value) => object.insert(key.to_owned(), value),
+            None => object.remove(key),
+        };
+        transition
+    }
+
+    /// Transitions without a required key. The weak checks accept every one.
+    fn missing_keys() -> Vec<(String, Value)> {
+        let mut cases: Vec<(String, Value)> = required_keys()
+            .into_iter()
+            .map(|(key, _)| (format!("missing {key}"), with(key, None)))
+            .collect();
+        let mut none = transition();
+        for (key, _) in required_keys() {
+            none.as_object_mut().unwrap().remove(key);
+        }
+        cases.push(("every required key missing".into(), none));
+        cases
+    }
+
+    /// Every transition the transition check must reject.
+    fn invalid_transitions() -> Vec<(String, Value)> {
+        let mut cases = missing_keys();
+        for (key, wrong) in required_keys() {
+            cases.push((format!("JSON null {key}"), with(key, Some(Value::Null))));
+            cases.push((format!("wrong type {key}"), with(key, Some(wrong))));
+        }
+        cases.push((
+            "missing schema_version".into(),
+            with("schema_version", None),
+        ));
+        cases.push((
+            "schema_version 2".into(),
+            with("schema_version", Some(json!(2))),
+        ));
+        cases.push(("JSON null transition".into(), Value::Null));
+        cases.push(("array transition".into(), json!([])));
+        cases
+    }
+
+    /// Every transition the projection check must reject on its own.
+    fn invalid_projections() -> Vec<(String, Value)> {
+        vec![
+            ("missing narrative".into(), with("rendered_narrative", None)),
+            (
+                "JSON null narrative".into(),
+                with("rendered_narrative", Some(Value::Null)),
+            ),
+            (
+                "mismatched narrative".into(),
+                with("rendered_narrative", Some(json!("another narrative"))),
+            ),
+        ]
+    }
+
+    /// Ready content the template state check must reject.
+    fn invalid_ready_content() -> Vec<Option<Value>> {
+        vec![
+            None,
+            Some(Value::Null),
+            Some(json!([])),
+            Some(json!("text")),
+            Some(json!(1)),
+        ]
+    }
+
+    /// A pre-fix schema: the legacy runtime schema upgraded by the full chain
+    /// as released before 0039, with the original 0012 bytes.
+    async fn pre_fix_database(admin: &sqlx::PgPool, name: &str) -> sqlx::PgPool {
+        let pool = database(admin, name, LEGACY_SCHEMA).await;
+        for migration in ALL_MIGRATIONS
+            .iter()
+            .filter(|migration| **migration != REQUIRED_VALUES_MIGRATION)
+        {
+            let migration = if *migration == NARRATIVE_TRANSITION_MIGRATION {
+                PRE_REQUIRED_VALUES_TRANSITION_MIGRATION
+            } else {
+                *migration
+            };
+            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+        }
+        assert_eq!(definitions(&pool).await, WEAK);
+        pool
+    }
+
+    async fn apply(pool: &sqlx::PgPool, migrations: &[&'static str]) {
+        for migration in migrations {
+            sqlx::raw_sql(*migration).execute(pool).await.unwrap();
+        }
+    }
+
+    async fn definitions(pool: &sqlx::PgPool) -> [String; 3] {
+        let mut found = Vec::new();
+        for (table, name) in [
+            ("user_choices", TRANSITION_CHECK),
+            ("user_choices", PROJECTION_CHECK),
+            ("novel_game_rule_templates", TEMPLATE_CHECK),
+        ] {
+            found.push(
+                sqlx::query_scalar::<_, String>(
+                    "SELECT pg_catalog.pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint \
+                     WHERE conrelid = pg_catalog.to_regclass('public.' || $1) AND conname = $2",
+                )
+                .bind(table)
+                .bind(name)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            );
+        }
+        found.try_into().unwrap()
+    }
+
+    async fn replace_check(pool: &sqlx::PgPool, table: &str, name: &str, definition: &str) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE public.{table} DROP CONSTRAINT {name}, ADD CONSTRAINT {name} {definition}"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn ready(pool: &sqlx::PgPool) -> bool {
+        NarrativeReadinessPort::is_ready(&NarrativePgReadinessProbe::new(pool.clone())).await
+    }
+
+    async fn rows_hash(pool: &sqlx::PgPool) -> String {
+        sqlx::query_scalar(
+            "SELECT md5(COALESCE((SELECT jsonb_agg(to_jsonb(choice) ORDER BY choice.id) \
+                                 FROM public.user_choices AS choice), '[]'::jsonb)::text) \
+                 || md5(COALESCE((SELECT jsonb_agg(to_jsonb(rule) \
+                                         ORDER BY rule.novel_id, rule.canon_model_version) \
+                                 FROM public.novel_game_rule_templates AS rule), '[]'::jsonb)::text)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn user_and_novel(connection: &mut sqlx::PgConnection) -> (Uuid, Uuid) {
+        let (user, novel) = (Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO public.users (id, email, password_hash) VALUES ($1, $2, 'synthetic')",
+        )
+        .bind(user)
+        .bind(format!("values-{user}@test.invalid"))
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO public.novels (id, user_id, title, status) \
+             VALUES ($1, $2, 'Required values', 'ready')",
+        )
+        .bind(novel)
+        .bind(user)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        (user, novel)
+    }
+
+    /// Each choice gets its own reader, novel and node.
+    async fn insert_choice(
+        connection: &mut sqlx::PgConnection,
+        transition: &Value,
+    ) -> Result<Uuid, sqlx::Error> {
+        let (user, novel) = user_and_novel(connection).await;
+        let (node, id) = (Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO public.narrative_nodes (id, novel_id, chapter_number, description) \
+             VALUES ($1, $2, 1, 'node')",
+        )
+        .bind(node)
+        .bind(novel)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO public.user_choices ( \
+                 id, user_id, novel_id, node_id, chapter_number, choice_index, choice_text, \
+                 consequence, transition \
+             ) VALUES ($1, $2, $3, $4, 1, 0, 'choice', $5, $6)",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(novel)
+        .bind(node)
+        .bind(PAYLOAD_MARKER)
+        .bind(transition)
+        .execute(&mut *connection)
+        .await
+        .map(|_| id)
+    }
+
+    /// Inserts a choice with one check dropped, so the other check alone
+    /// decides. The transaction rolls back, so nothing persists.
+    async fn insert_choice_without(
+        pool: &sqlx::PgPool,
+        dropped: &str,
+        transition: &Value,
+    ) -> Result<Uuid, sqlx::Error> {
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE public.user_choices DROP CONSTRAINT {dropped}"
+        )))
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        let outcome = insert_choice(&mut transaction, transition).await;
+        transaction.rollback().await.unwrap();
+        outcome
+    }
+
+    /// Each template gets its own novel and canonical model.
+    async fn insert_template(
+        connection: &mut sqlx::PgConnection,
+        status: &str,
+        content: Option<Value>,
+    ) -> Result<Uuid, sqlx::Error> {
+        let (_, novel) = user_and_novel(connection).await;
+        sqlx::query(
+            "INSERT INTO public.canon_story_models \
+                 (novel_id, model_version, schema_version, prompt_version, content) \
+             VALUES ($1, 1, 1, 'canon-v1', '{}'::jsonb)",
+        )
+        .bind(novel)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO public.novel_game_rule_templates ( \
+                 novel_id, canon_model_version, schema_version, prompt_version, status, \
+                 lease_expires_at, content, failure_code, completed_at \
+             ) VALUES ( \
+                 $1, 1, 1, 'rules-v1', $2::text, \
+                 CASE WHEN $2::text = 'generating' THEN NOW() + INTERVAL '5 minutes' END, \
+                 $3, CASE WHEN $2::text = 'failed' THEN 'provider_unavailable' END, \
+                 CASE WHEN $2::text = 'ready' THEN NOW() END)",
+        )
+        .bind(novel)
+        .bind(status)
+        .bind(content)
+        .execute(&mut *connection)
+        .await
+        .map(|_| novel)
+    }
+
+    fn assert_rejected<T: std::fmt::Debug>(
+        outcome: Result<T, sqlx::Error>,
+        constraints: &[&str],
+        case: &str,
+    ) {
+        let error = outcome.expect_err(case);
+        let database_error = error.as_database_error().expect(case);
+        assert_eq!(
+            database_error.code().as_deref(),
+            Some("23514"),
+            "{case}: {error}"
+        );
+        assert!(
+            database_error
+                .constraint()
+                .is_some_and(|name| constraints.contains(&name)),
+            "{case}: {error}"
+        );
+    }
+
+    /// Each choice check rejects its violations on its own and together, on
+    /// INSERT and UPDATE, and complete choices are accepted.
+    async fn assert_choice_contract(pool: &sqlx::PgPool) {
+        let both = [TRANSITION_CHECK, PROJECTION_CHECK];
+        let mut connection = pool.acquire().await.unwrap();
+        for (case, value) in invalid_transitions() {
+            let outcome = insert_choice_without(pool, PROJECTION_CHECK, &value).await;
+            assert_rejected(outcome, &[TRANSITION_CHECK], &case);
+            assert_rejected(insert_choice(&mut connection, &value).await, &both, &case);
+        }
+        for (case, value) in invalid_projections() {
+            let outcome = insert_choice_without(pool, TRANSITION_CHECK, &value).await;
+            assert_rejected(outcome, &[PROJECTION_CHECK], &case);
+            assert_rejected(insert_choice(&mut connection, &value).await, &both, &case);
+        }
+
+        let accepted = insert_choice(&mut connection, &transition()).await.unwrap();
+        let before = rows_hash(pool).await;
+        for (case, value) in invalid_transitions()
+            .into_iter()
+            .chain(invalid_projections())
+        {
+            let outcome =
+                sqlx::query("UPDATE public.user_choices SET transition = $2 WHERE id = $1")
+                    .bind(accepted)
+                    .bind(&value)
+                    .execute(pool)
+                    .await;
+            assert_rejected(outcome, &both, &format!("update {case}"));
+        }
+        for (key, _) in required_keys() {
+            let outcome = sqlx::query(
+                "UPDATE public.user_choices SET transition = transition - $2 WHERE id = $1",
+            )
+            .bind(accepted)
+            .bind(key)
+            .execute(pool)
+            .await;
+            assert_rejected(outcome, &both, &format!("remove {key}"));
+        }
+        assert_eq!(rows_hash(pool).await, before);
+    }
+
+    /// A ready template requires object content on INSERT and on the
+    /// generating-to-ready UPDATE; every valid branch and the ready
+    /// immutability trigger are unchanged.
+    async fn assert_template_contract(pool: &sqlx::PgPool) {
+        let mut connection = pool.acquire().await.unwrap();
+        for content in invalid_ready_content() {
+            let outcome = insert_template(&mut connection, "ready", content.clone()).await;
+            assert_rejected(outcome, &[TEMPLATE_CHECK], &format!("ready {content:?}"));
+        }
+        let generating = insert_template(&mut connection, "generating", None)
+            .await
+            .unwrap();
+        insert_template(&mut connection, "failed", None)
+            .await
+            .unwrap();
+        let ready_template = insert_template(
+            &mut connection,
+            "ready",
+            Some(json!({"marker": PAYLOAD_MARKER})),
+        )
+        .await
+        .unwrap();
+        let before = rows_hash(pool).await;
+        for content in invalid_ready_content() {
+            let outcome = sqlx::query(
+                "UPDATE public.novel_game_rule_templates SET status = 'ready', \
+                     lease_expires_at = NULL, content = $2, completed_at = NOW() \
+                 WHERE novel_id = $1",
+            )
+            .bind(generating)
+            .bind(content.clone())
+            .execute(pool)
+            .await;
+            assert_rejected(outcome, &[TEMPLATE_CHECK], &format!("complete {content:?}"));
+        }
+        let immutable = sqlx::query(
+            "UPDATE public.novel_game_rule_templates SET content = '{}'::jsonb \
+             WHERE novel_id = $1",
+        )
+        .bind(ready_template)
+        .execute(pool)
+        .await
+        .expect_err("a ready template changed");
+        assert_eq!(
+            immutable.as_database_error().unwrap().code().as_deref(),
+            Some("55000")
+        );
+        assert_eq!(rows_hash(pool).await, before);
+    }
+
+    /// Readiness requires both exact strict choice checks, rejects each weak
+    /// one on its own, and accepts the pg_dump deparse/reparse spelling.
+    async fn assert_readiness_contract(pool: &sqlx::PgPool) {
+        assert_eq!(definitions(pool).await, STRICT);
+        assert!(ready(pool).await);
+        for (name, weak) in [
+            (TRANSITION_CHECK, WEAK_TRANSITION_CHECK),
+            (PROJECTION_CHECK, WEAK_PROJECTION_CHECK),
+        ] {
+            replace_check(pool, "user_choices", name, weak).await;
+            assert!(!ready(pool).await, "readiness accepted the weak {name}");
+            apply(pool, &[REQUIRED_VALUES_MIGRATION]).await;
+            assert_eq!(definitions(pool).await, STRICT);
+            assert!(ready(pool).await);
+        }
+        // A restore reloads the text pg_dump deparsed from the catalog.
+        let [transition, projection, template] = definitions(pool).await;
+        replace_check(pool, "user_choices", TRANSITION_CHECK, &transition).await;
+        replace_check(pool, "user_choices", PROJECTION_CHECK, &projection).await;
+        replace_check(pool, "novel_game_rule_templates", TEMPLATE_CHECK, &template).await;
+        assert_eq!(definitions(pool).await, STRICT);
+        assert!(ready(pool).await);
+    }
+
+    async fn assert_replay_preserves_rows(pool: &sqlx::PgPool) {
+        let before = rows_hash(pool).await;
+        for _ in 0..2 {
+            apply(pool, &[REQUIRED_VALUES_MIGRATION]).await;
+        }
+        for _ in 0..2 {
+            apply(pool, ALL_MIGRATIONS).await;
+        }
+        assert_eq!(rows_hash(pool).await, before);
+        assert_eq!(definitions(pool).await, STRICT);
+        assert!(ready(pool).await);
+        let mut connection = pool.acquire().await.unwrap();
+        for (case, value) in invalid_transitions()
+            .into_iter()
+            .chain(invalid_projections())
+        {
+            let outcome = insert_choice(&mut connection, &value).await;
+            assert_rejected(outcome, &[TRANSITION_CHECK, PROJECTION_CHECK], &case);
+        }
+        let outcome = insert_template(&mut connection, "ready", None).await;
+        assert_rejected(
+            outcome,
+            &[TEMPLATE_CHECK],
+            "ready NULL content after replay",
+        );
+    }
+
+    async fn legacy_transition(pool: &sqlx::PgPool) -> Value {
+        sqlx::query_scalar("SELECT transition FROM public.user_choices WHERE id = $1::uuid")
+            .bind(LEGACY_CHOICE)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Runs the chain on one session and returns the first error, if any.
+    async fn first_failure(pool: &sqlx::PgPool, chain: &[&'static str]) -> Option<String> {
+        let mut connection = pool.acquire().await.unwrap();
+        for migration in chain {
+            if let Err(error) = sqlx::raw_sql(*migration).execute(&mut *connection).await {
+                // Clear the aborted transaction on the same session.
+                sqlx::query("ROLLBACK")
+                    .execute(&mut *connection)
+                    .await
+                    .unwrap();
+                return Some(error.to_string());
+            }
+        }
+        None
+    }
+
+    async fn assert_aborts(pool: &sqlx::PgPool, chain: &[&'static str], expected: &str) {
+        let before = rows_hash(pool).await;
+        let failure = first_failure(pool, chain)
+            .await
+            .expect("a migration accepted a row that violates the strict checks");
+        assert!(failure.contains(expected), "{failure}");
+        assert!(!failure.contains(PAYLOAD_MARKER), "{failure}");
+        assert_eq!(rows_hash(pool).await, before);
+    }
+
+    /// The production path: `psql --set=ON_ERROR_STOP=1 --file`.
+    async fn assert_psql_aborts(pool: &sqlx::PgPool, name: &str, file: &str, expected: &str) {
+        let before = rows_hash(pool).await;
+        let mut url = reqwest::Url::parse(&db_url()).unwrap();
+        url.set_path(&format!("/{name}"));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../infra/postgres/migrations")
+            .join(file);
+        let psql = tokio::process::Command::new("psql")
+            .arg("--set=ON_ERROR_STOP=1")
+            .arg("--file")
+            .arg(path)
+            .arg("--dbname")
+            .arg(url.as_str())
+            .output()
+            .await
+            .expect("psql must be installed for the production migration contract test");
+        let stderr = String::from_utf8_lossy(&psql.stderr);
+        assert!(
+            !psql.status.success(),
+            "psql {file} accepted a malformed row"
+        );
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains(PAYLOAD_MARKER), "{stderr}");
+        assert!(
+            !String::from_utf8_lossy(&psql.stdout).contains(PAYLOAD_MARKER),
+            "psql {file} printed a payload"
+        );
+        assert_eq!(rows_hash(pool).await, before);
+    }
+
+    #[tokio::test]
+    async fn choices_and_ready_templates_require_every_value() {
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&db_url())
+            .await
+            .unwrap();
+
+        // Fresh schema: init.sql only.
+        let fresh = database(&admin, "novelworld_required_values_fresh", FRESH_SCHEMA).await;
+        assert_choice_contract(&fresh).await;
+        assert_template_contract(&fresh).await;
+        assert_readiness_contract(&fresh).await;
+        assert_replay_preserves_rows(&fresh).await;
+
+        // Pre-fix upgraded schema, populated with valid rows in every state.
+        let upgraded = pre_fix_database(&admin, "novelworld_required_values_upgrade").await;
+        let released_backfill = legacy_transition(&upgraded).await;
+        {
+            let mut connection = upgraded.acquire().await.unwrap();
+            insert_choice(&mut connection, &transition()).await.unwrap();
+            for status in ["generating", "failed"] {
+                insert_template(&mut connection, status, None)
+                    .await
+                    .unwrap();
+            }
+            insert_template(&mut connection, "ready", Some(json!({"rules": []})))
+                .await
+                .unwrap();
+        }
+        let populated = rows_hash(&upgraded).await;
+        apply(&upgraded, ALL_MIGRATIONS).await;
+        assert_eq!(rows_hash(&upgraded).await, populated);
+        assert_choice_contract(&upgraded).await;
+        assert_template_contract(&upgraded).await;
+        assert_readiness_contract(&upgraded).await;
+        assert_replay_preserves_rows(&upgraded).await;
+
+        // The edited 0012 keeps the legacy backfill for choices without a
+        // transition, byte for byte the same as the released 0012.
+        let legacy = database(&admin, "novelworld_required_values_legacy", LEGACY_SCHEMA).await;
+        apply(&legacy, ALL_MIGRATIONS).await;
+        assert_eq!(legacy_transition(&legacy).await, released_backfill);
+        assert_eq!(released_backfill["prompt_version"], "legacy-prose-v1");
+        assert_eq!(definitions(&legacy).await, STRICT);
+        assert!(ready(&legacy).await);
+    }
+
+    #[tokio::test]
+    async fn malformed_choices_and_templates_abort_the_migration_unchanged() {
+        const NAME: &str = "novelworld_required_values_malformed";
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&db_url())
+            .await
+            .unwrap();
+        let pool = pre_fix_database(&admin, NAME).await;
+        let mut connection = pool.acquire().await.unwrap();
+        insert_choice(&mut connection, &transition()).await.unwrap();
+        insert_template(&mut connection, "ready", Some(json!({"rules": []})))
+            .await
+            .unwrap();
+
+        // The weak checks store each of these rows. On its own, each one
+        // aborts 0039 and the replayed 0012, which no longer repairs a missing
+        // canon_model_version or canonical_checkpoint_chapter.
+        for (case, value) in missing_keys() {
+            let id = insert_choice(&mut connection, &value).await.expect(&case);
+            assert_aborts(&pool, &[REQUIRED_VALUES_MIGRATION], CHOICE_PREFLIGHT_ERROR).await;
+            assert_aborts(
+                &pool,
+                &[NARRATIVE_TRANSITION_MIGRATION],
+                CHOICE_PREFLIGHT_ERROR,
+            )
+            .await;
+            assert_eq!(definitions(&pool).await, WEAK, "{case}");
+            assert!(!ready(&pool).await);
+            sqlx::query("DELETE FROM public.user_choices WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let mut malformed = Vec::new();
+        for (case, value) in missing_keys() {
+            malformed.push(insert_choice(&mut connection, &value).await.expect(&case));
+        }
+        let template = insert_template(&mut connection, "ready", None)
+            .await
+            .expect("the weak check stores a ready template without content");
+
+        // Every migration and restore replays the full chain; 0012 stops it.
+        assert_aborts(&pool, ALL_MIGRATIONS, CHOICE_PREFLIGHT_ERROR).await;
+        assert_psql_aborts(
+            &pool,
+            NAME,
+            "0012_narrative_transitions.sql",
+            CHOICE_PREFLIGHT_ERROR,
+        )
+        .await;
+        assert_psql_aborts(
+            &pool,
+            NAME,
+            "0039_required_choice_and_template_values.sql",
+            CHOICE_PREFLIGHT_ERROR,
+        )
+        .await;
+        assert_eq!(definitions(&pool).await, WEAK);
+        assert!(!ready(&pool).await);
+
+        // Without malformed choices, the template preflight stops 0039.
+        sqlx::query("DELETE FROM public.user_choices WHERE id = ANY($1)")
+            .bind(&malformed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_aborts(
+            &pool,
+            &[REQUIRED_VALUES_MIGRATION],
+            TEMPLATE_PREFLIGHT_ERROR,
+        )
+        .await;
+        assert_psql_aborts(
+            &pool,
+            NAME,
+            "0039_required_choice_and_template_values.sql",
+            TEMPLATE_PREFLIGHT_ERROR,
+        )
+        .await;
+        assert_eq!(definitions(&pool).await, WEAK);
+        assert_aborts(&pool, ALL_MIGRATIONS, TEMPLATE_PREFLIGHT_ERROR).await;
+        // The full chain committed the replayed 0012; only 0039 rolled back.
+        assert_eq!(definitions(&pool).await[2], WEAK_TEMPLATE_CHECK);
+        let stored: Option<Value> = sqlx::query_scalar(
+            "SELECT content FROM public.novel_game_rule_templates WHERE novel_id = $1",
+        )
+        .bind(template)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, None);
     }
 }

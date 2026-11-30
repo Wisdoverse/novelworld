@@ -32,6 +32,7 @@ schema_barrier_migrations=(
   infra/postgres/migrations/0036_world_source_progression.sql
   infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql
   infra/postgres/migrations/0038_world_turn_completion_check.sql
+  infra/postgres/migrations/0039_required_choice_and_template_values.sql
 )
 minimal_bootstrap_adr=docs/adr/0002-minimal-bootstrap-and-deferred-runtime-configuration.md
 
@@ -400,6 +401,7 @@ require_schema_safe_rollback() {
         *0036_world_source_progression.sql) contract='same-world source progression' ;;
         *0037_diagnostic_zero_cost_reservation.sql) contract='zero-cost Diagnostic reservation' ;;
         *0038_world_turn_completion_check.sql) contract='world-turn completion' ;;
+        *0039_required_choice_and_template_values.sql) contract='required choice and template value' ;;
       esac
       die "rollback target predates the $contract contract; use the separately approved database compatibility procedure"
     fi
@@ -418,6 +420,7 @@ require_schema_barriers_present() {
         *0036_world_source_progression.sql) contract='same-world source progression' ;;
         *0037_diagnostic_zero_cost_reservation.sql) contract='zero-cost Diagnostic reservation' ;;
         *0038_world_turn_completion_check.sql) contract='world-turn completion' ;;
+        *0039_required_choice_and_template_values.sql) contract='required choice and template value' ;;
       esac
       die "$context predates the $contract contract"
     fi

@@ -159,6 +159,12 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0038_world_turn_completion_check.sql",
         include_str!("../../../infra/postgres/migrations/0038_world_turn_completion_check.sql"),
     ),
+    (
+        "0039_required_choice_and_template_values.sql",
+        include_str!(
+            "../../../infra/postgres/migrations/0039_required_choice_and_template_values.sql"
+        ),
+    ),
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -511,7 +517,7 @@ mod tests {
         assert_eq!(MIGRATIONS.first().unwrap().0, "0001_runtime_contract.sql");
         assert_eq!(
             MIGRATIONS.last().unwrap().0,
-            "0038_world_turn_completion_check.sql"
+            "0039_required_choice_and_template_values.sql"
         );
         assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
     }

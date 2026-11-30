@@ -443,6 +443,11 @@ remote_pre_world_turn_completion=$(git -C "$fetch_seed" rev-parse HEAD)
 printf '%s\n' '-- remote-only world-turn completion contract' \
   >"$fetch_seed/infra/postgres/migrations/0038_world_turn_completion_check.sql"
 git -C "$fetch_seed" add infra/postgres/migrations/0038_world_turn_completion_check.sql
+git -C "$fetch_seed" commit -m pre-required-values >/dev/null
+remote_pre_required_values=$(git -C "$fetch_seed" rev-parse HEAD)
+printf '%s\n' '-- remote-only required choice and template value contract' \
+  >"$fetch_seed/infra/postgres/migrations/0039_required_choice_and_template_values.sql"
+git -C "$fetch_seed" add infra/postgres/migrations/0039_required_choice_and_template_values.sql
 git -C "$fetch_seed" commit -m candidate >/dev/null
 remote_candidate=$(git -C "$fetch_seed" rev-parse HEAD)
 git -C "$fetch_seed" push origin main >/dev/null
@@ -509,6 +514,15 @@ expect_fail 'adopt requires migration 0038 after existing barriers' \
   bash -c 'cd "$1"; RELEASE_STATE_DIR="$2" "$3" adopt "$4"' \
   _ "$fetch_client" "$pre_world_turn_completion_state" "$release" \
   "$pre_world_turn_completion_manifest"
+
+pre_required_values_manifest=$(mktemp "$work/pre-required-values.XXXXXX")
+write_manifest "$pre_required_values_manifest" "$remote_pre_required_values"
+pre_required_values_state=$(new_state)
+expect_fail 'adopt requires migration 0039 after existing barriers' \
+  'adopt target predates the required choice and template value contract' \
+  bash -c 'cd "$1"; RELEASE_STATE_DIR="$2" "$3" adopt "$4"' \
+  _ "$fetch_client" "$pre_required_values_state" "$release" \
+  "$pre_required_values_manifest"
 
 pre_chat_world_manifest=$(mktemp "$work/pre-chat-world.XXXXXX")
 write_manifest "$pre_chat_world_manifest" "$remote_pre_chat_world"
@@ -611,7 +625,10 @@ printf '%s\n' '-- initial zero-cost Diagnostic reservation contract' \
   >"$roll_repo/infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql"
 printf '%s\n' '-- initial world-turn completion contract' \
   >"$roll_repo/infra/postgres/migrations/0038_world_turn_completion_check.sql"
+printf '%s\n' '-- initial required choice and template value contract' \
+  >"$roll_repo/infra/postgres/migrations/0039_required_choice_and_template_values.sql"
 git -C "$roll_repo" add \
+  infra/postgres/migrations/0039_required_choice_and_template_values.sql \
   infra/postgres/migrations/0038_world_turn_completion_check.sql \
   infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql \
   infra/postgres/migrations/0036_world_source_progression.sql \
@@ -1196,6 +1213,7 @@ infra/postgres/migrations/0030_versioned_game_rule_templates.sql|0030|versioned 
 infra/postgres/migrations/0036_world_source_progression.sql|0036|same-world source progression
 infra/postgres/migrations/0037_diagnostic_zero_cost_reservation.sql|0037|zero-cost Diagnostic reservation
 infra/postgres/migrations/0038_world_turn_completion_check.sql|0038|world-turn completion
+infra/postgres/migrations/0039_required_choice_and_template_values.sql|0039|required choice and template value
 EOF
 
 if git cat-file -e "HEAD:infra/postgres/migrations/0021_world_turn_memory_projection.sql" 2>/dev/null; then
