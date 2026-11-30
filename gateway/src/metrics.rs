@@ -37,6 +37,7 @@ pub async fn metrics_middleware(req: Request, next: Next) -> Response {
         .to_owned();
 
     gauge!("http_requests_in_flight").increment(1.0);
+    let _in_flight = InFlightGuard;
     let start = Instant::now();
 
     let response = next.run(req).await;
@@ -48,9 +49,18 @@ pub async fn metrics_middleware(req: Request, next: Next) -> Response {
         .increment(1);
     histogram!("http_request_duration_seconds", "method" => method, "path" => path)
         .record(duration);
-    gauge!("http_requests_in_flight").decrement(1.0);
 
     response
+}
+
+/// Decrements the in-flight gauge on drop, so a cancelled or panicking request
+/// still restores it.
+struct InFlightGuard;
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        gauge!("http_requests_in_flight").decrement(1.0);
+    }
 }
 
 #[cfg(test)]
@@ -181,5 +191,50 @@ mod tests {
         }
         assert!(!rendered.contains("attacker-controlled-"));
         assert!(!rendered.contains("random-"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn in_flight_gauge_recovers_after_cancellation_and_only_completed_requests_are_counted() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let app = Router::new()
+            .route("/done", get(|| async { StatusCode::NO_CONTENT }))
+            .route("/hang", get(std::future::pending::<StatusCode>))
+            .layer(middleware::from_fn(metrics_middleware));
+        let request = |uri| Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let in_flight = || {
+            handle
+                .render()
+                .lines()
+                .find_map(|line| line.strip_prefix("http_requests_in_flight "))
+                .map_or(0.0, |value| value.parse::<f64>().unwrap())
+        };
+        let start = in_flight();
+
+        let response = app.clone().oneshot(request("/done")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(in_flight(), start);
+
+        let mut cancelled = Box::pin(app.oneshot(request("/hang")));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        assert_eq!(in_flight(), start + 1.0);
+        drop(cancelled);
+        assert_eq!(in_flight(), start);
+
+        let rendered = handle.render();
+        for series in [
+            "http_requests_total{",
+            "http_request_duration_seconds_count{",
+        ] {
+            let lines = rendered
+                .lines()
+                .filter(|line| line.starts_with(series))
+                .collect::<Vec<_>>();
+            assert_eq!(lines.len(), 1, "{rendered}");
+            assert!(lines[0].contains(r#"path="/done""#), "{rendered}");
+            assert!(lines[0].ends_with(" 1"), "{rendered}");
+        }
+        assert!(!rendered.contains("/hang"), "{rendered}");
     }
 }
