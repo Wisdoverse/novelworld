@@ -316,9 +316,13 @@ state in two places.
   renamed as previous are synced before current replacement, promotion is
   synced before marker removal, and removal is synced again. Recovery accepts a
   missing candidate and preserves the former
-  current as previous. Initial adoption rejects a previous release, and both
-  paths reject a different candidate or an initial marker missing any
-  required schema barrier. Promotion
+  current as previous. Initial adoption rejects a previous release. Both
+  marked restore paths reject a candidate that differs from the marker. Only
+  initial recovery, which has no current release, requires every required
+  schema barrier in the marker. With a current release, restore rejects a
+  marker that drops a barrier present in that release, so a marked
+  control-only target may omit barriers that its current release lacks.
+  Promotion
   occurs only after the idempotent migration and health gate succeed. Normal
   restore and healthy rollback first discard any unmarked candidate, write the
   exact schema marker, and clear it only after durable finalization; rollback
