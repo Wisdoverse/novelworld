@@ -330,8 +330,8 @@ runtime outcome exists.
    [production upgrade procedure](../DEPLOY.md#生产升级与回滚),
    [Operations](./OPERATIONS.md#advanced-d20-entry-reports-unavailable), and
    `schema_barrier_migrations` in [`release.sh`](../infra/docker/release.sh).
-   Migrations 0021, 0024, and 0025 are the memory barriers in that set. These
-   details are specific to them and to legacy recovery:
+   Migrations 0021, 0024, and 0025 are the memory barriers in that set. The
+   following details add to those owners:
 
    - An installation whose release tooling predates a barrier first needs a
      control-only release with the new script. That release keeps each barrier
@@ -351,9 +351,10 @@ runtime outcome exists.
      exact release forward. That restore rejects a different staged candidate
      and accepts a missing candidate file. It promotes the release only after
      migration replay and the health and readiness checks succeed.
-   - The legacy `rollback.pending` marker is compatibility recovery only. Each
-     locked release command first validates its saved current and previous
-     manifests and then completes their swap.
+   - The legacy `rollback.pending` marker is compatibility recovery only. When
+     `adopt`, `upgrade`, `restore`, or `rollback` acquires the release lock and
+     finds that marker, it validates the saved current and previous manifests.
+     If both are valid, it installs them before any other release step.
    - Upgrade recovery keeps the former current as previous. Initial adoption
      rejects an impossible previous release.
    - Any separately approved compatibility procedure must preserve existing
