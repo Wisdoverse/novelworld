@@ -24,8 +24,6 @@ struct ChapterRow {
     summary: Option<String>,
     is_key_node: bool,
     key_node_description: Option<String>,
-    #[allow(dead_code)]
-    word_count: i32,
     created_at: DateTime<Utc>,
 }
 
