@@ -1015,7 +1015,8 @@ fn generated_chapter(number: i32, content: String, rng: &mut TextRng) -> Chapter
     let mut chapter = Chapter::new(Uuid::nil(), number, rng.optional("第一章 Harbor"), content);
     chapter.summary = rng.optional("旅人抵达港口。");
     if rng.next(4) == 0 {
-        chapter.mark_as_key_node("The travelers choose a road.".into());
+        chapter.is_key_node = true;
+        chapter.key_node_description = Some("The travelers choose a road.".into());
     }
     chapter
 }
