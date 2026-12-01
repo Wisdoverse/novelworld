@@ -4,9 +4,9 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useEffect, type PropsWithChildren } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { OpenWorldView, ReadingProgress } from '@/shared/types';
+import type { OpenWorldView, ReadingProgress, WorldSourceConfirmation } from '@/shared/types';
 import { useWorldSourceProgression } from './useWorldSourceProgression';
-import { readPendingWorldSource, storePendingWorldSource } from '@/shared/lib/worldSourceStorage';
+import { readPendingWorldSource, storePendingWorldSource, type PendingWorldSource } from '@/shared/lib/worldSourceStorage';
 import { worldTurnPendingStorageKey } from '@/shared/lib/worldTurnStorage';
 
 const api = vi.hoisted(() => ({ advance: vi.fn(), progress: vi.fn(), source: vi.fn(), world: vi.fn(), confirm: vi.fn(), savedProgress: vi.fn() }));
@@ -32,7 +32,9 @@ let client: QueryClient;
 function wrapper({ children }: PropsWithChildren) { return <QueryClientProvider client={client}>{children}</QueryClientProvider>; }
 function deferred() {
   let resolve!: (value: unknown) => void;
-  return { promise: new Promise(settle => { resolve = settle; }), resolve: (value: unknown) => resolve(value) };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise((settle, fail) => { resolve = settle; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 describe('world source authority recovery', () => {
@@ -480,3 +482,221 @@ describe('automatic world source progression', () => {
 
 // Retain Chinese journey assertions; English defaults have separate coverage.
 beforeLocaleTest(() => setLocale('zh-CN'));
+
+const confirmationWaits = ['receipt', 'world', 'progress', 'cancellation'] as const;
+type ConfirmationWait = typeof confirmationWaits[number];
+const confirmationHandoffs = ['route', 'identity', 'principal', 'novel', 'operation'] as const;
+
+type ReceiptSchedule =
+  | { name: string; wait: ConfirmationWait; handoff: typeof confirmationHandoffs[number]; oldLast: boolean; outcome?: never }
+  | { name: string; outcome: 'success' | 'rewind' | 'retry'; handoff?: never };
+
+const receiptSchedules: ReceiptSchedule[] = [
+  ...confirmationWaits.flatMap((wait, waitIndex) => confirmationHandoffs.map((handoff, handoffIndex) => ({
+    name: `${wait} → ${handoff}`, wait, handoff, oldLast: (waitIndex + handoffIndex) % 2 === 0,
+  }))),
+  { name: 'current scope succeeds', outcome: 'success' },
+  { name: 'saved progress rewinds', outcome: 'rewind' },
+  { name: 'transient receipt failure retries', outcome: 'retry' },
+];
+
+describe('committed reader receipt schedules', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    window.sessionStorage.clear();
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  });
+
+  it.each(receiptSchedules)('$name', async schedule => {
+    type Reader = { user: string; novel: string };
+    type Cache = { progress: ReadingProgress; world: OpenWorldView };
+    const owners = {
+      old: { user: 'user', novel: 'novel' },
+      next: { user: schedule.handoff === 'principal' ? 'other-user' : 'user',
+        novel: schedule.handoff === 'novel' ? 'other-novel' : 'novel' },
+      foreign: { user: 'foreign-user', novel: 'foreign-novel' },
+    };
+    const scope = (owner: Reader) => JSON.stringify([owner.user, owner.novel]);
+    const receiptKey = (owner: Reader, key: string) => JSON.stringify([owner.user, owner.novel, key]);
+    const cacheFor = (owner: Reader, chapter: number, time: string): Cache => ({
+      progress: { ...progress, user_id: owner.user, novel_id: owner.novel, current_chapter: chapter, last_read_at: time },
+      world: { ...terminalTurn,
+        session: { ...expanded.session, source_context: { ...expanded.session.entry_context, unlocked_through_chapter: chapter } },
+        player: { ...terminalTurn.player, user_id: owner.user, novel_id: owner.novel },
+        world_state: { user_id: owner.user, novel_id: owner.novel, updated_at: time } as OpenWorldView['world_state'],
+      },
+    });
+    const leg = (owner: Reader, from: number, idempotencyKey: string, epoch: number) => ({
+      owner, from, epoch,
+      operation: { idempotencyKey, request: {
+        expected_turn_number: 19, expected_source_chapter: from, target_chapter: from + 1,
+      } } satisfies PendingWorldSource,
+      cache: cacheFor(owner, from + 1, `2026-11-29T11:00:0${epoch}Z`),
+      gates: { receipt: deferred(), world: deferred(), progress: deferred(), cancellation: deferred() },
+      started: [] as ConfirmationWait[],
+      cancellations: [] as unknown[],
+      signal: undefined as AbortSignal | undefined,
+    });
+    const old = leg(owners.old, 1, 'a733c562-44d3-4ae0-83b8-33a28c7be35a', 0);
+    const next = leg(owners.next, 2, 'b733c562-44d3-4ae0-83b8-33a28c7be35a', 1);
+    const foreign = leg(owners.foreign, 1, 'c733c562-44d3-4ae0-83b8-33a28c7be35a', 2);
+    if (schedule.outcome === 'rewind') old.cache.progress.current_chapter = old.from;
+
+    // Server records exist before mounting, as after a committed POST with a lost response.
+    const receipts = new Map([old, next].map(request => [
+      receiptKey(request.owner, request.operation.idempotencyKey), {
+        request, response: {
+          operation_id: request.operation.idempotencyKey, expected_turn_number: 19,
+          previous_source_chapter: request.from, source_chapter: request.from + 1,
+        } satisfies WorldSourceConfirmation,
+      },
+    ]));
+    const saved = new Map([old, next].map(request => [scope(request.owner), request]));
+    saved.set(scope(old.owner), old);
+    let active = old;
+    let epoch = old.epoch;
+    api.confirm.mockImplementation((novel: string, key: string, signal: AbortSignal) => {
+      const match = receipts.get(receiptKey({ user: active.owner.user, novel }, key));
+      if (!match) throw new Error('receipt requested outside its owner scope');
+      match.request.signal = signal;
+      match.request.started.push('receipt');
+      return match.request.gates.receipt.promise; // Transport deliberately ignores abort.
+    });
+    for (const [mock, wait] of [[api.world, 'world'], [api.savedProgress, 'progress']] as const) {
+      mock.mockImplementation((novel: string, signal: AbortSignal) => {
+        const request = saved.get(scope({ user: active.owner.user, novel }));
+        if (!request || request.signal !== signal) throw new Error('read requested outside its confirmation');
+        request.started.push(wait);
+        return request.gates[wait].promise;
+      });
+    }
+    const originalCancel = client.cancelQueries.bind(client);
+    vi.spyOn(client, 'cancelQueries').mockImplementation(async (filter, options) => {
+      const waiting = active;
+      waiting.cancellations.push(filter);
+      if (waiting.cancellations.length === 1) waiting.started.push('cancellation');
+      await Promise.all([originalCancel(filter, options), waiting.gates.cancellation.promise]);
+    });
+
+    const cacheKeys = (novel: string) => [
+      ['reading-progress', novel], ['narrative', novel, 'open-world'], ['narrative', novel, 'world-state'],
+    ];
+    const expectedCaches = new Map<string, Cache>();
+    const expectedPending = new Map<string, { owner: Reader; operation: PendingWorldSource }>();
+    const expectedRoutes: string[][] = [];
+    const navigate = vi.fn();
+    const seedCache = (request: typeof old) => {
+      const initial = cacheFor(request.owner, request.from, '2026-11-28T10:00:00Z');
+      expectedCaches.set(request.owner.novel, initial);
+      const keys = cacheKeys(request.owner.novel);
+      [initial.progress, initial.world, initial.world.world_state].forEach((value, i) => client.setQueryData(keys[i], value));
+    };
+    const seedPending = (request: typeof old) => {
+      expectedPending.set(scope(request.owner), { owner: request.owner, operation: request.operation });
+      storePendingWorldSource(request.owner.user, request.owner.novel, request.operation);
+    };
+    for (const request of [foreign, ...(next.owner.novel !== old.owner.novel ? [next] : []), old]) seedCache(request);
+    for (const request of [foreign, ...(scope(next.owner) !== scope(old.owner) ? [next] : []), old]) seedPending(request);
+    const assertState = () => {
+      expect(navigate.mock.calls).toEqual(expectedRoutes);
+      for (const [novel, cached] of expectedCaches) {
+        expect(cacheKeys(novel).map(key => client.getQueryData(key))).toEqual([
+          cached.progress, cached.world, cached.world.world_state,
+        ]);
+      }
+      for (const { owner, operation } of expectedPending.values()) {
+        expect(readPendingWorldSource(owner.user, owner.novel)).toEqual(operation);
+      }
+      for (const [mock, wait] of [[api.confirm, 'receipt'], [api.world, 'world'], [api.savedProgress, 'progress']] as const) {
+        expect(mock).toHaveBeenCalledTimes([...old.started, ...next.started].filter(read => read === wait).length);
+      }
+      expect(api.advance).not.toHaveBeenCalled();
+      expect(api.source).not.toHaveBeenCalled();
+    };
+
+    const props = (request: typeof old, chapter = request.from, identity: ReadingProgress['reader_identity_type'] = 'self') => ({
+      novelId: request.owner.novel, userId: request.owner.user, routeChapter: chapter, routeKey: String(epoch), navigate,
+      progress: { ...request.cache.progress, current_chapter: chapter, reader_identity_type: identity },
+    });
+    const mount = (initialProps: ReturnType<typeof props>) => renderHook(useWorldSourceProgression, { initialProps, wrapper });
+    if (schedule.outcome === 'retry') vi.useFakeTimers();
+    let hook = mount(props(old));
+    try {
+      assertState();
+      const settle = async (request: typeof old, wait: ConfirmationWait) => {
+        expect(request.started).toContain(wait);
+        const { owner, operation, cache } = request;
+        const receipt = receipts.get(receiptKey(owner, operation.idempotencyKey))!.response;
+        const response = { receipt, world: cache.world, progress: cache.progress, cancellation: undefined }[wait];
+        if (request.epoch === epoch) {
+          const pending = expectedPending.get(scope(owner))!;
+          if (wait === 'receipt') {
+            pending.operation = { ...operation, result: {
+              operation_id: operation.idempotencyKey, previous_source_chapter: request.from,
+              source_chapter: request.from + 1,
+            } };
+          }
+          if (wait === 'cancellation') {
+            if (schedule.outcome === 'rewind') {
+              expectedCaches.set(owner.novel, { ...expectedCaches.get(owner.novel)!, progress: cache.progress });
+            } else {
+              expectedCaches.set(owner.novel, cache);
+              pending.operation = { ...pending.operation, synchronizedChapter: cache.progress.current_chapter };
+              expectedRoutes.push([`/reader/${owner.novel}/${cache.progress.current_chapter}#latest-world-narrative`]);
+            }
+          }
+        }
+        await act(async () => request.gates[wait].resolve(response));
+        assertState();
+      };
+      const finish = async (request: typeof old) => {
+        for (const wait of confirmationWaits) await settle(request, wait);
+        expect(request.cancellations).toEqual(cacheKeys(request.owner.novel).map(queryKey => ({ queryKey, exact: true })));
+      };
+
+      if (!schedule.handoff) {
+        if (schedule.outcome === 'retry') {
+          const lost = old.gates.receipt;
+          old.gates.receipt = deferred();
+          await act(async () => lost.reject({ isAxiosError: true, response: { status: 503 } }));
+          expect(old.started).toEqual(['receipt']);
+          assertState();
+          await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+          expect(old.started).toEqual(['receipt', 'receipt']);
+        }
+        await finish(old);
+        expect(hook.result.current.locked).toBe(true);
+        return;
+      }
+
+      const cut = confirmationWaits.indexOf(schedule.wait);
+      for (const wait of confirmationWaits.slice(0, cut)) await settle(old, wait);
+      epoch = next.epoch;
+      const startsNext = schedule.handoff !== 'route' && schedule.handoff !== 'identity';
+      if (startsNext) {
+        active = next;
+        saved.set(scope(next.owner), next);
+        seedCache(next);
+        if (schedule.handoff === 'operation') {
+          hook.unmount();
+          seedPending(next);
+          hook = mount(props(next));
+        } else {
+          hook.rerender(props(next));
+        }
+      } else {
+        const identity = schedule.handoff === 'identity' ? 'character' : 'self';
+        hook.rerender(props(old, schedule.handoff === 'route' ? 3 : old.from, identity));
+      }
+      expect(old.signal?.aborted).toBe(true);
+      assertState();
+      if (startsNext && schedule.oldLast) await finish(next);
+      await settle(old, schedule.wait);
+      expect(old.started).toEqual(confirmationWaits.slice(0, cut + 1));
+      if (startsNext && !schedule.oldLast) await finish(next);
+    } finally {
+      hook.unmount();
+      vi.useRealTimers();
+    }
+  });
+});
