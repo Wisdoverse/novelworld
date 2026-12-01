@@ -462,6 +462,12 @@ inserting 1,000 completed turns generated 816,488 WAL bytes without the index
 and 975,953 with it. This is a write-cost sample for that fixture and checkpoint
 state.
 
+In the default PostgreSQL planner mode, median Unix-socket client time for
+four turns improved 26.40× for the direct read and 52.38× for the snapshot
+read. No measured input met the registered 100× elapsed-time criterion.
+[Issue #750](https://github.com/Wisdoverse/novelworld/issues/750) records the
+raw samples and protocol.
+
 The SQL profile measures journal access only. The capacity runner above measures
 the separate 100-turn HTTP objective, including application and request work.
 
