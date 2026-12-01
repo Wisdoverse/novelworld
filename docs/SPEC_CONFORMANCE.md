@@ -317,8 +317,8 @@ state in two places.
   synced before marker removal, and removal is synced again. Recovery accepts a
   missing candidate and preserves the former
   current as previous. Initial adoption rejects a previous release, and both
-  paths reject a different candidate or an initial marker missing any of the
-  five semantic barriers. Promotion
+  paths reject a different candidate or an initial marker missing any
+  required schema barrier. Promotion
   occurs only after the idempotent migration and health gate succeed. Normal
   restore and healthy rollback first discard any unmarked candidate, write the
   exact schema marker, and clear it only after durable finalization; rollback

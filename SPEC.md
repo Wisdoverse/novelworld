@@ -2011,10 +2011,11 @@ completed or failed rows, and convert every legacy null-revision
 has an exact 32-byte revision. Replaying each migration MUST preserve rows
 already in a valid post-contract state.
 
-Before applying migrations 0021, 0024, or 0025, the supported release path MUST
-first stop and drain the Narrative Service world-turn producer before candidate
-client assets are exposed, then stop and drain the Novel Service persona reader
-and Agent Service context/memory consumer.
+Before applying any required schema barrier, including migrations 0021, 0024,
+and 0025, the supported release path MUST first stop and drain the Narrative
+Service world-turn producer before candidate client assets are exposed, then
+stop and drain the Novel Service persona reader and Agent Service
+context/memory consumer.
 During the client contract gate, a candidate world action MUST receive a
 retryable `5xx` from the stopped producer rather than a terminal validation
 response from an older DTO, so its exact recovery key remains retained.
@@ -2029,8 +2030,9 @@ already present in the active release, but none of the later barriers that
 have not yet been applied; then use that script to deploy the next barrier and
 matching services. A post-0024 installation adopting 0025 therefore MUST retain
 0021 and 0024 in the control-only target and omit only 0025. Initial adoption
-through the new script MUST select a release that
-already contains all four required migrations (0021, 0024, 0025, and 0030).
+through the new script MUST select a release that already contains every
+required schema barrier. The `schema_barrier_migrations` list in
+`infra/docker/release.sh` owns that set.
 Adoption, upgrade, restore, and rollback tooling MUST fail closed rather than
 activate a writer or reader whose manifest lacks any required semantic barrier
 after that contract is present. Crossing any barrier requires a separately
