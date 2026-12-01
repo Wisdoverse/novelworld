@@ -1,15 +1,7 @@
 export {
-  buildNovelBatchUploadFormData,
-  buildNovelUploadFormData,
-  MAX_NOVEL_BATCH_BYTES,
-  MAX_NOVEL_BATCH_FILES,
-  MAX_NOVEL_UPLOAD_FILES,
   NovelBatchUploadError,
-  splitNovelUploadBatches,
   novelTitleFromFile,
-  novelKeys,
   characterChatUnavailableReason,
-  shouldPollNovelList,
   useAttachNovel,
   useChapter,
   useCharacters,
@@ -22,7 +14,6 @@ export {
   useUploadNovel,
   useUploadNovelsBatch,
   validateNovelBatchFiles,
-  validateNovelFile,
   useAssociateNovelWorldSeries,
   useCommunitySeriesSuggestion,
   useSetWorldSeriesContribution,
@@ -38,12 +29,5 @@ export {
   useSourceRelationships,
 } from './api';
 export type {
-  CreateWorldSeriesInput,
-  NovelBatchUploadInput,
-  NovelImportAccepted,
-  NovelUploadInput,
-  SourceRelationship,
-  SourceRelationshipCitation,
-  SourceRelationshipCharacter,
   SourceRelationshipGraph,
 } from './api';

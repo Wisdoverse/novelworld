@@ -498,11 +498,38 @@ UUID v4 `Idempotency-Key` 后，输入脚本
 `426 client_upgrade_required`，不会以请求体中的过期章节启动 LLM。新 Agent 只在
 同一事务写入一对消息并完成 turn；`done` 是数据库提交确认。
 
-升级中途失败时 current/previous 不会被覆盖。恢复最后成功的 current：
+下文描述每个检查和步骤都成功时各命令的行为。任一检查或步骤失败时，该点之后描述的
+结果不再得到保证。
+
+`upgrade` 在获得发布锁时尝试完成遗留的 `rollback.pending` 恢复，只有该恢复成功后才
+继续。此后到提升（promotion）开始之前，升级失败不会改变 current 和 previous。提升先
+替换 previous，再替换 current，因此提升期间的中断可能只更新了 previous，也可能两者
+都已提升。运行 `restore`：
 
 ```bash
 ./infra/docker/release.sh restore
 ```
+
+Diagnostic 模式生效时，`restore` 在获得发布锁之前退出，不进入下面任一分支。否则，
+`restore` 的分支取决于它检查时当前发布状态目录（默认是仓库根目录下的
+`.release`，可由 `RELEASE_STATE_DIR` 指定）中是否存在 `schema-transition.pending` 标记：
+
+- 标记不存在：`restore` 删除未标记的 candidate，然后部署 current。
+- 标记存在：`restore` 只部署标记中的 exact release，不会退回到 current。它拒绝与
+  标记不一致的 candidate，接受缺失的 candidate 文件，只在重放迁移并通过 `/health`
+  和 `/ready` 检查后才提升。存在 current 且标记中的 release 尚未成为 current 时，
+  恢复把该 current 保存为 previous；标记中的 release 已经是 current 时，恢复保留
+  现有的 previous；没有 current 时（中断的初次采用），提升不创建 previous。
+
+`upgrade` 写入标记后，只有 `sync` 成功返回才开始迁移。如果中断发生在标记 rename
+之后、`sync` 返回之前，标记可能已经在当前发布状态目录中可见；此时迁移尚未开始，但
+`restore` 检查时看到该标记，仍走“标记存在”的分支。
+
+`upgrade` 依次检查参数和 candidate 文件、获得发布锁、检查标记守卫，然后才验证
+`current.env` 和 candidate manifest。`rollback` 依次检查 SHA 参数、获得发布锁、验证
+`current.env`，然后才检查标记守卫。遗留 `rollback.pending` 保存的 manifest 在获得
+发布锁的过程中更早验证。到达标记守卫时如果标记存在，两条命令都在部署任何 release
+之前停止，并提示使用 `restore`。
 
 成功上线后若需回滚，数据库 migration 保持前向兼容且不执行 down migration；脚本
 部署 previous，通过 readiness 后再交换 current/previous：

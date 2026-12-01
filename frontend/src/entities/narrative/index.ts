@@ -20,9 +20,6 @@ export {
   useWorldTurnConfirmation,
 } from './api';
 export type {
-  ChoiceResult,
   CreatePlayerEntityInput,
-  EffectiveChapter,
-  NarrativeTransition,
   WorldTurnConfirmation,
 } from './api';

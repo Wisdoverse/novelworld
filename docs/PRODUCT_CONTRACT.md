@@ -336,40 +336,53 @@ runtime outcome exists.
    null replay, refreshes the revision on a safe same-key reclaim, and fences
    completion on the persisted digest.
 
-   The supported release path stops/drains the old Narrative producer before
-   exposing the candidate client, confirms world actions fail with a retryable
-   `5xx` while retaining their exact recovery key, and then stops old Novel and
-   Agent processes before the 0021/0024/0025/0030 migrations. Both old Novel
-   and Narrative writers are therefore stopped before the 0030 key change. An installation running
-   release tooling that predates any barrier first needs a control-only
-   release with the new script that preserves every barrier already present in
-   the active release and omits every barrier not yet applied, followed by
-   the migration release. For a post-0024 installation adopting 0025, the
-   control-only target retains 0021/0024 and omits only 0025. New-script
-   adoption requires a target containing all four required migrations
-   (0021/0024/0025/0030); upgrade, marked restore, and rollback fail closed
-   before crossing any barrier backwards. On the supported managed Docker path,
-   a post-0024 database must not run a pre-0024 Agent or Novel release, a
-   post-0025 database must not run a pre-0025 Agent release, and a post-0030
-   database must not run the old Novel writer. Crossing those tooling-enforced
-   barriers requires a separately approved compatibility procedure. Experimental desktop
-   archives are forward-migration-only and must not reuse a newer data directory
-   with an older archive. Every marked adoption or upgrade can only roll the exact marker
-   forward. The marker is synced before migration, the former
-   target tempfile and former current renamed as previous are synced before
-   current replacement, promoted state is synced before marker deletion, and
-   deletion is synced again. Normal restore and healthy rollback delete an
-   unmarked candidate before writing the exact marker and use the same durable
-   finalization barrier; new rollback reuses the schema-transition promotion
-   protocol, while the older rollback marker is compatibility recovery only;
-   it rejects a different candidate, tolerates a missing candidate file, and
-   promotes only after migration replay and health succeed. Upgrade recovery
-   preserves the former current as previous; initial adoption rejects an
-   impossible previous release. Any separately
-   approved compatibility procedure must preserve existing nullable-
-   embedding facts and must not treat legacy generated-prose rows as
-   authoritative structured facts. New journey facts use the committed
-   session's unlocked-through chapter as their conservative source coordinate.
+   The current release sequence, required barrier set, and marker durability
+   rules have these owners: the Deployment row in
+   [Current envelope](#current-envelope), the
+   [production upgrade procedure](../DEPLOY.md#生产升级与回滚),
+   [Operations](./OPERATIONS.md#advanced-d20-entry-reports-unavailable), and
+   `schema_barrier_migrations` in [`release.sh`](../infra/docker/release.sh).
+   Migrations 0021, 0024, and 0025 are the memory barriers in that set. The
+   following details add to those owners. They describe each command when
+   every check and step succeeds. If a check or step fails, outcomes described
+   after that point are not guaranteed:
+
+   - An installation whose release tooling predates a barrier first needs a
+     control-only release with the new script. Its target keeps each barrier
+     that the active release contains. It omits each barrier that the active
+     release does not contain. A successful migration run applies every
+     migration file in the target, so a later barrier that the target includes
+     is applied during the control-only deployment. For example, a post-0024
+     installation that adopts 0025 keeps 0021 and 0024 in the control-only
+     target. That target omits 0025 and every later barrier that the
+     installation has not applied. The migration release follows.
+   - On the supported managed Docker path, a post-0024 database must not run a
+     pre-0024 Agent or Novel release. A post-0025 database must not run a
+     pre-0025 Agent release. Crossing those barriers requires a separately
+     approved compatibility procedure.
+   - Experimental desktop archives must not reuse a newer data directory with
+     an older archive.
+   - Normal restore and healthy rollback delete an unmarked candidate before
+     they write the exact marker. They use the same durable finalization
+     barrier. New rollback reuses the schema-transition promotion protocol.
+   - A restore that finds the `schema-transition.pending` marker deploys only
+     that exact release and does not fall back to the current release. That
+     restore rejects a different staged candidate, and a missing candidate file
+     does not make it fail. It promotes the release only after migration replay and the health
+     and readiness checks succeed.
+   - The legacy `rollback.pending` marker is compatibility recovery only.
+     `adopt`, `upgrade`, `restore`, and `rollback` attempt that recovery while
+     they acquire the release lock and continue only after it succeeds.
+   - When a marked restore promotes an interrupted upgrade target, the former
+     current becomes previous. When the target is already current, the
+     existing previous stays. Initial adoption rejects an impossible previous
+     release.
+   - Any separately approved compatibility procedure must preserve existing
+     nullable-embedding facts. It must not treat legacy generated-prose rows as
+     authoritative structured facts.
+
+   New journey facts use the committed session's unlocked-through chapter as
+   their conservative source coordinate.
 8. **Character identity:** `self` with a durable original `PlayerEntity` is the
    primary open-world mode. Character identity is a fail-closed compatibility
    mode for conversation plus exact read/replay of an already committed branch

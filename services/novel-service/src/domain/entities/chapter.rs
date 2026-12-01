@@ -37,15 +37,6 @@ impl Chapter {
         }
     }
 
-    pub fn set_summary(&mut self, summary: String) {
-        self.summary = Some(summary);
-    }
-
-    pub fn mark_as_key_node(&mut self, description: String) {
-        self.is_key_node = true;
-        self.key_node_description = Some(description);
-    }
-
     /// Character count.
     pub fn word_count(&self) -> usize {
         self.content.chars().count()
