@@ -591,12 +591,14 @@ deploy_initial_manifest() {
   if [[ -f "$schema_transition_manifest" ]]; then
     manifests_equal "$schema_transition_manifest" "$manifest" \
       || die "initial schema transition does not match its recovery target"
+    compose stop --timeout 120 \
+      nginx frontend gateway user-service novel-service agent-service narrative-service
   else
     initial_transition_tmp=$(mktemp "$state_dir/.initial-schema-transition.XXXXXX")
     install -m 600 "$manifest" "$initial_transition_tmp"
     command mv -f "$initial_transition_tmp" "$schema_transition_manifest" # qualification cold marker
-    sync # qualification cold marker durable before first migration
   fi
+  sync # qualification cold marker durable before first migration
 
   qualification_phase database_start start
   compose up -d --wait --wait-timeout 120 --no-build postgres # qualification cold postgres

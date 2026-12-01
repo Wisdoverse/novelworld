@@ -2033,15 +2033,15 @@ Isolated qualification cold adoption uses a separate initial deployment. It
 requires `CACHE_MODE=postgres` and an empty Compose project. It starts
 PostgreSQL, runs the migrations, and only then starts the applications. In a
 qualification run without a Diagnostic budget, a marked restore that has no
-current release reuses that initial deployment when it reaches deployment,
-without the empty-project check. With a Diagnostic budget, `restore` exits
-before it takes the release lock and does not reach that deployment. When the
-restore reaches the initial deployment, it can replay the migrations while
-applications from the interrupted adoption are still running. The script does
-not check or stop them first. That restore also has no `sync` step of its own
-for a marker that it finds before migration, so it does not guarantee the
-marker-sync requirement below. Issue
-[#732](https://github.com/Wisdoverse/novelworld/issues/732) owns both gaps.
+current release reuses that initial deployment without the empty-project
+check. Before starting PostgreSQL or replaying migrations, it MUST
+successfully stop the seven managed cold applications in the selected Compose
+project (Nginx, Frontend, Gateway, User, Novel, Agent, and Narrative) and sync
+the exact marker it found. A failure at either step MUST leave the marker
+available for retry without starting PostgreSQL or migration. The stop
+covers the managed cold applications. External writers remain an operator
+responsibility, and this step does not activate disabled profiles. With a
+Diagnostic budget, `restore` exits before it takes the release lock.
 
 An installation whose active release script predates this drain/barrier logic
 MUST use a two-stage managed upgrade: first activate a control-only release
