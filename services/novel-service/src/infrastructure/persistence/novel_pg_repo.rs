@@ -39,38 +39,36 @@ impl NovelPgRepository {
     /// terminally failed with `budget_exhausted`; recovery and retry must
     /// never reclaim it.
     async fn mark_import_budget_exhausted(&self, novel_id: Uuid, user_id: Uuid) -> Result<()> {
-        let mut transaction = self.pool.begin().await?;
-        let job = sqlx::query(
+        sqlx::query(
             r#"
-            UPDATE novel_import_jobs AS job
-            SET status = 'failed', failure_code = 'budget_exhausted',
-                lease_expires_at = NULL, updated_at = NOW()
-            FROM novels AS owned
-            WHERE job.novel_id = owned.id
-              AND job.novel_id = $1
-              AND owned.user_id = $2
-              AND job.attempt >= $3
-              AND job.status <> 'completed'
-              AND (job.status <> 'failed' OR job.failure_code IS DISTINCT FROM 'budget_exhausted')
+            WITH exhausted AS (
+                UPDATE novel_import_jobs AS job
+                SET status = 'failed', failure_code = 'budget_exhausted',
+                    lease_expires_at = NULL, updated_at = NOW()
+                FROM novels AS owned
+                WHERE job.novel_id = owned.id
+                  AND job.novel_id = $1
+                  AND owned.user_id = $2
+                  AND job.attempt >= $3
+                  AND (
+                      job.status IN ('pending', 'failed')
+                      OR (job.status = 'in_progress' AND job.lease_expires_at <= NOW())
+                  )
+                  AND job.failure_code IS DISTINCT FROM 'budget_exhausted'
+                RETURNING job.novel_id
+            )
+            UPDATE novels AS novel
+            SET status = 'error'::novel_status, parse_error = $4, updated_at = NOW()
+            FROM exhausted
+            WHERE novel.id = exhausted.novel_id AND novel.status <> 'ready'::novel_status
             "#,
         )
         .bind(novel_id)
         .bind(user_id)
         .bind(MAX_IMPORT_ATTEMPTS)
-        .execute(&mut *transaction)
+        .bind(IMPORT_BUDGET_EXHAUSTED_MESSAGE)
+        .execute(&self.pool)
         .await?;
-        if job.rows_affected() == 1 {
-            sqlx::query(
-                "UPDATE novels \
-                 SET status = 'error'::novel_status, parse_error = $2, updated_at = NOW() \
-                 WHERE id = $1 AND status <> 'ready'::novel_status",
-            )
-            .bind(novel_id)
-            .bind(IMPORT_BUDGET_EXHAUSTED_MESSAGE)
-            .execute(&mut *transaction)
-            .await?;
-        }
-        transaction.commit().await?;
         Ok(())
     }
 }

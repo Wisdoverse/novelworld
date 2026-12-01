@@ -2091,9 +2091,8 @@ impl NovelCommandHandler {
         let claim = match self.novel_repo.claim_import(novel_id, user_id).await? {
             Some(claim) => claim,
             None => {
-                // A claim at the import-provider budget ceiling terminates the
-                // job; surface its guidance without an application provider
-                // dispatch.
+                // A live lease can also reject a claim. Read the stored error
+                // before telling the reader to upload the source again.
                 let novel = self.novel_repo.find_by_id(novel_id).await?;
                 if novel
                     .as_ref()

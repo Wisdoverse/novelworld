@@ -44,6 +44,7 @@ def test_scopes():
         (["services/novel-service/src/lib.rs"], {"backend", "integration", "runtime"}),
         (["frontend/src/app.tsx"], {"frontend", "desktop", "runtime"}),
         (["infra/postgres/migrations/0001.sql"], {"backend", "integration", "desktop", "runtime"}),
+        (["tools/model-check/WorldTurn.tla", "tools/model-check/check.py"], {"backend"}),
         (["start.ps1"], {"launchers"}),
         (["unknown/new-file.txt"], ALL),
         ([".github/workflows/ci.yml"], ALL),

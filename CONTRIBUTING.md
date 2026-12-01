@@ -258,6 +258,24 @@ It tests retries, timeout handling, restart deduplication and resolved notificat
 It removes only its project resources and makes no real receiver or provider call.
 It does not qualify operator receipt, paging or journey SLOs.
 
+Run the durable authority models with Python 3, Java and curl:
+
+```bash
+python3 tools/model-check/check.py
+```
+
+The checker verifies the pinned TLC jar before use. For offline use, pass the
+path to a local copy of the same jar. Backend CI runs this command.
+It checks one world with two request keys and two attempts per key, one import
+with its three-claim limit, and one summary window with up to three claims.
+Each model explores retries, lease changes and lost acknowledgements. The check
+requires traces for recovery and for deliberate changes that break an invariant.
+The world model includes a change in protagonist visibility between two
+projection attempts. A lost acknowledgement and a reader rewind can leave one
+stored fact on a turn whose projection ends as `skipped`.
+Run `cargo test --locked -p integration-tests --test repository_contracts` against
+the disposable PostgreSQL database below to check the implementation.
+
 To run the Diagnostic budget properties, start and migrate the disposable
 PostgreSQL database shown in the integration test instructions below. Run the three test groups.
 
