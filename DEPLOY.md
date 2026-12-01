@@ -498,8 +498,8 @@ UUID v4 `Idempotency-Key` 后，输入脚本
 `426 client_upgrade_required`，不会以请求体中的过期章节启动 LLM。新 Agent 只在
 同一事务写入一对消息并完成 turn；`done` 是数据库提交确认。
 
-`upgrade` 获得发布锁时会先完成遗留的 `rollback.pending` 恢复，这一步可能替换
-current 和 previous。此后到提升（promotion）开始之前，升级失败不会改变 current 和
+如果存在遗留的 `rollback.pending` 标记，`upgrade` 获得发布锁时会先完成该恢复，这一步
+可能替换 current 和 previous。此后到提升（promotion）开始之前，升级失败不会改变 current 和
 previous。提升先替换 previous，再替换 current，因此提升期间的中断可能只更新了
 previous，也可能两者都已提升。运行 `restore`：
 
