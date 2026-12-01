@@ -169,6 +169,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all -- --check
+      - name: Check durable authority models and counterexamples
+        timeout-minutes: 10
+        run: python3 tools/model-check/check.py
       - name: Self-test backend architecture policy
         run: cargo run --locked -p architecture-check -- self-test
       - name: Enforce backend architecture boundaries

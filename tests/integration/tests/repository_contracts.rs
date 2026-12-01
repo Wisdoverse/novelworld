@@ -2170,80 +2170,165 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
         .await
         .unwrap();
     let user_id = insert_test_user(&pool, "import-budget").await;
-    let novel = Novel::create(user_id, "Budget ceiling".into(), None);
-    let chapter = Chapter::new(
-        novel.id,
-        1,
-        None,
-        "A durable source chapter for the budget ceiling.".repeat(4),
-    );
     let repo = NovelPgRepository::new(pool.clone());
-    repo.create_import(&novel, &[chapter]).await.unwrap();
+    let contender = NovelPgRepository::new(pool.clone());
+    #[derive(Debug, PartialEq, sqlx::FromRow)]
+    struct ImportState {
+        job_status: String,
+        stage: String,
+        attempt: i64,
+        lease_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        failure_code: Option<String>,
+        novel_status: String,
+        parse_error: Option<String>,
+        job_updated_at: chrono::DateTime<chrono::Utc>,
+        novel_updated_at: chrono::DateTime<chrono::Utc>,
+    }
+    let read_state = async |novel_id| {
+        sqlx::query_as::<_, ImportState>(
+            "SELECT job.status AS job_status, job.stage, job.attempt, job.lease_expires_at,
+                    job.failure_code, novel.status::text AS novel_status, novel.parse_error,
+                    job.updated_at AS job_updated_at, novel.updated_at AS novel_updated_at
+             FROM novel_import_jobs AS job JOIN novels AS novel ON novel.id = job.novel_id
+             WHERE novel.id = $1",
+        )
+        .bind(novel_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
 
-    for expected_attempt in 1..=MAX_IMPORT_ATTEMPTS {
-        let claim = repo.claim_import(novel.id, user_id).await.unwrap().unwrap();
-        assert_eq!(claim.attempt, expected_attempt);
-        assert!(repo
-            .fail_import(novel.id, expected_attempt, "seeded_failure", "seeded")
+    #[derive(Debug)]
+    enum Ending {
+        Complete,
+        Expire,
+        Fail,
+    }
+    for ending in [Ending::Complete, Ending::Expire, Ending::Fail] {
+        let novel = Novel::create(user_id, format!("Budget ceiling: {ending:?}"), None);
+        let id = novel.id;
+        let chapter = Chapter::new(
+            id,
+            1,
+            None,
+            "A durable source chapter for the budget ceiling.".repeat(4),
+        );
+        repo.create_import(&novel, &[chapter]).await.unwrap();
+
+        for expected_attempt in 1..MAX_IMPORT_ATTEMPTS {
+            let claim = repo.claim_import(id, user_id).await.unwrap().unwrap();
+            assert_eq!(claim.attempt, expected_attempt);
+            assert!(repo
+                .fail_import(id, claim.attempt, "seeded_failure", "seeded")
+                .await
+                .unwrap());
+        }
+        let final_claim = repo.claim_import(id, user_id).await.unwrap().unwrap();
+        assert_eq!(final_claim.attempt, MAX_IMPORT_ATTEMPTS);
+        assert_eq!(final_claim.stage, ImportStage::Chapters);
+        let live = read_state(id).await;
+        assert_eq!(live.job_status, "in_progress");
+        assert_eq!(live.novel_status, "parsing");
+        let live_lease = live.lease_expires_at.expect("the final claim has a lease");
+
+        assert!(contender.claim_import(id, user_id).await.unwrap().is_none());
+        assert_eq!(
+            read_state(id).await,
+            live,
+            "a missed claim must preserve the live final lease and novel"
+        );
+        assert!(!contender
+            .renew_import(id, final_claim.attempt - 1)
             .await
             .unwrap());
-    }
+        assert!(repo.renew_import(id, final_claim.attempt).await.unwrap());
+        assert!(read_state(id).await.lease_expires_at.unwrap() >= live_lease);
 
-    // The (ceiling+1)-th claim terminates the job instead of issuing work.
-    assert!(repo
-        .claim_import(novel.id, user_id)
-        .await
-        .unwrap()
-        .is_none());
-    let state: (String, Option<String>, String, Option<String>) = sqlx::query_as(
-        "SELECT job.status, job.failure_code, novel.status::text, novel.parse_error \
-         FROM novel_import_jobs AS job JOIN novels AS novel ON novel.id = job.novel_id \
-         WHERE novel.id = $1",
-    )
-    .bind(novel.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        state,
-        (
-            "failed".into(),
-            Some("budget_exhausted".into()),
-            "error".into(),
-            Some(IMPORT_BUDGET_EXHAUSTED_MESSAGE.into()),
-        )
-    );
+        match ending {
+            Ending::Complete => {
+                let characters = CharacterPgRepository::new(pool.clone());
+                let character =
+                    Character::new(id, "Final-attempt hero".into(), CharacterRole::Protagonist);
+                assert!(characters
+                    .replace_import(id, final_claim.attempt, &[character], &[])
+                    .await
+                    .unwrap());
+                assert!(repo
+                    .record_import_enrichment(id, final_claim.attempt, 1, "world", "genre")
+                    .await
+                    .unwrap());
+                sqlx::query(
+                    "INSERT INTO canon_story_models (novel_id, model_version, schema_version, prompt_version, content)
+                     VALUES ($1, 1, 1, 'durable-import-test-v1', '{}'::jsonb)",
+                ).bind(id).execute(&pool).await.unwrap();
+                assert!(!contender
+                    .complete_import(id, final_claim.attempt - 1)
+                    .await
+                    .unwrap());
+                assert!(repo.complete_import(id, final_claim.attempt).await.unwrap());
+                let ready = read_state(id).await;
+                assert_eq!(ready.job_status, "completed");
+                assert_eq!(ready.stage, "completed");
+                assert_eq!(ready.attempt, MAX_IMPORT_ATTEMPTS);
+                assert_eq!(ready.lease_expires_at, None);
+                assert_eq!(ready.failure_code, None);
+                assert_eq!(ready.novel_status, "ready");
+                assert_eq!(ready.parse_error, None);
+                assert!(contender.claim_import(id, user_id).await.unwrap().is_none());
+                assert_eq!(read_state(id).await, ready);
+                continue;
+            }
+            Ending::Expire => {
+                sqlx::query("UPDATE novel_import_jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE novel_id = $1")
+                    .bind(id).execute(&pool).await.unwrap();
+                assert!(repo
+                    .recoverable_imports(100)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|candidate| candidate.novel_id == id));
+            }
+            Ending::Fail => {
+                assert!(repo
+                    .fail_import(id, final_claim.attempt, "seeded_failure", "seeded")
+                    .await
+                    .unwrap());
+                let failed = read_state(id).await;
+                assert_eq!(failed.job_status, "failed");
+                assert_eq!(failed.failure_code.as_deref(), Some("seeded_failure"));
+                assert_eq!(failed.novel_status, "error");
+            }
+        }
 
-    // Recovery never reclaims a budget-exhausted job, and the terminal state
-    // is idempotent.
-    let candidates = repo.recoverable_imports(100).await.unwrap();
-    assert!(!candidates.iter().any(|c| c.novel_id == novel.id));
-    assert!(repo
-        .claim_import(novel.id, user_id)
-        .await
-        .unwrap()
-        .is_none());
-    let unchanged: (String, Option<String>, String, Option<String>) = sqlx::query_as(
-        "SELECT job.status, job.failure_code, novel.status::text, novel.parse_error \
-         FROM novel_import_jobs AS job JOIN novels AS novel ON novel.id = job.novel_id \
-         WHERE novel.id = $1",
-    )
-    .bind(novel.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(state, unchanged);
-
-    // The retry endpoint surfaces the guidance without any provider call.
-    let handler = blocking_import_handler(&pool, None);
-    assert_eq!(
-        handler
-            .retry_import(user_id, novel.id)
+        assert!(contender.claim_import(id, user_id).await.unwrap().is_none());
+        let terminal = read_state(id).await;
+        assert_eq!(terminal.job_status, "failed");
+        assert_eq!(terminal.stage, "chapters");
+        assert_eq!(terminal.attempt, MAX_IMPORT_ATTEMPTS);
+        assert_eq!(terminal.lease_expires_at, None);
+        assert_eq!(terminal.failure_code.as_deref(), Some("budget_exhausted"));
+        assert_eq!(terminal.novel_status, "error");
+        assert_eq!(
+            terminal.parse_error.as_deref(),
+            Some(IMPORT_BUDGET_EXHAUSTED_MESSAGE)
+        );
+        assert!(!repo
+            .recoverable_imports(100)
             .await
-            .unwrap_err()
-            .to_string(),
-        IMPORT_BUDGET_EXHAUSTED_MESSAGE
-    );
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.novel_id == id));
+        assert!(contender.claim_import(id, user_id).await.unwrap().is_none());
+        assert_eq!(read_state(id).await, terminal);
+        assert_eq!(
+            blocking_import_handler(&pool, None)
+                .retry_import(user_id, id)
+                .await
+                .unwrap_err()
+                .to_string(),
+            IMPORT_BUDGET_EXHAUSTED_MESSAGE
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
