@@ -334,10 +334,14 @@ runtime outcome exists.
    following details add to those owners:
 
    - An installation whose release tooling predates a barrier first needs a
-     control-only release with the new script. That release keeps each barrier
-     that the active release already contains. It omits each barrier that is
-     not yet applied. For example, a post-0024 installation that adopts 0025
-     keeps 0021/0024 and omits only 0025. The migration release follows.
+     control-only release with the new script. Its target keeps each barrier
+     that the active release contains. It omits each barrier that the active
+     release does not contain. A migration run applies every migration file in
+     the target, so a later barrier that the target includes is applied during
+     the control-only deployment. For example, a post-0024 installation that
+     adopts 0025 keeps 0021 and 0024 in the control-only target. That target
+     omits 0025 and every later barrier that the installation has not applied.
+     The migration release follows.
    - On the supported managed Docker path, a post-0024 database must not run a
      pre-0024 Agent or Novel release. A post-0025 database must not run a
      pre-0025 Agent release. Crossing those barriers requires a separately
@@ -347,16 +351,21 @@ runtime outcome exists.
    - Normal restore and healthy rollback delete an unmarked candidate before
      they write the exact marker. They use the same durable finalization
      barrier. New rollback reuses the schema-transition promotion protocol.
-   - A restore that finds the `schema-transition.pending` marker rolls that
-     exact release forward. That restore rejects a different staged candidate
-     and accepts a missing candidate file. It promotes the release only after
-     migration replay and the health and readiness checks succeed.
+   - A restore that finds the `schema-transition.pending` marker deploys only
+     that exact release and does not fall back to the current release. That
+     restore rejects a
+     different staged candidate, and a missing candidate file does not make it
+     fail. It promotes the release only after migration replay and the health
+     and readiness checks succeed.
    - The legacy `rollback.pending` marker is compatibility recovery only. When
-     `adopt`, `upgrade`, `restore`, or `rollback` acquires the release lock and
-     finds that marker, it validates the saved current and previous manifests.
+     `adopt`, `upgrade`, `restore`, or `rollback` finishes its lock-acquisition
+     checks and finds that marker, it validates the saved current and previous
+     manifests.
      If both are valid, it installs them before any other release step.
-   - Upgrade recovery keeps the former current as previous. Initial adoption
-     rejects an impossible previous release.
+   - When a marked restore promotes an interrupted upgrade target, the former
+     current becomes previous. When the target is already current, the
+     existing previous stays. Initial adoption rejects an impossible previous
+     release.
    - Any separately approved compatibility procedure must preserve existing
      nullable-embedding facts. It must not treat legacy generated-prose rows as
      authoritative structured facts.

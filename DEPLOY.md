@@ -498,27 +498,39 @@ UUID v4 `Idempotency-Key` 后，输入脚本
 `426 client_upgrade_required`，不会以请求体中的过期章节启动 LLM。新 Agent 只在
 同一事务写入一对消息并完成 turn；`done` 是数据库提交确认。
 
-如果存在遗留的 `rollback.pending` 标记，`upgrade` 获得发布锁时会先完成该恢复，这一步
-可能替换 current 和 previous。此后到提升（promotion）开始之前，升级失败不会改变 current 和
-previous。提升先替换 previous，再替换 current，因此提升期间的中断可能只更新了
-previous，也可能两者都已提升。运行 `restore`：
+`upgrade` 获得发布锁并通过其中的 Diagnostic 预算检查后，如果存在遗留的
+`rollback.pending` 标记，会先尝试该恢复：两个保存的 manifest 都有效时，恢复替换 current 和 previous，`upgrade` 随后继续；任一
+manifest 缺失或无效时，`upgrade` 在验证时停止。没有遗留标记或遗留恢复成功后，到提升
+（promotion）开始之前，升级失败不会改变 current 和 previous。提升先替换 previous，
+再替换 current，因此提升期间的中断可能只更新了 previous，也可能两者都已提升。运行
+`restore`：
 
 ```bash
 ./infra/docker/release.sh restore
 ```
 
-`restore` 按 `.release/schema-transition.pending` 标记是否存在选择分支：
+设置了 Diagnostic 预算（环境或 `.env` 中的 `LLM_DIAGNOSTIC_BUDGET_ID` 或
+`LLM_DIAGNOSTIC_BUDGET_LIMITS`）时，`restore` 在获得发布锁之前退出，不选择分支；预算
+配置有效时，错误是 `diagnostic budget cannot restore and resume`。否则，`restore` 获得
+发布锁并完成任何遗留恢复后，按 `.release/schema-transition.pending` 标记是否存在选择
+分支：
 
-- 标记不存在：`restore` 删除未标记的 candidate，然后部署 current。
-- 标记存在：`restore` 不回到 current，而是把标记中的 exact release 向前推进。它
-  拒绝与标记不一致的 candidate，接受缺失的 candidate 文件，重放迁移并通过
-  `/health` 和 `/ready` 检查后才提升。如果该 release 尚未成为 current，恢复把升级前
-  的 current 保存为 previous；如果它已经是 current，恢复保留现有的 previous。
+- 标记不存在：`restore` 验证 current 并取得其提交，删除未标记的 candidate，然后部署
+  current。
+- 标记存在：`restore` 只部署标记中的 exact release，不会退回到 current。它拒绝与标记不
+  一致的 candidate，缺失的 candidate 文件不会使它失败，并且只在重放迁移并通过
+  `/health` 和 `/ready` 检查后才提升。如果该 release 尚未成为 current，恢复在提升时
+  把升级前的 current 保存为 previous；如果它已经是 current，恢复不再提升，保留现有
+  的 previous。
 
 `upgrade` 写入标记后，只有 `sync` 成功返回才开始迁移。如果中断发生在标记 rename
-之后、`sync` 返回之前，标记可能已经可见；此时迁移尚未开始，`restore` 仍会把标记中的
-release 向前推进。标记存在时，`upgrade` 和 `rollback` 都不部署任何 release，并提示
-使用 `restore`。`rollback` 先验证 current；current 无效时，它报告该错误。
+之后、`sync` 返回之前，标记可能已经可见；此时迁移尚未开始，但 `restore` 到达分支选择
+时仍走“标记存在”的分支。
+
+`upgrade` 依次检查参数和 candidate 文件、获得发布锁、检查标记守卫，然后才验证
+manifest。`rollback` 依次检查 SHA 参数、获得发布锁、验证 current，然后才检查标记守卫。
+到达标记守卫时如果标记存在，两条命令都在部署任何 release 之前停止，并提示使用
+`restore`。
 
 成功上线后若需回滚，数据库 migration 保持前向兼容且不执行 down migration；脚本
 部署 previous，通过 readiness 后再交换 current/previous：
