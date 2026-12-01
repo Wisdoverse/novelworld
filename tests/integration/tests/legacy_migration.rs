@@ -3906,6 +3906,7 @@ async fn world_source_progression_migration_replays_without_rewriting_origin_or_
 
 mod zero_cost_diagnostic {
     use super::*;
+    use std::{collections::BTreeSet, fs, path::Path};
     use user_service::{
         domain::{
             entities::diagnostic_budget::{
@@ -4193,6 +4194,116 @@ mod zero_cost_diagnostic {
         }
     }
 
+    fn compiled_profiles() -> Vec<Profile> {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/llm-budget");
+        let mut paths: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("diagnostic-v") && name.ends_with(".json"))
+            })
+            .collect();
+        assert!(!paths.is_empty(), "No Diagnostic profile manifests found");
+        paths.sort();
+        let mut names = BTreeSet::new();
+        paths
+            .iter()
+            .map(|path| {
+                let manifest: Profile = serde_json::from_slice(&fs::read(path).unwrap())
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                let name = &manifest.profile;
+                assert!(names.insert(name.clone()), "Duplicate profile {name}");
+                let compiled = Profile::compiled_named(name)
+                    .unwrap_or_else(|error| panic!("Cannot load compiled profile {name}: {error}"));
+                assert_eq!(&compiled.profile, name);
+                assert_eq!(compiled.operations, manifest.operations, "{name}");
+                assert!(
+                    !compiled.operations.is_empty(),
+                    "{name} defines no operations"
+                );
+                compiled
+            })
+            .collect()
+    }
+
+    async fn assert_quote_receipts_fit(pool: &sqlx::PgPool, lineage: &str, profiles: &[Profile]) {
+        // The receipt ordinal is unique per budget and capped at 2,000.
+        const CHUNK_SIZE: u32 = 2_000;
+        let repo = PgDiagnosticBudgetRepository::new(pool.clone());
+        for profile in profiles {
+            let budget = registration(&profile.profile, None);
+            repo.provision(&budget).await.unwrap_or_else(|error| {
+                panic!(
+                    "{lineage} cannot provision profile {}: {error}",
+                    profile.profile
+                )
+            });
+            for (operation, &ceiling) in &profile.operations {
+                let context = format!(
+                    "{lineage} profile {} operation {operation}",
+                    profile.profile
+                );
+                let first = if operation == "embedding" {
+                    assert_eq!(ceiling, 0, "{context}");
+                    0
+                } else {
+                    assert!(ceiling > 0, "{context} has no positive output limit");
+                    1
+                };
+                for start in (first..=ceiling).step_by(CHUNK_SIZE as usize) {
+                    let end = start.saturating_add(CHUNK_SIZE - 1).min(ceiling);
+                    let mut limits = Vec::new();
+                    let mut tokens = Vec::new();
+                    let mut costs = Vec::new();
+                    for limit in start..=end {
+                        let quote = profile.quote(operation, limit).unwrap_or_else(|error| {
+                            panic!("{context} output_limit={limit}: {error}")
+                        });
+                        assert_eq!(quote.attempts, 1, "{context} output_limit={limit}");
+                        let (Ok(limit_sql), Ok(tokens_sql), Ok(cost_sql)) = (
+                            i32::try_from(limit),
+                            i64::try_from(quote.tokens),
+                            i64::try_from(quote.cost_micro_cny),
+                        ) else {
+                            panic!("{context} output_limit={limit} exceeds SQL types: {quote:?}");
+                        };
+                        limits.push(limit_sql);
+                        tokens.push(tokens_sql);
+                        costs.push(cost_sql);
+                    }
+                    let mut tx = pool.begin().await.unwrap();
+                    let inserted = sqlx::query(
+                        "INSERT INTO public.diagnostic_llm_attempts \
+                         (budget_id, attempt_id, ordinal, operation, output_limit, \
+                          reservation_tokens, reservation_cost_micro_cny) \
+                         SELECT $1, pg_catalog.gen_random_uuid(), ordinal, $2, output_limit, \
+                                tokens, cost \
+                         FROM UNNEST($3::integer[], $4::bigint[], $5::bigint[]) WITH ORDINALITY \
+                              AS quote(output_limit, tokens, cost, ordinal)",
+                    )
+                    .bind(budget.budget_id)
+                    .bind(operation)
+                    .bind(limits)
+                    .bind(tokens)
+                    .bind(costs)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("{context} output limits {start}..={end}: {error:?}")
+                    });
+                    assert_eq!(
+                        inserted.rows_affected(),
+                        u64::from(end - start + 1),
+                        "{context}"
+                    );
+                    tx.rollback().await.unwrap();
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn zero_cost_reservations_work_on_fresh_and_upgraded_schemas_and_replay() {
         let admin = PgPoolOptions::new()
@@ -4285,6 +4396,10 @@ mod zero_cost_diagnostic {
         ledgers.extend(assert_zero_cost_contract(&upgraded).await);
         assert_replay_preserves_ledger(&upgraded, &ledgers).await;
         assert!(repo.read(&ledgers[0].0).await.unwrap().sealed);
+
+        let profiles = compiled_profiles();
+        assert_quote_receipts_fit(&fresh, "fresh", &profiles).await;
+        assert_quote_receipts_fit(&upgraded, "pre-0037 upgrade", &profiles).await;
 
         fresh.close().await;
         upgraded.close().await;

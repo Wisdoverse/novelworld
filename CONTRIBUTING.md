@@ -258,6 +258,22 @@ It tests retries, timeout handling, restart deduplication and resolved notificat
 It removes only its project resources and makes no real receiver or provider call.
 It does not qualify operator receipt, paging or journey SLOs.
 
+To run the Diagnostic budget properties, start and migrate the disposable
+PostgreSQL database shown in the integration test instructions below. Run the three test groups.
+
+```bash
+cargo test --locked -p integration-tests --test diagnostic_budget
+cargo test --locked -p integration-tests --test legacy_migration zero_cost_diagnostic
+cargo test --locked -p llm-client diagnostic_transport_tests
+```
+
+The owner test counts one attempt per receipt. It adds the full quote for
+each open receipt and actual usage for each settled receipt. It checks these
+totals after each operation in a bounded set of histories. The migration
+test inserts every compiled quote into fresh and upgraded receipt tables.
+The transport tests count requests at local HTTP endpoints. Chat and embedding
+require a JSON object for the grant, its binding and its reservation amount.
+
 Changes to diagnostic LLM dispatch, its owner ledger, or lifecycle fixture also
 run the offline budget boundary gate on Linux with Docker and OpenSSL:
 

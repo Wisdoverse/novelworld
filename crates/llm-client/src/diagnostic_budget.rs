@@ -1,10 +1,12 @@
 use crate::{ChatRequest, EmbeddingResponse, TraceContextExt, Usage};
 use futures::StreamExt;
-use serde::de::DeserializeOwned;
+use serde::de::{value::MapAccessDeserializer, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    fmt,
+    marker::PhantomData,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -50,6 +52,29 @@ fn deserialize_uuid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Uuid, 
     canonical_uuid(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
 }
 
+// Serde's derived struct decoder also accepts positional arrays unless the decoder requires a map.
+fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(PhantomData))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -84,12 +109,20 @@ pub struct ReserveRequest {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReservationResponse {
+    #[serde(deserialize_with = "deserialize_object")]
     pub binding: Binding,
     #[serde(deserialize_with = "deserialize_uuid")]
     pub attempt_id: Uuid,
     pub ordinal: u64,
+    #[serde(deserialize_with = "deserialize_object")]
     pub reservation: Amount,
 }
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct ReservationAcknowledgement(
+    #[serde(deserialize_with = "deserialize_object")] ReservationResponse,
+);
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -403,43 +436,23 @@ impl BudgetClient {
         deadline: Instant,
     ) -> Result<Grant, BudgetControlError> {
         let quote = validate_dispatch_for_profile(self.profile, provider, origin, request, wire)?;
-        let attempt_id = Uuid::new_v4();
-        let output_limit = request
-            .effective_max_output_tokens()
-            .ok_or(BudgetControlError)?;
-        let response: ReservationResponse = self
-            .post(
-                "reserve",
-                &ReserveRequest {
-                    binding: self.binding.clone(),
-                    attempt_id,
-                    provider: provider.into(),
-                    model: request.model.clone(),
-                    origin: self.profile.origin.clone(),
-                    operation: request.operation.to_str().into(),
-                    output_limit,
-                },
-                deadline,
-            )
-            .await?;
-        if response.binding != self.binding
-            || response.attempt_id != attempt_id
-            || response.ordinal == 0
-            || response.ordinal > self.profile.max_limits.attempts
-            || response.reservation != quote
-        {
-            return Err(BudgetControlError);
-        }
-        // Lost/late acknowledgements never grant a new deadline; the committed reserve stays charged.
-        if Instant::now() >= deadline {
-            return Err(BudgetControlError);
-        }
-        Ok(Grant {
-            attempt_id,
-            output_limit,
-            model: self.profile.model.clone(),
-            input_token_ceiling: self.profile.input_token_ceiling,
-        })
+        self.request_grant(
+            ReserveRequest {
+                binding: self.binding.clone(),
+                attempt_id: Uuid::new_v4(),
+                provider: provider.into(),
+                model: request.model.clone(),
+                origin: self.profile.origin.clone(),
+                operation: request.operation.to_str().into(),
+                output_limit: request
+                    .effective_max_output_tokens()
+                    .ok_or(BudgetControlError)?,
+            },
+            quote,
+            self.profile.input_token_ceiling,
+            deadline,
+        )
+        .await
     }
 
     pub(crate) async fn reserve_embedding(
@@ -493,35 +506,47 @@ impl BudgetClient {
                 .checked_mul(input_micro_cny)
                 .ok_or(BudgetControlError)?,
         };
-        let attempt_id = Uuid::new_v4();
-        let response: ReservationResponse = self
-            .post(
-                "reserve",
-                &ReserveRequest {
-                    binding: self.binding.clone(),
-                    attempt_id,
-                    provider: provider.into(),
-                    model: model.into(),
-                    origin: expected_origin.into(),
-                    operation: "embedding".into(),
-                    output_limit: 0,
-                },
-                deadline,
-            )
-            .await?;
-        if response.binding != self.binding
-            || response.attempt_id != attempt_id
+        self.request_grant(
+            ReserveRequest {
+                binding: self.binding.clone(),
+                attempt_id: Uuid::new_v4(),
+                provider: provider.into(),
+                model: model.into(),
+                origin: expected_origin.into(),
+                operation: "embedding".into(),
+                output_limit: 0,
+            },
+            quote,
+            input_token_ceiling,
+            deadline,
+        )
+        .await
+    }
+
+    async fn request_grant(
+        &self,
+        request: ReserveRequest,
+        quote: Amount,
+        input_token_ceiling: u64,
+        deadline: Instant,
+    ) -> Result<Grant, BudgetControlError> {
+        let ReservationAcknowledgement(response) = self.post("reserve", &request, deadline).await?;
+        if response.binding != request.binding
+            || response.attempt_id != request.attempt_id
             || response.ordinal == 0
             || response.ordinal > self.profile.max_limits.attempts
             || response.reservation != quote
-            || Instant::now() >= deadline
         {
             return Err(BudgetControlError);
         }
+        // A late acknowledgement never extends the original deadline.
+        if Instant::now() >= deadline {
+            return Err(BudgetControlError);
+        }
         Ok(Grant {
-            attempt_id,
-            output_limit: 0,
-            model: model.into(),
+            attempt_id: request.attempt_id,
+            output_limit: request.output_limit,
+            model: request.model,
             input_token_ceiling,
         })
     }
