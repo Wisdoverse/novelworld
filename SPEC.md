@@ -2011,9 +2011,10 @@ completed or failed rows, and convert every legacy null-revision
 has an exact 32-byte revision. Replaying each migration MUST preserve rows
 already in a valid post-contract state.
 
-Upgrade, rollback, adoption of an existing installation, and restore use the
-managed deployment path that replaces running services (`deploy_manifest` in
-`infra/docker/release.sh`), except for the qualification cold paths below.
+When upgrade, rollback, adoption of an existing installation, or restore
+reaches deployment, it uses the managed deployment path that replaces running
+services (`deploy_manifest` in `infra/docker/release.sh`), except for the
+qualification cold paths below.
 That path MUST stop the Narrative Service world-turn producer before it
 exposes candidate client assets. It MUST then stop the Novel Service persona
 reader and the Agent Service context/memory consumer before Compose runs the
@@ -2030,13 +2031,16 @@ backfill and activation of the consumer quarantine share one release boundary.
 
 Isolated qualification cold adoption uses a separate initial deployment. It
 requires `CACHE_MODE=postgres` and an empty Compose project. It starts
-PostgreSQL, runs the migrations, and only then starts the applications. A
-marked restore that has no current release reuses that initial deployment in
-qualification scope, without the empty-project check. That restore can replay
-the migrations while applications from the interrupted adoption are still
-running. The script does not check or stop them first. That restore also has
-no `sync` step of its own for a marker that it finds before migration, so it
-does not guarantee the marker-sync requirement below. Issue
+PostgreSQL, runs the migrations, and only then starts the applications. In a
+qualification run without a Diagnostic budget, a marked restore that has no
+current release reuses that initial deployment when it reaches deployment,
+without the empty-project check. With a Diagnostic budget, `restore` exits
+before it takes the release lock and does not reach that deployment. When the
+restore reaches the initial deployment, it can replay the migrations while
+applications from the interrupted adoption are still running. The script does
+not check or stop them first. That restore also has no `sync` step of its own
+for a marker that it finds before migration, so it does not guarantee the
+marker-sync requirement below. Issue
 [#732](https://github.com/Wisdoverse/novelworld/issues/732) owns both gaps.
 
 An installation whose active release script predates this drain/barrier logic
