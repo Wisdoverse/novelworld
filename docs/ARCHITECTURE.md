@@ -376,6 +376,28 @@ in PostgreSQL as `pending`, attempt zero, with no lease until a worker claims
 them. The existing recovery loop starts pending jobs when capacity returns.
 Import POST responses report `accepted`; list/status reads own current progress.
 
+The import dispatch preflight counts character and Canon scans using their
+shared chunk traversals. It borrows chapter text and keeps only per-chapter
+split metadata. Character extraction and Canon each build owned source
+chunks at their existing point of use. Canon keeps its per-chapter chunk
+indices, final flag, and source bytes for checkpoint identity.
+
+The provider-free [scan planning comparison](https://github.com/Wisdoverse/novelworld/issues/746)
+uses the original preflight at `fab2be114d94` and the counting preflight in
+one optimized build. It reuses the 120-chapter [multilingual fixture](https://github.com/Wisdoverse/novelworld/issues/740)
+and a 6 MiB ASCII chapter. Each input runs in 12 alternating blocks of 20
+calls per implementation. Input creation, parsing, and provider work are
+outside the measurement.
+
+| Input | Result in both versions | Cumulative requested bytes per preflight, original → counting | Median thread CPU ms, original → counting | Median elapsed ms, original → counting |
+|---|---|---:|---:|---:|
+| 1,904,800-byte multilingual fixture | Accepted at 274 dispatches | 3,872,160 → 18,784 | 3.379 → 0.017 | 64.145 → 0.018 |
+| 6,291,456-byte ASCII chapter | Rejected at 694 dispatches | 12,782,740 → 32,660 | 19.777 → 7.040 | 476.753 → 179.523 |
+
+Requested bytes count allocation and reallocation requests. The elapsed
+samples varied with host contention. These results cover local import
+preflight. Provider behavior and import-to-Ready latency have separate evidence.
+
 The browser accepts a selection of 50 files and sends sequential requests of at
 most five files and 40 MiB. Each request commits atomically; the full selection
 is not one transaction. Confirmed files leave the retry list. Network failures,

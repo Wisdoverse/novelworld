@@ -289,34 +289,48 @@ impl ScanChunk {
     }
 }
 
+pub fn count_scan_chunks(chapters: &[Chapter]) -> usize {
+    let mut count = 0;
+    visit_scan_parts(chapters, |starts_chunk, _, _| {
+        count += usize::from(starts_chunk);
+    });
+    count
+}
+
 pub fn build_scan_plan(chapters: &[Chapter]) -> Vec<ScanChunk> {
     let mut chunks = Vec::new();
-    let mut current = Vec::new();
-    let mut current_len = 0;
-
-    for chapter in chapters {
-        let header = format!("Chapter {}:\n", chapter.chapter_number);
-        let part_bytes = SCAN_CHUNK_BYTES.saturating_sub(header.len());
-        for part in split_at_utf8_boundaries(&chapter.content, part_bytes) {
-            let part_len = header.len() + part.len();
-            if !current.is_empty() && current_len + part_len + 2 > SCAN_CHUNK_BYTES {
-                chunks.push(ScanChunk {
-                    parts: std::mem::take(&mut current),
-                });
-                current_len = 0;
-            }
-            current_len += part_len + if current.is_empty() { 0 } else { 2 };
-            current.push(ScanPart {
-                chapter_number: chapter.chapter_number,
-                content: part.to_owned(),
+    visit_scan_parts(chapters, |starts_chunk, chapter_number, content| {
+        if starts_chunk {
+            chunks.push(ScanChunk { parts: Vec::new() });
+        }
+        chunks
+            .last_mut()
+            .expect("chunk starts before its parts")
+            .parts
+            .push(ScanPart {
+                chapter_number,
+                content: content.to_owned(),
             });
+    });
+    chunks
+}
+
+fn visit_scan_parts(chapters: &[Chapter], mut visit: impl FnMut(bool, i32, &str)) {
+    let mut chunk_bytes = 0;
+    for chapter in chapters {
+        let header_bytes = format!("Chapter {}:\n", chapter.chapter_number).len();
+        let part_bytes = SCAN_CHUNK_BYTES.saturating_sub(header_bytes);
+        for part in split_at_utf8_boundaries(&chapter.content, part_bytes) {
+            let part_len = header_bytes + part.len();
+            let starts_chunk = chunk_bytes == 0 || chunk_bytes + part_len + 2 > SCAN_CHUNK_BYTES;
+            chunk_bytes = if starts_chunk {
+                part_len
+            } else {
+                chunk_bytes + part_len + 2
+            };
+            visit(starts_chunk, chapter.chapter_number, part);
         }
     }
-    if !current.is_empty() {
-        chunks.push(ScanChunk { parts: current });
-    }
-
-    chunks
 }
 
 fn split_at_utf8_boundaries(text: &str, max_bytes: usize) -> Vec<&str> {
@@ -1081,6 +1095,56 @@ mod tests {
 
     fn chapter(number: i32, content: &str) -> Chapter {
         Chapter::new(Uuid::new_v4(), number, None, content.into())
+    }
+
+    #[test]
+    fn scan_count_and_render_preserve_headers_separators_and_utf8_overlap() {
+        assert_eq!(count_scan_chunks(&[]), 0);
+        for number in [1, 10, 100, i32::MIN] {
+            let header = format!("Chapter {number}:\n");
+            let second_header = "Chapter 1001:\n";
+            for symbol in ['a', 'é', '界', '🙂'] {
+                let width = symbol.len_utf8();
+                let text = symbol.to_string();
+                let first_bytes = (24_000 - header.len()) / width * width;
+                let source = text.repeat(first_bytes / width + 10);
+                let overlap_start = (first_bytes - 256).div_ceil(width) * width;
+                let chapters = [chapter(number, &source), chapter(1001, "")];
+                let expected = [
+                    format!("{header}{}", &source[..first_bytes]),
+                    format!("{header}{}\n\n{second_header}", &source[overlap_start..]),
+                ];
+                assert_eq!(count_scan_chunks(&chapters), expected.len());
+                assert_eq!(
+                    build_scan_plan(&chapters)
+                        .iter()
+                        .map(ScanChunk::render)
+                        .collect::<Vec<_>>(),
+                    expected,
+                );
+
+                // Leave exactly the separator and second header in the first chunk.
+                let first_bytes = 24_000 - header.len() - 2 - second_header.len();
+                for extra in [0, 1] {
+                    let source =
+                        text.repeat(first_bytes / width) + &"x".repeat(first_bytes % width + extra);
+                    let chapters = [chapter(number, &source), chapter(1001, "")];
+                    let expected = if extra == 0 {
+                        vec![format!("{header}{source}\n\n{second_header}")]
+                    } else {
+                        vec![format!("{header}{source}"), second_header.into()]
+                    };
+                    assert_eq!(count_scan_chunks(&chapters), expected.len());
+                    assert_eq!(
+                        build_scan_plan(&chapters)
+                            .iter()
+                            .map(ScanChunk::render)
+                            .collect::<Vec<_>>(),
+                        expected,
+                    );
+                }
+            }
+        }
     }
 
     #[test]
