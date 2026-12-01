@@ -198,6 +198,13 @@ async fn count_import_write_statements() -> Result<()> {
     let replacement = statement_counts(&pool, "replacement").await?;
     let replaced = committed_rows(&pool, novel_id).await?;
 
+    delete_novel(&pool, imports[0].0.id).await?;
+    delete_novel(&pool, novel_id).await?;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await?;
+
     for (caller, counts, rows) in [
         ("acceptance", acceptance, accepted),
         ("replacement", replacement, replaced),
@@ -226,12 +233,6 @@ async fn count_import_write_statements() -> Result<()> {
             "{caller} writer DML exceeds {MAX_WRITER_STATEMENTS} statements"
         );
     }
-    delete_novel(&pool, imports[0].0.id).await?;
-    delete_novel(&pool, novel_id).await?;
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await?;
     Ok(())
 }
 
