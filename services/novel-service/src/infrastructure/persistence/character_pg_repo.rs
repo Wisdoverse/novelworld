@@ -26,8 +26,6 @@ struct CharacterRow {
     avatar_url: Option<String>,
     avatar_status: String,
     first_appearance_chapter: Option<i32>,
-    #[allow(dead_code)]
-    traits: serde_json::Value,
     created_at: Option<DateTime<Utc>>,
     updated_at: Option<DateTime<Utc>>,
 }
@@ -193,7 +191,6 @@ impl CharacterRepository for CharacterPgRepository {
                 avatar_url,
                 avatar_status::text AS avatar_status,
                 first_appearance_chapter,
-                traits,
                 created_at, updated_at
             FROM characters
             WHERE novel_id = $1
@@ -218,7 +215,6 @@ impl CharacterRepository for CharacterPgRepository {
                 avatar_url,
                 avatar_status::text AS avatar_status,
                 first_appearance_chapter,
-                traits,
                 created_at, updated_at
             FROM characters
             WHERE id = $1

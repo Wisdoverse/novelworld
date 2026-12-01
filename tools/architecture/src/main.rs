@@ -4,7 +4,7 @@ mod sql;
 use anyhow::{bail, Context, Result};
 use rust_source::{Diagnostic, RuntimeSpec};
 use serde::Deserialize;
-use sql::{AccessKind, ForeignKey};
+use sql::ForeignKey;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs;
@@ -1212,11 +1212,6 @@ fn schema_diagnostic(code: &'static str, message: String) -> Diagnostic {
         line: 1,
         message,
     }
-}
-
-#[allow(dead_code)]
-fn _assert_access_kind_is_exhaustive(kind: AccessKind) -> &'static str {
-    kind.as_str()
 }
 
 #[cfg(test)]
