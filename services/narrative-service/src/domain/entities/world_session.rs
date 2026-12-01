@@ -2050,7 +2050,7 @@ mod tests {
                         let item = format!("item-{index}");
                         let mut raw = serde_json::json!({
                             "schema_version": 1,
-                            "rendered_narrative": "You investigate the gate.",
+                            "rendered_narrative": "你在城门寻找线索。",
                             "events": [{"summary": "The reader searches the gate.", "actor_character_ids": [], "location_id": "gate"}]
                         });
                         match command {

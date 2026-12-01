@@ -412,6 +412,13 @@ mod tests {
         assert_eq!(second.entry_context, before.entry_context);
         assert_eq!(second.canonical_events[0], first.canonical_events[0]);
         assert_eq!(state.source_chapter_high_water().unwrap(), Some(3));
+
+        state.state["open_world"]["source_context"]["threads"][0]["name"] =
+            serde_json::json!("Changed origin");
+        assert!(
+            matches!(state.open_world(), Err(WorldStateError::InvalidWorldSession(reason))
+            if reason.contains("rewrites its sealed origin"))
+        );
     }
 
     #[test]
