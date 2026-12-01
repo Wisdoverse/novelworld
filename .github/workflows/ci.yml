@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      world_turn_timing:
+        description: Run the synthetic first-turn timing study
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       full:
@@ -697,6 +702,24 @@ jobs:
         with:
           name: single-node-v1-${{ github.sha }}
           path: capacity-report.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure the synthetic first world turn
+        if: github.event_name == 'workflow_dispatch' && inputs.world_turn_timing
+        timeout-minutes: 30
+        env:
+          RATE_LIMIT_RPS: 500
+        run: |
+          git diff --exit-code 9ef74fbabfab7221cec908ac2655cb87fc6ec99e -- Cargo.toml Cargo.lock crates gateway services
+          docker compose -f docker-compose.yml -f docker-compose.e2e.yml --profile redis down -v
+          docker compose -f docker-compose.yml -f docker-compose.e2e.yml -f docker-compose.world-timing.yml --profile redis up -d --no-build --wait --wait-timeout 180
+          python3 tools/capacity/world_timing.py --report world-turn-timing.json
+      - name: Upload synthetic world turn timing
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.world_turn_timing
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: synthetic-world-turn-timing-${{ github.sha }}
+          path: world-turn-timing.json
           if-no-files-found: warn
           retention-days: 14
       - name: Show logs on failure

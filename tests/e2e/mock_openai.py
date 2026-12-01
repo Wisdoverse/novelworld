@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import json
+import os
+import uuid
+from http.client import HTTPConnection
 import sys
 import threading
 import time
@@ -14,6 +17,19 @@ FAILURES_REMAINING = {"canon": 1, "narrative_transition": 3, "world_turn": 0}
 CALLS = {}
 ACTIVE = {}
 PEAK = {}
+WORLD_TIMING = os.getenv("NW_WORLD_TIMING") == "1"
+WORLD_TIMING_EVENTS = []
+WORLD_TIMING_ENABLED = False
+
+
+def record_world_timing(kind, novel_id, start, status, source_chapter=None):
+    if not WORLD_TIMING_ENABLED:
+        return
+    end = time.monotonic_ns()
+    with CONTROL_LOCK:
+        if len(WORLD_TIMING_EVENTS) >= 512:
+            return
+        WORLD_TIMING_EVENTS.append([kind, str(uuid.UUID(novel_id)), start, end, status, source_chapter])
 EVENT_SELECTION_PREFIX = (
     "You group canonical events from an already source-validated whole-novel candidate list."
 )
@@ -129,11 +145,41 @@ def reset_control(request):
         CALLS.clear()
         ACTIVE.clear()
         PEAK.clear()
+        WORLD_TIMING_EVENTS.clear()
     return control_snapshot()
 
 
 class Handler(BaseHTTPRequestHandler):
+    def proxy_novel(self):
+        started = time.monotonic_ns()
+        connection = HTTPConnection("novel-service", 8002, timeout=10)
+        try:
+            headers = {key: value for key, value in self.headers.items()
+                       if key.lower() not in ("host", "connection", "accept-encoding")}
+            length = int(self.headers.get("Content-Length", "0"))
+            connection.request(self.command, self.path, body=self.rfile.read(length) if length else None, headers=headers)
+            response = connection.getresponse()
+            body = response.read()
+            if self.path.startswith("/progress/"):
+                novel_id = self.path.split("/")[2].split("?")[0]
+                record_world_timing("progress", novel_id, started, response.status)
+            self.send_response(response.status)
+            self.send_header("Content-Type", response.getheader("Content-Type", "application/json"))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        finally:
+            connection.close()
+
     def do_GET(self):
+        if WORLD_TIMING and self.path == "/__control__/world-timing":
+            with CONTROL_LOCK:
+                events = WORLD_TIMING_EVENTS.copy()
+            return self.json_response({"events": events})
+        if WORLD_TIMING and (self.path == "/ready" or self.path.startswith(
+            ("/progress/", "/novels/", "/internal/novels/", "/chapters/")
+        )):
+            return self.proxy_novel()
         if self.path == "/health":
             return self.json_response({"status": "ok"})
         if self.path == "/__control__/stats":
@@ -141,23 +187,35 @@ class Handler(BaseHTTPRequestHandler):
         return self.json_response({"error": "not found"}, 404)
 
     def do_POST(self):
+        if WORLD_TIMING and self.path.startswith("/internal/novels/"):
+            return self.proxy_novel()
         length = int(self.headers.get("Content-Length", "0"))
         request = json.loads(self.rfile.read(length) or b"{}")
 
         if self.path == "/__control__/reset":
             try:
-                return self.json_response(reset_control(request))
+                global WORLD_TIMING_ENABLED
+                timing = request.pop("world_timing", False) if WORLD_TIMING else False
+                result = reset_control(request)
+                WORLD_TIMING_ENABLED = timing is True
+                return self.json_response(result)
             except (RuntimeError, ValueError) as error:
                 return self.json_response({"error": str(error)}, 409)
 
         prompt = "\n".join(message.get("content", "") for message in request.get("messages", []))
         operation = operation_for(self.path, request, prompt)
         delay_ms = start_operation(operation)
+        started = time.monotonic_ns()
         try:
             if delay_ms:
                 time.sleep(delay_ms / 1000)
             return self.provider_response(request, prompt)
         finally:
+            if WORLD_TIMING_ENABLED and operation == "world_turn":
+                player = json.loads(prompt.split("\nPLAYER: ", 1)[1].split("\nACTION:", 1)[0])
+                session = json.loads(prompt.split("\nWORLD_SESSION: ", 1)[1].split("\nWORLD_STATE:", 1)[0])
+                record_world_timing("provider", player["novel_id"], started, 200,
+                                    session["entry_context"]["unlocked_through_chapter"])
             finish_operation(operation)
 
     def provider_response(self, request, prompt):

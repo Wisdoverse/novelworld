@@ -1,0 +1,7 @@
+services:
+  llm-stub:
+    environment:
+      NW_WORLD_TIMING: "1"
+  narrative-service:
+    environment:
+      NOVEL_SERVICE_URL: http://llm-stub:18080
