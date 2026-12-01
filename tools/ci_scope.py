@@ -27,6 +27,8 @@ def select_scopes(paths):
             selected.update(("backend", "integration", "desktop", "runtime"))
         elif path.startswith(("gateway/", "services/", "crates/", "tests/integration/")):
             selected.update(("backend", "integration", "runtime"))
+        elif path.startswith("tools/model-check/"):
+            selected.add("backend")
         elif path.startswith("tools/desktop/"):
             selected.add("desktop")
         elif path.startswith(("tools/h1-eval/", "tools/h3-eval/", "tools/architecture/", "tools/llm-budget/", "tools/capacity/", "tests/e2e/")):
