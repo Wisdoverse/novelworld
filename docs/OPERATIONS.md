@@ -471,6 +471,12 @@ raw samples and protocol.
 The SQL profile measures journal access only. The capacity runner above measures
 the separate 100-turn HTTP objective, including application and request work.
 
+The single synthetic HTTP gate at `e7359b94` returned all 128 complete
+100-turn reads at concurrency 16, with an independently recomputed p95
+of 66.495 ms against the 750 ms objective.
+[Issue #750 evidence](https://github.com/Wisdoverse/novelworld/issues/750) ·
+[CI run 46738610153](https://github.com/Wisdoverse/novelworld/actions/runs/46738610153)
+
 ## Deferred to H5
 
 The `novelworld_durable_commit_acknowledgements_total` counter records
