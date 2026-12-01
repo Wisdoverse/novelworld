@@ -256,7 +256,8 @@ call to its successful return.
 
 The import writer now inserts chapters and lore chunks with bounded `UNNEST`
 statements. One statement holds at most 128 chapters or 512 chunks, and at most
-1 MiB of bound values. A larger chapter goes in a statement alone. A failed
+1 MiB of binary array payloads. The limit includes the 20-byte header of each
+array. One chapter that exceeds the limit goes in a statement alone. A failed
 statement rolls back the whole acceptance or replacement transaction. The
 writer does not retry a batch.
 
@@ -264,6 +265,8 @@ The same 400-chapter fixture has 4,001 chunks. On a disposable PostgreSQL 18.6
 instance, `pg_stat_statements` counted 13 writer statements per call. The
 per-row writer sent 4,801. A whole acceptance call sent 19 statements instead
 of 4,807, and a populated replacement sent 17 instead of 4,805.
+The statement gate requires observed calls in both insert classes and exactly
+400 inserted chapters and 4,001 inserted chunks before applying the 48-call cap.
 
 The latency comparison used 200 measured calls per revision and caller, in
 alternating blocks. Candidate p95 was 2.028 seconds for acceptance and 2.134

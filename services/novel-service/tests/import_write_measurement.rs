@@ -22,12 +22,21 @@ use uuid::Uuid;
 
 /// Writer statements for the 400-chapter fixture: 1% of the 4,801 per-row statements.
 const MAX_WRITER_STATEMENTS: i64 = 48;
-/// Statement prefixes after whitespace normalization. Both revisions use them.
-const WRITER_DML: [&str; 3] = [
-    "INSERT INTO chapters ",
-    "INSERT INTO chapter_chunks ",
-    "DELETE FROM chapter_chunks ",
-];
+#[derive(Default)]
+struct StatementCounts {
+    chapter_calls: i64,
+    chapter_rows: i64,
+    chunk_calls: i64,
+    chunk_rows: i64,
+    chunk_delete_calls: i64,
+    total_calls: i64,
+}
+
+impl StatementCounts {
+    fn writer_calls(&self) -> i64 {
+        self.chapter_calls + self.chunk_calls + self.chunk_delete_calls
+    }
+}
 
 /// The byte-heavy fixture from #690: 400 chapters, 4,191,643 bytes and 4,001 chunks.
 fn source() -> String {
@@ -127,10 +136,9 @@ async fn delete_novel(pool: &PgPool, novel_id: Uuid) -> Result<()> {
     Ok(())
 }
 
-/// Returns `(writer DML calls, all top-level calls)` since the last reset.
-async fn statement_counts(pool: &PgPool, caller: &str) -> Result<(i64, i64)> {
-    let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT calls, left(regexp_replace(query, '\\s+', ' ', 'g'), 90) \
+async fn statement_counts(pool: &PgPool, caller: &str) -> Result<StatementCounts> {
+    let rows: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT calls, rows, left(regexp_replace(query, '\\s+', ' ', 'g'), 90) \
          FROM pg_stat_statements \
          WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) \
            AND toplevel AND query NOT LIKE '%pg_stat_statements%' \
@@ -138,16 +146,20 @@ async fn statement_counts(pool: &PgPool, caller: &str) -> Result<(i64, i64)> {
     )
     .fetch_all(pool)
     .await?;
-    let mut counts = (0, 0);
-    for (calls, query) in &rows {
-        println!("caller={caller} calls={calls} query={query}");
-        if WRITER_DML
-            .iter()
-            .any(|prefix| query.trim_start().starts_with(prefix))
-        {
-            counts.0 += calls;
+    let mut counts = StatementCounts::default();
+    for (calls, rows, query) in rows {
+        println!("caller={caller} calls={calls} rows={rows} query={query}");
+        let query = query.trim_start();
+        if query.starts_with("INSERT INTO chapters ") {
+            counts.chapter_calls += calls;
+            counts.chapter_rows += rows;
+        } else if query.starts_with("INSERT INTO chapter_chunks ") {
+            counts.chunk_calls += calls;
+            counts.chunk_rows += rows;
+        } else if query.starts_with("DELETE FROM chapter_chunks ") {
+            counts.chunk_delete_calls += calls;
         }
-        counts.1 += calls;
+        counts.total_calls += calls;
     }
     Ok(counts)
 }
@@ -186,16 +198,33 @@ async fn count_import_write_statements() -> Result<()> {
     let replacement = statement_counts(&pool, "replacement").await?;
     let replaced = committed_rows(&pool, novel_id).await?;
 
-    for (caller, (writer, total), rows) in [
+    for (caller, counts, rows) in [
         ("acceptance", acceptance, accepted),
         ("replacement", replacement, replaced),
     ] {
         println!(
-            "caller={caller} writer_dml_calls={writer} repository_calls={total} \
+            "caller={caller} writer_dml_calls={} repository_calls={} \
              committed_chapters={} committed_chunks={}",
-            rows.0, rows.1
+            counts.writer_calls(),
+            counts.total_calls,
+            rows.0,
+            rows.1
         );
         ensure!(rows == (400, 4_001), "{caller} committed unexpected rows");
+        ensure!(
+            counts.chapter_calls > 0 && counts.chunk_calls > 0,
+            "{caller} measurement must include both writer insert classes"
+        );
+        ensure!(
+            (counts.chapter_rows, counts.chunk_rows) == (400, 4_001),
+            "{caller} measured unexpected insert rows: chapters={}, chunks={}",
+            counts.chapter_rows,
+            counts.chunk_rows
+        );
+        ensure!(
+            counts.writer_calls() <= MAX_WRITER_STATEMENTS,
+            "{caller} writer DML exceeds {MAX_WRITER_STATEMENTS} statements"
+        );
     }
     delete_novel(&pool, imports[0].0.id).await?;
     delete_novel(&pool, novel_id).await?;
@@ -203,10 +232,6 @@ async fn count_import_write_statements() -> Result<()> {
         .bind(user_id)
         .execute(&pool)
         .await?;
-    ensure!(
-        acceptance.0 <= MAX_WRITER_STATEMENTS && replacement.0 <= MAX_WRITER_STATEMENTS,
-        "writer DML exceeds {MAX_WRITER_STATEMENTS} statements"
-    );
     Ok(())
 }
 

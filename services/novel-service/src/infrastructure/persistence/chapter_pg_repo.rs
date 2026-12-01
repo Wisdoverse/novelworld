@@ -52,9 +52,13 @@ impl From<LoreExcerptRow> for LoreExcerpt {
 const BATCH_BYTES: usize = 1 << 20;
 const CHAPTER_BATCH_ROWS: usize = 128;
 const CHUNK_BATCH_ROWS: usize = 512;
+const CHAPTER_ARRAYS: usize = 10;
+const CHUNK_ARRAYS: usize = 4;
+/// Each one-dimensional binary array has five 4-byte header fields.
+const ARRAY_HEADER_BYTES: usize = 5 * 4;
 /// Binary array elements carry a 4-byte length. Fixed-width fields add their own width.
-const CHAPTER_ROW_FIXED_BYTES: usize = 10 * 4 + 16 + 16 + 4 + 1 + 4 + 8;
-const CHUNK_ROW_FIXED_BYTES: usize = 4 * 4 + 16 + 16 + 4;
+const CHAPTER_ROW_FIXED_BYTES: usize = CHAPTER_ARRAYS * 4 + 16 + 16 + 4 + 1 + 4 + 8;
+const CHUNK_ROW_FIXED_BYTES: usize = CHUNK_ARRAYS * 4 + 16 + 16 + 4;
 
 /// Returns trimmed, non-empty overlapping windows that borrow `content`.
 fn split_chapter_content(content: &str) -> Vec<&str> {
@@ -121,22 +125,24 @@ struct Batch<T> {
     rows: Vec<T>,
     bytes: usize,
     max_rows: usize,
+    max_row_bytes: usize,
 }
 
 impl<T> Batch<T> {
-    fn new(max_rows: usize) -> Self {
+    fn new(max_rows: usize, array_count: usize) -> Self {
         Self {
             rows: Vec::new(),
             bytes: 0,
             max_rows,
+            max_row_bytes: BATCH_BYTES - array_count * ARRAY_HEADER_BYTES,
         }
     }
 
     /// Adds a row. Returns the earlier rows when the row would exceed either
-    /// limit, so a row larger than `BATCH_BYTES` forms a batch alone.
+    /// limit. An oversized row forms a batch alone.
     fn push(&mut self, row: T, bytes: usize) -> Option<Vec<T>> {
         let full = !self.rows.is_empty()
-            && (self.rows.len() == self.max_rows || self.bytes + bytes > BATCH_BYTES);
+            && (self.rows.len() == self.max_rows || self.bytes + bytes > self.max_row_bytes);
         let flushed = full.then(|| {
             self.bytes = 0;
             std::mem::take(&mut self.rows)
@@ -288,7 +294,7 @@ pub(crate) async fn save_batch_in_transaction(
     tx: &mut Transaction<'_, Postgres>,
     chapters: &[Chapter],
 ) -> Result<()> {
-    let mut batch = Batch::new(CHAPTER_BATCH_ROWS);
+    let mut batch = Batch::new(CHAPTER_BATCH_ROWS, CHAPTER_ARRAYS);
     for chapter in chapters {
         let (row, bytes) = chapter_row(chapter);
         if let Some(full) = batch.push(row, bytes) {
@@ -299,7 +305,7 @@ pub(crate) async fn save_batch_in_transaction(
         insert_chapters(tx, &batch.rows).await?;
     }
     // The chunk foreign key is checked immediately, so chunks follow their chapters.
-    let mut batch = Batch::new(CHUNK_BATCH_ROWS);
+    let mut batch = Batch::new(CHUNK_BATCH_ROWS, CHUNK_ARRAYS);
     for chapter in chapters {
         for (row, bytes) in chapter_chunk_rows(chapter) {
             if let Some(full) = batch.push(row, bytes) {
@@ -485,8 +491,12 @@ mod tests {
     }
 
     /// Drives `Batch` the way the writer does.
-    fn batches<T>(rows: impl IntoIterator<Item = (T, usize)>, max_rows: usize) -> Vec<Vec<T>> {
-        let mut batch = Batch::new(max_rows);
+    fn batches<T>(
+        rows: impl IntoIterator<Item = (T, usize)>,
+        max_rows: usize,
+        array_count: usize,
+    ) -> Vec<Vec<T>> {
+        let mut batch = Batch::new(max_rows, array_count);
         let mut batches = Vec::new();
         for (row, bytes) in rows {
             batches.extend(batch.push(row, bytes));
@@ -497,25 +507,55 @@ mod tests {
         batches
     }
 
-    fn batch_lengths(sizes: &[usize], max_rows: usize) -> Vec<usize> {
-        batches(sizes.iter().map(|size| (*size, *size)), max_rows)
-            .iter()
-            .map(Vec::len)
-            .collect()
+    fn batch_lengths(sizes: &[usize], max_rows: usize, array_count: usize) -> Vec<usize> {
+        batches(
+            sizes.iter().map(|size| (*size, *size)),
+            max_rows,
+            array_count,
+        )
+        .iter()
+        .map(Vec::len)
+        .collect()
     }
 
     #[test]
-    fn batches_flush_before_either_limit_and_keep_row_order() {
-        let rows = batches((0..129).map(|row| (row, 1)), CHAPTER_BATCH_ROWS);
+    fn batches_flush_at_the_row_limits_and_keep_row_order() {
+        let rows = batches(
+            (0..129).map(|row| (row, 1)),
+            CHAPTER_BATCH_ROWS,
+            CHAPTER_ARRAYS,
+        );
         assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), [128, 1]);
         assert_eq!(rows.concat(), (0..129).collect::<Vec<_>>());
-        assert_eq!(batch_lengths(&[1; 513], CHUNK_BATCH_ROWS), [512, 1]);
-
-        let quarter = BATCH_BYTES / 4;
-        assert_eq!(batch_lengths(&[quarter; 5], CHUNK_BATCH_ROWS), [4, 1]);
-        assert_eq!(batch_lengths(&[quarter + 1; 4], CHUNK_BATCH_ROWS), [3, 1]);
         assert_eq!(
-            batch_lengths(&[1, BATCH_BYTES + 1, 1], CHAPTER_BATCH_ROWS),
+            batch_lengths(&[1; 513], CHUNK_BATCH_ROWS, CHUNK_ARRAYS),
+            [512, 1]
+        );
+    }
+
+    #[test]
+    fn batch_byte_limits_include_every_array_header() {
+        for (max_rows, array_count, header_bytes) in [
+            (CHAPTER_BATCH_ROWS, CHAPTER_ARRAYS, 200),
+            (CHUNK_BATCH_ROWS, CHUNK_ARRAYS, 80),
+        ] {
+            let exact = BATCH_BYTES - header_bytes;
+            assert_eq!(
+                batch_lengths(&[1, exact - 1, 1, exact - 1], max_rows, array_count),
+                [2, 2]
+            );
+            assert_eq!(
+                batch_lengths(&[1, exact, 1], max_rows, array_count),
+                [1, 1, 1]
+            );
+        }
+        // A chapter with one byte more than the statement budget still goes alone.
+        assert_eq!(
+            batch_lengths(
+                &[1, BATCH_BYTES - 199, 1],
+                CHAPTER_BATCH_ROWS,
+                CHAPTER_ARRAYS
+            ),
             [1, 1, 1]
         );
     }
@@ -561,12 +601,17 @@ mod tests {
         }
         assert_eq!(text.len(), 4_191_643);
         let chapters = NovelParserService::parse_chapters(Uuid::nil(), &text).unwrap();
-        let chapter_statements =
-            batches(chapters.iter().map(chapter_row), CHAPTER_BATCH_ROWS).len();
+        let chapter_statements = batches(
+            chapters.iter().map(chapter_row),
+            CHAPTER_BATCH_ROWS,
+            CHAPTER_ARRAYS,
+        )
+        .len();
         let chunk_count = chapters.iter().flat_map(chapter_chunk_rows).count();
         let chunk_statements = batches(
             chapters.iter().flat_map(chapter_chunk_rows),
             CHUNK_BATCH_ROWS,
+            CHUNK_ARRAYS,
         )
         .len();
         assert_eq!((chapters.len(), chunk_count), (400, 4_001));

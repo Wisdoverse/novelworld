@@ -1112,11 +1112,17 @@ async fn batched_chapter_writer_matches_the_per_row_reference() {
 
 /// Installs a test-only trigger that fails each chunk insert containing `marker`.
 /// `marker` is a generated UUID in hexadecimal.
-async fn install_chunk_fault(pool: &PgPool, marker: &str) {
+async fn install_chunk_fault(pool: &PgPool, marker: &str, source_novel_id: Uuid) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION fault_{marker}() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN \
              IF POSITION('{marker}' IN NEW.content) > 0 THEN \
+                 IF EXISTS (SELECT 1 FROM chapters WHERE id = NEW.chapter_id \
+                            AND novel_id = '{source_novel_id}') \
+                    AND (SELECT stage FROM novel_import_jobs WHERE novel_id = '{source_novel_id}') \
+                        IS DISTINCT FROM 'source' THEN \
+                     RAISE EXCEPTION 'source stage advanced before chunk writes' USING ERRCODE = '23514'; \
+                 END IF; \
                  RAISE EXCEPTION 'injected chunk failure'; \
              END IF; \
              RETURN NEW; \
@@ -1211,12 +1217,24 @@ async fn import_writer_failure_in_the_final_chunk_batch_rolls_back() {
         .unwrap();
     let user_id = insert_test_user(&pool, "writer-rollback").await;
     let repo = NovelPgRepository::new(pool.clone());
-    let previous = Novel::create(user_id, "Previous chapters".into(), None);
+    let mut previous = Novel::create(user_id, "Previous chapters".into(), None);
+    let key = format!("source-files/{user_id}/{}", previous.id);
+    PgSourceFileDeletionRepository::new(pool.clone())
+        .reserve_upload(&key, chrono::Utc::now() + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    previous.retain_source_file(key);
     let chapters = vec![
         Chapter::new(previous.id, 1, None, "Previous first chapter. ".repeat(80)),
         Chapter::new(previous.id, 2, None, "Previous second chapter. ".repeat(80)),
     ];
     repo.create_import(&previous, &chapters).await.unwrap();
+    // Seed a populated source stage so replay must replace the existing aggregate.
+    sqlx::query("UPDATE novel_import_jobs SET stage = 'source' WHERE novel_id = $1")
+        .bind(previous.id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let claim = repo
         .claim_import(previous.id, user_id)
         .await
@@ -1231,7 +1249,10 @@ async fn import_writer_failure_in_the_final_chunk_batch_rolls_back() {
     .execute(&pool)
     .await
     .unwrap();
+    assert_eq!(claim.stage, ImportStage::Source);
     let before = replacement_state(&pool, previous.id).await;
+    assert_eq!(before["chapters"]["chunks"].as_array().unwrap().len(), 4);
+    assert_eq!(before["translations"].as_array().unwrap().len(), 1);
 
     let marker = Uuid::new_v4().simple().to_string();
     let single = Novel::create(user_id, "Failed single import".into(), None);
@@ -1239,7 +1260,7 @@ async fn import_writer_failure_in_the_final_chunk_batch_rolls_back() {
         Novel::create(user_id, "Valid batch sibling".into(), None),
         Novel::create(user_id, "Failed batch sibling".into(), None),
     );
-    install_chunk_fault(&pool, &marker).await;
+    install_chunk_fault(&pool, &marker, previous.id).await;
     let single_result = repo
         .create_import_batch(&[(
             single.clone(),
@@ -1280,9 +1301,12 @@ async fn import_writer_failure_in_the_final_chunk_batch_rolls_back() {
     }
     assert_eq!(replacement_state(&pool, previous.id).await, before);
 
-    // Same-ID replacement reinserts the previous chapter IDs after the cascade.
+    // Replay new text using the same IDs to prove replacement and the cascade.
+    let mut replayed = chapters;
+    replayed[0].content = "Replayed first chapter. ".repeat(110);
+    replayed[1].content = "Replayed second chapter. ".repeat(15);
     assert!(repo
-        .replace_import_chapters(previous.id, claim.attempt, &chapters)
+        .replace_import_chapters(previous.id, claim.attempt, &replayed)
         .await
         .unwrap());
     let ids: Vec<Uuid> =
@@ -1291,11 +1315,17 @@ async fn import_writer_failure_in_the_final_chunk_batch_rolls_back() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(ids, vec![chapters[0].id, chapters[1].id]);
+    assert_eq!(ids, vec![replayed[0].id, replayed[1].id]);
+    let reference = Uuid::new_v4();
+    reference_write(&pool, user_id, reference, &replayed).await;
     assert_eq!(
-        accepted_import_rows(&pool, previous.id).await,
-        [1, 1, 1, 1, 2, 4]
+        stored_chapter_values(&pool, previous.id).await,
+        stored_chapter_values(&pool, reference).await
     );
+    let after = replacement_state(&pool, previous.id).await;
+    assert!(after["translations"].is_null());
+    assert_eq!(after["job"]["stage"], "chapters");
+    assert_eq!(after["job"]["attempt"], claim.attempt);
 }
 
 #[tokio::test]
