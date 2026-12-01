@@ -347,9 +347,13 @@ runtime outcome exists.
    - Normal restore and healthy rollback delete an unmarked candidate before
      they write the exact marker. They use the same durable finalization
      barrier. New rollback reuses the schema-transition promotion protocol.
-     The older rollback marker is compatibility recovery only. It rejects a
-     different candidate, tolerates a missing candidate file, and promotes only
-     after migration replay and health succeed.
+   - A restore that finds the `schema-transition.pending` marker rolls that
+     exact release forward. That restore rejects a different staged candidate
+     and accepts a missing candidate file. It promotes the release only after
+     migration replay and the health and readiness checks succeed.
+   - The legacy `rollback.pending` marker is compatibility recovery only. Each
+     locked release command first validates its saved current and previous
+     manifests and then completes their swap.
    - Upgrade recovery keeps the former current as previous. Initial adoption
      rejects an impossible previous release.
    - Any separately approved compatibility procedure must preserve existing
