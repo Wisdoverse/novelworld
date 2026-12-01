@@ -1187,7 +1187,8 @@ async fn accepted_import_rows(pool: &PgPool, novel_id: Uuid) -> [i64; 6] {
 /// Chapters, chunks, translations and the job row of one import.
 async fn replacement_state(pool: &PgPool, novel_id: Uuid) -> serde_json::Value {
     let translations: serde_json::Value = sqlx::query_scalar(
-        "SELECT jsonb_agg(to_jsonb(t) ORDER BY t.chapter_id) FROM chapter_translations AS t \
+        "SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.chapter_id), '[]'::jsonb) \
+         FROM chapter_translations AS t \
          JOIN chapters AS c ON c.id = t.chapter_id WHERE c.novel_id = $1",
     )
     .bind(novel_id)
@@ -1323,7 +1324,7 @@ async fn import_writer_failure_in_the_final_chunk_batch_rolls_back() {
         stored_chapter_values(&pool, reference).await
     );
     let after = replacement_state(&pool, previous.id).await;
-    assert!(after["translations"].is_null());
+    assert!(after["translations"].as_array().unwrap().is_empty());
     assert_eq!(after["job"]["stage"], "chapters");
     assert_eq!(after["job"]["attempt"], claim.attempt);
 }
