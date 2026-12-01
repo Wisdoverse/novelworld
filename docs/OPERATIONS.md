@@ -430,12 +430,16 @@ python3 tools/capacity/run.py \
 The runner uses only the Python standard library. `python3
 tools/capacity/run.py --self-test` verifies policy validation and nearest-rank
 calculation without starting services.
+
 ### World-turn journal SQL measurement
 
 Migration 0040 gives both completed-journal reads an index ordered by descending
 turn number within the reader and novel. They still return the selected recent
 turns in ascending turn order. The character-context transaction still reads the
-complete scoped choice history.
+complete scoped choice history. Narrative serializes completed turns on the
+world-state row and advances its turn number in the same transaction. The
+journal SQL leaves ties unspecified if a manual write duplicates a completed
+turn number within a reader and novel.
 
 The [#750 synthetic comparison](https://github.com/Wisdoverse/novelworld/issues/750)
 used PostgreSQL 18.6, the schema through 0039 at `fab2be11`, a 10,000-turn

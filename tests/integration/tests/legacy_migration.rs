@@ -4579,10 +4579,10 @@ mod world_turn_completion {
     /// 0038. Migration 0013 creates world_turns there with the weak check.
     async fn pre_fix_database(admin: &sqlx::PgPool, name: &str) -> sqlx::PgPool {
         let pool = database(admin, name, LEGACY_SCHEMA).await;
-        for migration in ALL_MIGRATIONS.iter().filter(|migration| {
-            **migration != WORLD_TURN_COMPLETION_MIGRATION
-                && **migration != WORLD_TURN_JOURNAL_ORDER_MIGRATION
-        }) {
+        for migration in ALL_MIGRATIONS
+            .iter()
+            .filter(|migration| **migration != WORLD_TURN_COMPLETION_MIGRATION)
+        {
             sqlx::raw_sql(*migration).execute(&pool).await.unwrap();
         }
         assert_eq!(definition(&pool).await, WEAK_STATE_CHECK);
@@ -5034,10 +5034,10 @@ mod required_choice_and_template_values {
     /// as released before 0039, with the original 0012 bytes.
     async fn pre_fix_database(admin: &sqlx::PgPool, name: &str) -> sqlx::PgPool {
         let pool = database(admin, name, LEGACY_SCHEMA).await;
-        for migration in ALL_MIGRATIONS.iter().filter(|migration| {
-            **migration != REQUIRED_VALUES_MIGRATION
-                && **migration != WORLD_TURN_JOURNAL_ORDER_MIGRATION
-        }) {
+        for migration in ALL_MIGRATIONS
+            .iter()
+            .filter(|migration| **migration != REQUIRED_VALUES_MIGRATION)
+        {
             let migration = if *migration == NARRATIVE_TRANSITION_MIGRATION {
                 PRE_REQUIRED_VALUES_TRANSITION_MIGRATION
             } else {
