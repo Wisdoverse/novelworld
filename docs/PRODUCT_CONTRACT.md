@@ -147,6 +147,12 @@ If the final attempt fails or its lease expires, the next claim records
 `budget_exhausted` on the job and sets the unfinished novel to `error` in the
 same transaction. Further claims preserve that result.
 
+A world turn commits before Agent stores its memory fact. If Agent's reply is
+lost, Narrative checks the protagonist's role again during recovery. A reader
+can rewind to a chapter that still includes the turn's source but hides that
+role. The journal can then record `skipped` for a fact that Agent already
+saved. The original turn and the single fact remain in place.
+
 The open-world reader shows the current scene before the chapter reference.
 Its character list, character targets, and chat entry use only living characters
 named as actors in the latest committed turn's event at the player's current

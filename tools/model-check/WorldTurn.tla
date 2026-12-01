@@ -15,17 +15,17 @@ Attempts == 1..MaxAttempt
 Requests == [fingerprint : {"action-a", "action-b"}, turn : Clocks, source : 1..2]
 NoRequest == [fingerprint |-> "action-a", turn |-> 0, source |-> 1]
 Response(kind, key, value) ==
-    [kind |-> kind, key |-> key, value |-> value, request |-> NoRequest, witnessed |-> FALSE]
+    [kind |-> kind, key |-> key, value |-> value, request |-> NoRequest, publicEvidence |-> FALSE]
 NoReply == Response("none", CHOOSE key \in Keys : TRUE, 0)
 
 Init ==
     /\ rows = [key \in Keys |-> [phase |-> "absent", attempt |-> 0,
                                  request |-> NoRequest, projection |-> "pending",
-                                 reclaimedExpired |-> FALSE]]
+                                 reclaimedExpired |-> FALSE, skipSawRole |-> FALSE]]
     /\ worldTime = 0
     /\ journal = <<>>
     /\ grants = [key \in Keys |-> 0]
-    /\ facts = [key \in Keys |-> 0]
+    /\ facts = [key \in Keys |-> [count |-> 0, insertSawRole |-> FALSE]]
     /\ factAcks = {}
     /\ receipts = {}
     /\ reply = NoReply
@@ -35,7 +35,7 @@ Expired == {key \in Keys : rows[key].phase = "expired"}
 Completed == {key \in Keys : rows[key].phase = "completed"}
 Pending == {key \in Completed : rows[key].projection = "pending"}
 Witnessed(key) == \E index \in DOMAIN journal :
-    journal[index].key = key /\ journal[index].witnessed
+    journal[index].key = key /\ journal[index].publicEvidence
 
 \* Assuming a consistent choice projection and fixed source, follow begin_turn's
 \* guard order. The busy labels distinguish causes of the same InProgress reply.
@@ -66,7 +66,7 @@ Request(key, request) ==
               /\ receipts' = receipts \cup {key}
               /\ reply' = [Response(IF key \in receipts THEN "replay" ELSE "replay-after-loss",
                                     key, rows[key].request.turn + 1)
-                           EXCEPT !.request = request, !.witnessed = Witnessed(key)]
+                           EXCEPT !.request = request, !.publicEvidence = Witnessed(key)]
               /\ UNCHANGED <<rows, worldTime, journal, grants, facts, factAcks>>
           [] OTHER ->
               /\ reply' = Response(outcome, key, 0)
@@ -93,9 +93,10 @@ Fail(key, attempt) ==
     /\ reply' = NoReply
     /\ UNCHANGED <<worldTime, journal, grants, facts, factAcks, receipts>>
 
-\* The reducer commits the witness outcome with the journal entry. Its evidence
-\* policy is outside this model; either outcome is possible for each request.
-Complete(key, attempt, witnessed) ==
+\* The journal bit abstracts whether the committed payload contains an
+\* admissible public fact explicitly witnessed by a fixed character. The
+\* evidence policy and protagonist selection are outside this model.
+Complete(key, attempt, publicEvidence) ==
     /\ attempt <= rows[key].attempt
     /\ IF key \in Live /\ rows[key].attempt = attempt /\ rows[key].request.turn = worldTime
        THEN
@@ -103,7 +104,7 @@ Complete(key, attempt, witnessed) ==
            /\ worldTime' = worldTime + 1
            /\ journal' = Append(journal, [key |-> key, returnedTurn |-> rows[key].request.turn + 1,
                 request |-> rows[key].request, token |-> attempt, wasLive |-> key \in Live,
-                witnessed |-> witnessed])
+                publicEvidence |-> publicEvidence])
            /\ reply' = NoReply
            /\ UNCHANGED <<grants, facts, factAcks, receipts>>
        ELSE
@@ -117,26 +118,40 @@ DeliverReceipt(key) ==
     /\ reply' = NoReply
     /\ UNCHANGED <<rows, worldTime, journal, grants, facts, factAcks>>
 
-\* Agent can commit a fact even when Narrative has not observed its response.
-WriteFact(key) ==
+\* Each projection pass samples whether the fixed character is visible as a
+\* protagonist. The reader is self and remains at or above the world's source;
+\* a rewind within that range can change the next sample. We abstract the
+\* sample and its use as one step, without identities for simultaneous RPCs
+\* or late writes after a terminal projection.
+WriteFact(key, roleVisible) ==
     /\ key \in Pending
     /\ Witnessed(key)
-    /\ facts' = IF facts[key] = 0 THEN [facts EXCEPT ![key] = @ + 1] ELSE facts
-    /\ reply' = Response(IF facts[key] = 0 THEN "fact-written" ELSE "fact-replay", key, 0)
+    /\ roleVisible
+    /\ facts' = IF facts[key].count = 0
+                 THEN [facts EXCEPT ![key].count = @ + 1, ![key].insertSawRole = roleVisible]
+                 ELSE facts
+    /\ reply' = Response(IF facts[key].count = 0 THEN "fact-written" ELSE "fact-replay", key, 0)
     /\ UNCHANGED <<rows, worldTime, journal, grants, factAcks, receipts>>
 
+\* Agent can commit a fact independently of delivery of its acknowledgement.
 AcknowledgeFact(key) ==
     /\ key \in Pending
-    /\ facts[key] > 0
+    /\ facts[key].count > 0
     /\ key \notin factAcks
     /\ factAcks' = factAcks \cup {key}
     /\ reply' = NoReply
     /\ UNCHANGED <<rows, worldTime, journal, grants, facts, receipts>>
 
-FinishProjection(key) ==
+FinishSaved(key) ==
+    /\ key \in Pending \cap factAcks
+    /\ rows' = [rows EXCEPT ![key].projection = "saved"]
+    /\ reply' = NoReply
+    /\ UNCHANGED <<worldTime, journal, grants, facts, factAcks, receipts>>
+
+FinishSkipped(key, roleVisible) ==
     /\ key \in Pending
-    /\ (key \in factAcks \/ ~Witnessed(key))
-    /\ rows' = [rows EXCEPT ![key].projection = IF key \in factAcks THEN "saved" ELSE "skipped"]
+    /\ (~roleVisible \/ ~Witnessed(key))
+    /\ rows' = [rows EXCEPT ![key].projection = "skipped", ![key].skipSawRole = roleVisible]
     /\ reply' = NoReply
     /\ UNCHANGED <<worldTime, journal, grants, facts, factAcks, receipts>>
 
@@ -145,30 +160,31 @@ Next ==
         \/ \E request \in Requests : Request(key, request)
         \/ Expire(key)
         \/ \E attempt \in Attempts :
-               \/ \E witnessed \in BOOLEAN : Complete(key, attempt, witnessed)
+               \/ \E publicEvidence \in BOOLEAN : Complete(key, attempt, publicEvidence)
                \/ Renew(key, attempt)
                \/ Fail(key, attempt)
         \/ DeliverReceipt(key)
-        \/ WriteFact(key)
+        \/ \E roleVisible \in BOOLEAN : WriteFact(key, roleVisible) \/ FinishSkipped(key, roleVisible)
         \/ AcknowledgeFact(key)
-        \/ FinishProjection(key)
+        \/ FinishSaved(key)
 
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ rows \in [Keys -> [phase : {"absent", "live", "expired", "failed", "superseded", "completed"},
                          attempt : 0..MaxAttempt, request : Requests,
-                         projection : {"pending", "saved", "skipped"}, reclaimedExpired : BOOLEAN]]
+                         projection : {"pending", "saved", "skipped"},
+                         reclaimedExpired : BOOLEAN, skipSawRole : BOOLEAN]]
     /\ worldTime \in Clocks
     /\ journal \in Seq([key : Keys, returnedTurn : Clocks, request : Requests,
-                        token : Attempts, wasLive : BOOLEAN, witnessed : BOOLEAN])
+                        token : Attempts, wasLive : BOOLEAN, publicEvidence : BOOLEAN])
     /\ grants \in [Keys -> 0..MaxAttempt]
-    /\ facts \in [Keys -> 0..MaxAttempt]
+    /\ facts \in [Keys -> [count : 0..MaxAttempt, insertSawRole : BOOLEAN]]
     /\ factAcks \subseteq Keys
     /\ receipts \subseteq Keys
     /\ reply \in [kind : {"none", "granted", "conflict", "stale", "busy-live", "busy-projection",
                           "replay", "replay-after-loss", "rejected-completion", "fact-written", "fact-replay"},
-                  key : Keys, value : Clocks \cup Attempts, request : Requests, witnessed : BOOLEAN]
+                  key : Keys, value : Clocks \cup Attempts, request : Requests, publicEvidence : BOOLEAN]
 
 ClockJournalAtomicity ==
     /\ worldTime = Len(journal)
@@ -195,23 +211,34 @@ ReplayDoesNotGrant ==
                /\ journal[index].key = reply.key
                /\ journal[index].returnedTurn = reply.value
                /\ journal[index].request = reply.request
-               /\ journal[index].witnessed = reply.witnessed
+               /\ journal[index].publicEvidence = reply.publicEvidence
 
 ProjectionFollowsDurableFact ==
     /\ \A key \in Keys :
-           /\ facts[key] <= 1
-           /\ facts[key] > 0 => key \in Completed
-           /\ key \in factAcks => facts[key] = 1
+           /\ facts[key].count <= 1
+           /\ facts[key].count > 0 => key \in Completed /\ facts[key].insertSawRole
+           /\ key \in factAcks => facts[key].count = 1
            /\ rows[key].projection = "saved" => key \in factAcks /\ key \in Completed
-           /\ rows[key].projection = "skipped" => facts[key] = 0 /\ key \in Completed
+           /\ rows[key].projection = "skipped" => key \in Completed
     /\ \A index \in DOMAIN journal :
            LET entry == journal[index]
-           IN  /\ facts[entry.key] > 0 => entry.witnessed
-               /\ rows[entry.key].projection = "skipped" => ~entry.witnessed
+           IN  /\ facts[entry.key].count > 0 => entry.publicEvidence
+               /\ rows[entry.key].projection = "skipped" =>
+                      ~rows[entry.key].skipSawRole \/ ~entry.publicEvidence
 
-\* Running TLC with either negation as an invariant must find a witness.
+\* Running TLC with any of these negations as an invariant finds a witness.
 ReclaimedLostReceiptReplayed ==
     reply.kind = "replay-after-loss" /\ rows[reply.key].reclaimedExpired
 FactReplayedBeforeAck == reply.kind = "fact-replay" /\ reply.key \notin factAcks
+SkippedAfterLostFactAck ==
+    /\ worldTime = 1
+    /\ \E key \in Completed :
+           /\ rows[key].projection = "skipped"
+           /\ ~rows[key].skipSawRole
+           /\ facts[key].count = 1
+           /\ key \notin factAcks /\ Witnessed(key)
+SkippedWithEvidenceBeforeFact ==
+    \E key \in Completed : rows[key].projection = "skipped"
+        /\ ~rows[key].skipSawRole /\ facts[key].count = 0 /\ Witnessed(key)
 
 =============================================================================

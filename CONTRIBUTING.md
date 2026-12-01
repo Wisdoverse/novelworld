@@ -270,6 +270,9 @@ It checks one world with two request keys and two attempts per key, one import
 with its three-claim limit, and one summary window with up to three claims.
 Each model explores retries, lease changes and lost acknowledgements. The check
 requires traces for recovery and for deliberate changes that break an invariant.
+The world model includes a change in protagonist visibility between two
+projection attempts. A lost acknowledgement and a reader rewind can leave one
+stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
 

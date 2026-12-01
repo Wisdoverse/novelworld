@@ -1030,6 +1030,7 @@ struct ToctouFixture {
     finish_projection_calls: AtomicUsize,
     rotate_projection_calls: AtomicUsize,
     agent_memory_available: AtomicBool,
+    lose_agent_memory_ack: AtomicBool,
     agent_memory_calls: AtomicUsize,
     saved_memory_ids: Mutex<Vec<Uuid>>,
     block_next_agent_memory: AtomicBool,
@@ -1167,6 +1168,7 @@ impl ToctouFixture {
             finish_projection_calls: AtomicUsize::new(0),
             rotate_projection_calls: AtomicUsize::new(0),
             agent_memory_available: AtomicBool::new(true),
+            lose_agent_memory_ack: AtomicBool::new(false),
             agent_memory_calls: AtomicUsize::new(0),
             saved_memory_ids: Mutex::new(vec![]),
             block_next_agent_memory: AtomicBool::new(false),
@@ -2076,6 +2078,9 @@ impl AgentMemoryPort for ToctouFixture {
         let mut saved = self.saved_memory_ids.lock().unwrap();
         if !saved.contains(&memory_id) {
             saved.push(memory_id);
+        }
+        if self.lose_agent_memory_ack.load(Ordering::SeqCst) {
+            bail!("agent memory acknowledgement was lost after the durable write");
         }
         Ok(())
     }
@@ -4812,6 +4817,105 @@ async fn pending_projection_recovers_after_agent_returns_without_replaying_the_t
     assert_eq!(fixture.begin_turn_calls.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn lost_fact_ack_then_partial_progress_skips_projection_without_recommitting() {
+    let fixture = Arc::new(ToctouFixture::new(false));
+    let character_id = Uuid::new_v4();
+    *fixture.characters.lock().unwrap() = vec![CharacterBrief {
+        id: character_id,
+        role: "protagonist".into(),
+        first_appearance_chapter: Some(1),
+    }];
+    let source = fixture.source_chapter;
+    let final_chapter = source + 1;
+    fixture
+        .available_chapters
+        .lock()
+        .unwrap()
+        .push(final_chapter);
+    fixture
+        .current_chapter
+        .store(final_chapter, Ordering::SeqCst);
+    fixture
+        .world_state
+        .lock()
+        .unwrap()
+        .start_open_world(&fixture.entry_context(source, Some(character_id)))
+        .unwrap();
+    fixture
+        .acquire_next_world_turn
+        .store(true, Ordering::SeqCst);
+    fixture.lose_agent_memory_ack.store(true, Ordering::SeqCst);
+
+    let handler = fixture.handler();
+    let turn_id = Uuid::new_v4();
+    let action = WorldAction {
+        kind: WorldActionKind::Converse,
+        target_id: Some(character_id.to_string()),
+        intent: "向守门人确认城门发生了什么".into(),
+    };
+    let (first, ()) = tokio::join!(
+        handler.submit_world_turn(
+            turn_id,
+            fixture.user_id,
+            fixture.novel_id,
+            0,
+            action.clone()
+        ),
+        fixture.release_provider(),
+    );
+    assert!(matches!(first, Err(NarrativeError::TurnOutcomeUnknown)));
+    assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(fixture.finish_projection_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *fixture.memory_projection_status.lock().unwrap(),
+        MemoryProjectionStatus::Pending
+    );
+    let only_fact = vec![journey_memory_id(turn_id)];
+    assert_eq!(*fixture.saved_memory_ids.lock().unwrap(), only_fact);
+    let committed = fixture.world_state.lock().unwrap().clone();
+    assert_eq!(committed.open_world().unwrap().unwrap().turn_number, 1);
+    assert_eq!(committed.source_chapter_high_water().unwrap(), source);
+
+    fixture.current_chapter.store(source, Ordering::SeqCst);
+    // Novel omits the role at partial progress and Narrative decodes it as empty.
+    fixture.characters.lock().unwrap()[0].role.clear();
+    fixture.lose_agent_memory_ack.store(false, Ordering::SeqCst);
+
+    assert_eq!(
+        handler
+            .reconcile_pending_memory_projections_once(&running())
+            .await
+            .unwrap(),
+        1
+    );
+    let replay = handler
+        .submit_world_turn(turn_id, fixture.user_id, fixture.novel_id, 0, action)
+        .await
+        .unwrap();
+    assert_eq!(replay.result.turn_id, turn_id);
+    assert_eq!(replay.result.world_state, committed);
+    assert_eq!(
+        replay.memory_projection_status,
+        MemoryProjectionStatus::Skipped
+    );
+    assert_eq!(
+        handler
+            .reconcile_pending_memory_projections_once(&running())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(*fixture.saved_memory_ids.lock().unwrap(), only_fact);
+    assert_eq!(*fixture.world_state.lock().unwrap(), committed);
+    assert_eq!(fixture.begin_turn_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(fixture.finish_projection_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

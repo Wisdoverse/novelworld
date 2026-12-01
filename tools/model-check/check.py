@@ -13,7 +13,12 @@ RELEASE = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools
 SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 WITNESSES = {
-    "WorldTurn": ["ReclaimedLostReceiptReplayed", "FactReplayedBeforeAck"],
+    "WorldTurn": [
+        "ReclaimedLostReceiptReplayed",
+        "FactReplayedBeforeAck",
+        "SkippedAfterLostFactAck",
+        "SkippedWithEvidenceBeforeFact",
+    ],
     "Import": ["RecoveredImportPublished", "ExpiredFinalImportExhausted"],
     "Summary": [
         "ReclaimedSaveWithLostAck",
