@@ -200,10 +200,14 @@ keyword blacklist or a general natural-language rules engine.
 A partial character response identifies the character with
 `id`, `novel_id`, a canonical `name` proven in its first-appearance source
 chapter, and `first_appearance_chapter`. Alias-only evidence does not authorize
-that name. Here, “source-proven” is only a conservative lexical occurrence:
-ASCII names require token boundaries, non-ASCII names require at least two
-Unicode scalar values, and a match covered by any known longer canonical name
-or alias is rejected. It is not semantic entity recognition; representative
+that name. Source proof uses the earliest eligible occurrence in that chapter.
+ASCII names use case-insensitive matching and require token boundaries.
+Other names require at least two Unicode scalar values and match exactly.
+A longer known name or alias disqualifies any occurrence it fully covers,
+including overlapping occurrences. A later independent mention still counts.
+Partial reads recheck the stored first-appearance chapter for existing imports.
+If that chapter has no eligible mention, the partial response omits the character.
+This lexical rule does not establish semantic identity; representative
 live extraction/identity qualification remains open. A full response is
 available only when the novel is `Ready`, has a positive chapter count, and
 persisted progress equals that count; it carries
