@@ -408,19 +408,18 @@ admits 274 of 640 planned dispatch slots, including 88 character scans, 152 cano
 scans, and 34 fixed slots. The eight suspects fit the segment limit. Each expects
 six boundaries and produces an 85,621-byte prompt.
 
-To reproduce, compile the detector from commit `3ad8a27e` and the current
-detector as separate Rust modules in one optimized binary. Use the same
-production `Chapter` type for both. In each baseline repetition, call
-`suspicious_chapter_indexes` and clone each suspect before calling
-`expected_boundary_count` and `build_prompt`. In each candidate repetition,
-call `plan_repairs` and clone each suspect before calling `build_prompt`
-with its planned count. Collect ordered index, count, and complete prompt tuples
-on both paths. Compare all tuples outside timing, then pass the input, output,
-and each prompt's bytes through `std::hint::black_box` during timing. Warm both
-paths with four repetitions. Time 12 pairs of 40-repetition blocks, reversing
-the order in every other pair. Measure wall time and Linux thread CPU time
-(`CLOCK_THREAD_CPUTIME_ID`) separately. Exclude fixture creation, budget checks,
-database activity, and provider calls from the timed blocks.
+Save the checksum-identified script under “Reproduce the comparison” in
+[issue #740](https://github.com/Wisdoverse/novelworld/issues/740). From a
+checkout containing this change and commit `3ad8a27e`, run:
+
+```sh
+python3 benchmark_chapter_boundaries.py
+```
+
+The runner compares ordered indexes, expected counts, and full prompt bytes
+before timing. It uses 12 pairs of 40 preparations in one optimized process,
+reverses the order in every other pair, and excludes admission checks, database
+activity, and provider calls from timing.
 
 The original-only run preceded implementation. Its median was 5.508 ms of
 thread CPU time (4.900–6.635 ms block range) and 74.864 ms of elapsed time
