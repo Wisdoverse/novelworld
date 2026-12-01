@@ -2049,7 +2049,8 @@ that contains the new release script and every semantic-barrier migration
 already present in the active release, but none of the later barriers that
 have not yet been applied; then use that script to deploy the next barrier and
 matching services. A post-0024 installation adopting 0025 therefore MUST retain
-0021 and 0024 in the control-only target and omit only 0025. Initial adoption
+0021 and 0024 in the control-only target and omit 0025 and every later barrier
+that the installation has not applied. Initial adoption
 through the new script MUST select a release that already contains every
 required schema barrier. The `schema_barrier_migrations` list in
 `infra/docker/release.sh` owns that set.
@@ -2066,7 +2067,10 @@ failure MUST leave the marker recoverable. Restore/rollback schema barriers
 MUST use this marker, not the mere presence of a downloaded candidate: a
 failure before the marker is written may restore the current release, while an
 interrupted marked transition MUST NOT activate an incompatible older writer.
-Restore MUST roll every marked transition forward to its exact manifest. When
+Restore MUST roll every marked transition forward to its exact manifest. With
+Diagnostic mode in effect, `restore` refuses before it takes the release lock
+and reaches neither recovery branch, so the restore requirements in this
+paragraph apply only without Diagnostic mode. When
 that manifest is not yet `current`, it MUST preserve the former `current` as
 `previous` and promote only after migration replay and service health succeed;
 when it is already `current`, recovery MUST retain the existing `previous`.
