@@ -430,6 +430,37 @@ python3 tools/capacity/run.py \
 The runner uses only the Python standard library. `python3
 tools/capacity/run.py --self-test` verifies policy validation and nearest-rank
 calculation without starting services.
+### World-turn journal SQL measurement
+
+Migration 0040 gives both completed-journal reads an index ordered by descending
+turn number within the reader and novel. They still return the selected recent
+turns in ascending turn order. The character-context transaction still reads the
+complete scoped choice history.
+
+The [#750 synthetic comparison](https://github.com/Wisdoverse/novelworld/issues/750)
+used PostgreSQL 18.6, the schema through 0039 at `fab2be11`, a 10,000-turn
+target timeline, and two adjacent 1,000-turn reader or novel scopes. Completion
+timestamps were out of turn order. Both production statements returned matching
+complete rows for the four- and 100-turn limits, including pending, saved, and
+skipped projection states. The table shows executed relation scan rows and
+shared buffer hits for the target scope after six warm-up executions per
+statement and limit. Shared buffer reads were zero.
+
+| Limit | Baseline scan rows | With 0040 | Baseline buffer hits | With 0040 |
+| --- | ---: | ---: | ---: | ---: |
+| 4 turns | 10,000 | 4 | 333 | 3 |
+| 100 turns | 10,000 | 100 | 333 | 6 |
+
+Dropping only the new index restored the baseline scan and buffer counts while
+preserving the returned rows. The new index occupied 720,896 bytes at 12,000
+completed rows. In matched database copies, a single synthetic statement
+inserting 1,000 completed turns generated 816,488 WAL bytes without the index
+and 975,953 with it. This is a write-cost sample for that fixture and checkpoint
+state.
+
+The SQL profile measures journal access only. The capacity runner above measures
+the separate 100-turn HTTP objective, including application and request work.
+
 ## Deferred to H5
 
 The `novelworld_durable_commit_acknowledgements_total` counter records
