@@ -384,3 +384,57 @@ batches, and refresh the shelf; users must inspect the shelf before resubmitting
 unknown files. Batch credentials stay bound to the initiating session; a token change stops
 later submissions. No browser or proxy automatically retries an upload after
 an ambiguous outcome.
+
+### Chapter boundary repair preparation
+
+The Novel handler builds an ordered list of chapter indexes and expected boundary
+counts from one Unicode scalar count per chapter. The plan applies to the current
+chapter set. After each successful fenced write, the next round plans against the
+repaired set. The handler retains the three-round limit, eight-segment cumulative
+budget, two concurrent repairs, and admission check before writing each repair.
+
+For the local #740 measurement, use 120 contiguous, untitled chapters. Start
+each chapter at the beginning of the same string, cycle its Unicode scalars, and
+take exactly 10,000 scalars, except for zero-based indexes 7, 22, 37, 52, 67, 82,
+97, and 112, which take 70,000 each. The Rust string literal includes a blank
+line between repetitions.
+
+```rust
+"夜雨停了。 The travelers crossed the stone bridge and watched the river below.\n\n"
+```
+
+The fixture contains 1,904,800 UTF-8 bytes. The real import-budget preflight
+admits 274 of 640 planned dispatch slots, including 88 character scans, 152 canon
+scans, and 34 fixed slots. The eight suspects fit the segment limit. Each expects
+six boundaries and produces an 85,621-byte prompt.
+
+To reproduce, compile the detector from commit `3ad8a27e` and the current
+detector as separate Rust modules in one optimized binary. Use the same
+production `Chapter` type for both. In each baseline repetition, call
+`suspicious_chapter_indexes` and clone each suspect before calling
+`expected_boundary_count` and `build_prompt`. In each candidate repetition,
+call `plan_repairs` and clone each suspect before calling `build_prompt`
+with its planned count. Collect ordered index, count, and complete prompt tuples
+on both paths. Compare all tuples outside timing, then pass the input, output,
+and each prompt's bytes through `std::hint::black_box` during timing. Warm both
+paths with four repetitions. Time 12 pairs of 40-repetition blocks, reversing
+the order in every other pair. Measure wall time and Linux thread CPU time
+(`CLOCK_THREAD_CPUTIME_ID`) separately. Exclude fixture creation, budget checks,
+database activity, and provider calls from the timed blocks.
+
+The original-only run preceded implementation. Its median was 5.508 ms of
+thread CPU time (4.900–6.635 ms block range) and 74.864 ms of elapsed time
+(12.302–226.149 ms). The paired run used optimized Rust 1.95.0 on Linux x86-64
+with 12 AMD EPYC 7763 vCPUs. All eight complete prompt strings matched byte for
+byte.
+
+| Time per full preparation | Baseline median (block range), ms | Candidate median (block range), ms | Baseline / candidate medians |
+| --- | ---: | ---: | ---: |
+| Thread CPU | 5.472 (4.623–6.525) | 2.607 (2.461–2.863) | 2.10× |
+| Elapsed | 49.593 (14.326–96.355) | 20.934 (5.936–84.302) | 2.37× |
+
+The host was heavily loaded. Individual paired CPU speedups ranged from 1.88×
+to 2.28×. Individual paired elapsed speedups ranged from 0.62× to 9.86×,
+with a 1.66× median, so elapsed speedup remains noisy. This measurement covers
+deterministic preparation on the fixture. Provider quality, import-to-Ready
+latency, and release qualification require separate evidence.

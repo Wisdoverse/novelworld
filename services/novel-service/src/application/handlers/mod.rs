@@ -2281,28 +2281,26 @@ impl NovelCommandHandler {
     ) -> Result<Vec<Chapter>> {
         let mut repaired_segments = 0usize;
         for round in 1..=MAX_BOUNDARY_REPAIR_ROUNDS {
-            let indexes = chapter_boundary_detector::suspicious_chapter_indexes(&chapters);
-            if indexes.is_empty() {
+            let plan = chapter_boundary_detector::plan_repairs(&chapters);
+            if plan.is_empty() {
                 return Ok(chapters);
             }
-            repaired_segments = repaired_segments.saturating_add(indexes.len());
+            repaired_segments = repaired_segments.saturating_add(plan.len());
             if repaired_segments > MAX_BOUNDARY_REPAIR_SEGMENTS {
                 return Err(ImportBudgetExceeded.into());
             }
             info!(
                 novel_id = %claim.novel_id,
                 round,
-                segments = indexes.len(),
+                segments = plan.len(),
                 "repairing suspicious chapter boundaries"
             );
             let user_id = claim.user_id;
-            let results = stream::iter(indexes)
-                .map(|index| {
+            let results = stream::iter(plan)
+                .map(|(index, expected_boundaries)| {
                     let llm = self.llm.clone();
                     let llm_budget = llm_budget.clone();
                     let chapter = chapters[index].clone();
-                    let expected_boundaries =
-                        chapter_boundary_detector::expected_boundary_count(&chapters, index);
                     async move {
                         let prompt =
                             chapter_boundary_detector::build_prompt(&chapter, expected_boundaries)?;
@@ -2365,7 +2363,7 @@ impl NovelCommandHandler {
             );
             chapters = repaired;
         }
-        if chapter_boundary_detector::suspicious_chapter_indexes(&chapters).is_empty() {
+        if chapter_boundary_detector::plan_repairs(&chapters).is_empty() {
             Ok(chapters)
         } else {
             anyhow::bail!("suspicious chapter boundaries remain after repair limit")
