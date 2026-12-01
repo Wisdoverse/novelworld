@@ -2011,16 +2011,37 @@ completed or failed rows, and convert every legacy null-revision
 has an exact 32-byte revision. Replaying each migration MUST preserve rows
 already in a valid post-contract state.
 
-Before applying migrations 0021, 0024, or 0025, the supported release path MUST
-first stop and drain the Narrative Service world-turn producer before candidate
-client assets are exposed, then stop and drain the Novel Service persona reader
-and Agent Service context/memory consumer.
+When upgrade, rollback, adoption of an existing installation, or restore
+reaches deployment, it uses the managed deployment path that replaces running
+services (`deploy_manifest` in `infra/docker/release.sh`), except for the
+qualification cold paths below.
+That path MUST stop the Narrative Service world-turn producer before it
+exposes candidate client assets. It MUST then stop the Novel Service persona
+reader and the Agent Service context/memory consumer before Compose runs the
+target's migrations, including any required schema barriers present in the
+target. Each stop allows 120 seconds for graceful shutdown. Docker can
+force-stop the service when that time expires, and the script continues after
+the stop command succeeds.
 During the client contract gate, a candidate world action MUST receive a
 retryable `5xx` from the stopped producer rather than a terminal validation
 response from an older DTO, so its exact recovery key remains retained.
-Zero-downtime world actions are not claimed. Only after all three services quiesce may the migrations run, so first-adoption
-backfill and activation of the consumer quarantine share one clean release
-boundary.
+Zero-downtime world actions are not claimed. On this path, the migrations run
+only after the stop commands for all three services succeed, so first-adoption
+backfill and activation of the consumer quarantine share one release boundary.
+
+Isolated qualification cold adoption uses a separate initial deployment. It
+requires `CACHE_MODE=postgres` and an empty Compose project. It starts
+PostgreSQL, runs the migrations, and only then starts the applications. In a
+qualification run without a Diagnostic budget, a marked restore that has no
+current release reuses that initial deployment when it reaches deployment,
+without the empty-project check. With a Diagnostic budget, `restore` exits
+before it takes the release lock and does not reach that deployment. When the
+restore reaches the initial deployment, it can replay the migrations while
+applications from the interrupted adoption are still running. The script does
+not check or stop them first. That restore also has no `sync` step of its own
+for a marker that it finds before migration, so it does not guarantee the
+marker-sync requirement below. Issue
+[#732](https://github.com/Wisdoverse/novelworld/issues/732) owns both gaps.
 
 An installation whose active release script predates this drain/barrier logic
 MUST use a two-stage managed upgrade: first activate a control-only release
@@ -2028,9 +2049,11 @@ that contains the new release script and every semantic-barrier migration
 already present in the active release, but none of the later barriers that
 have not yet been applied; then use that script to deploy the next barrier and
 matching services. A post-0024 installation adopting 0025 therefore MUST retain
-0021 and 0024 in the control-only target and omit only 0025. Initial adoption
-through the new script MUST select a release that
-already contains all four required migrations (0021, 0024, 0025, and 0030).
+0021 and 0024 in the control-only target and omit 0025 and every later barrier
+that the installation has not applied. Initial adoption
+through the new script MUST select a release that already contains every
+required schema barrier. The `schema_barrier_migrations` list in
+`infra/docker/release.sh` owns that set.
 Adoption, upgrade, restore, and rollback tooling MUST fail closed rather than
 activate a writer or reader whose manifest lacks any required semantic barrier
 after that contract is present. Crossing any barrier requires a separately
@@ -2044,7 +2067,10 @@ failure MUST leave the marker recoverable. Restore/rollback schema barriers
 MUST use this marker, not the mere presence of a downloaded candidate: a
 failure before the marker is written may restore the current release, while an
 interrupted marked transition MUST NOT activate an incompatible older writer.
-Restore MUST roll every marked transition forward to its exact manifest. When
+Restore MUST roll every marked transition forward to its exact manifest. With
+Diagnostic mode in effect, `restore` refuses before it takes the release lock
+and reaches neither recovery branch, so the restore requirements in this
+paragraph apply only without Diagnostic mode. When
 that manifest is not yet `current`, it MUST preserve the former `current` as
 `previous` and promote only after migration replay and service health succeed;
 when it is already `current`, recovery MUST retain the existing `previous`.
