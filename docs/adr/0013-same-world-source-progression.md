@@ -37,7 +37,8 @@ The world and operation commit atomically. Replay retains operation metadata and
 returns a freshly progress-guarded current view, never a historical restore.
 Admission makes no generation call, dice roll or world-time increment. Existing
 player state, event outcomes, deaths and modified threads remain authoritative.
-New canonical order cannot precede an already advanced event.
+Each new event must follow every event the reader has already reached.
+This includes delayed events and older saves that record only the event status.
 
 Every transaction touching world and turn/source authority locks the world row
 first. Reservation, reclaim, completion and supersession share that order and
