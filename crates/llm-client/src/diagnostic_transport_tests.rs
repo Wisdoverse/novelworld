@@ -131,7 +131,9 @@ impl LocalHttp {
                             if bytes.len() < end + 4 + length {
                                 continue;
                             }
-                            let path = headers.split_whitespace().nth(1).unwrap().to_owned();
+                            let mut request_line = headers.split_whitespace();
+                            assert_eq!(request_line.next(), Some("POST"));
+                            let path = request_line.next().unwrap().to_owned();
                             break (
                                 path,
                                 serde_json::from_slice::<Value>(&bytes[end + 4..end + 4 + length])
@@ -498,71 +500,201 @@ async fn control_provider_and_settlement_deadlines_are_typed_and_never_retry() {
 }
 
 #[tokio::test]
-async fn malformed_or_mismatched_reserve_responses_never_dispatch() {
-    for mode in ["binding", "amount", "duplicate", "oversize", "unknown"] {
-        let control = LocalHttp::start(move |path, request| {
-            let (_, _, bytes) = control_reply(path, request).unwrap();
-            if mode == "oversize" {
-                return Some((200, "application/json", vec![b' '; 4097]));
-            }
-            if mode == "duplicate" {
-                return Some((
-                    200,
-                    "application/json",
-                    String::from_utf8(bytes)
-                        .unwrap()
-                        .replace("\"ordinal\":1", "\"ordinal\":1,\"ordinal\":1")
-                        .into_bytes(),
-                ));
-            }
-            let mut body: Value = serde_json::from_slice(&bytes).unwrap();
-            match mode {
-                "binding" => body["binding"]["profile_sha256"] = json!("b".repeat(64)),
-                "amount" => body["reservation"]["tokens"] = json!(1),
-                "unknown" => body["unregistered_grant"] = json!(true),
-                _ => unreachable!(),
-            }
-            json_reply(body)
+async fn positional_reserve_acknowledgements_never_dispatch() {
+    let provider = reserve_test_provider().await;
+    for (object, fields) in [
+        ("", &["binding", "attempt_id", "ordinal", "reservation"][..]),
+        (
+            "/binding",
+            &["contract", "profile", "profile_sha256", "budget_id"][..],
+        ),
+        (
+            "/reservation",
+            &["attempts", "tokens", "cost_micro_cny"][..],
+        ),
+    ] {
+        let control = control_with_reserve_reply(move |mut grant| {
+            let target = grant.pointer_mut(object).unwrap();
+            *target = Value::Array(fields.iter().map(|field| target[*field].clone()).collect());
+            serde_json::to_vec(&grant).unwrap()
         })
         .await;
-        let provider = LocalHttp::start(|_, _| json_reply(completion("ok", true))).await;
-        assert!(client(&control, &provider)
-            .chat(request())
+        assert_unknown_reserve_ack(&control, &provider, &format!("positional grant{object}")).await;
+    }
+}
+
+async fn control_with_reserve_reply(
+    encode: impl Fn(Value) -> Vec<u8> + Send + Sync + 'static,
+) -> LocalHttp {
+    LocalHttp::start(move |path, request| {
+        let (status, content_type, body) = control_reply(path, request)?;
+        let body = if path.ends_with("/reserve") {
+            encode(serde_json::from_slice(&body).unwrap())
+        } else {
+            body
+        };
+        Some((status, content_type, body))
+    })
+    .await
+}
+
+async fn reserve_test_provider() -> LocalHttp {
+    LocalHttp::start(|path, _| {
+        if path.ends_with("/embeddings") {
+            json_reply(embedding(true, 1536))
+        } else {
+            json_reply(completion("ok", true))
+        }
+    })
+    .await
+}
+
+async fn assert_unknown_reserve_ack(control: &LocalHttp, provider: &LocalHttp, case: &str) {
+    let chat = client(control, provider).chat(request()).await;
+    let after_chat = (control.count(), provider.count());
+    let embed = embedding_client(control, provider)
+        .embed(embedding_request())
+        .await;
+    assert_eq!(
+        (after_chat, (control.count(), provider.count())),
+        ((1, 0), (2, 0)),
+        "{case}: expected one control request and zero provider requests per operation"
+    );
+    assert!(
+        matches!(&chat, Err(error) if error.is::<BudgetControlError>()),
+        "{case}: chat returned {chat:?}"
+    );
+    assert!(
+        matches!(&embed, Err(error) if error.is::<BudgetControlError>()),
+        "{case}: embedding returned {embed:?}"
+    );
+}
+
+#[tokio::test]
+async fn unknown_reserve_acknowledgements_never_dispatch_or_retry() {
+    let provider = reserve_test_provider().await;
+    let other_id = json!("550e8400-e29b-41d4-a716-446655440000");
+    for (field, replacement) in [
+        ("/binding/contract", json!("unknown-contract")),
+        ("/binding/profile", json!("unknown-profile")),
+        ("/binding/profile_sha256", json!("b".repeat(64))),
+        ("/binding/budget_id", other_id.clone()),
+        ("/attempt_id", other_id),
+        ("/ordinal", json!(0)),
+        ("/ordinal", json!(budget::profile().max_limits.attempts + 1)),
+        ("/reservation/attempts", json!(0)),
+        ("/reservation/tokens", json!(1)),
+        ("/reservation/cost_micro_cny", json!(1)),
+        ("/extra", json!(true)),
+        ("/binding/extra", json!(true)),
+        ("/reservation/extra", json!(true)),
+    ] {
+        let case = format!("{field} = {replacement}");
+        let control = control_with_reserve_reply(move |mut grant| {
+            let (object, key) = field.rsplit_once('/').unwrap();
+            grant.pointer_mut(object).unwrap()[key] = replacement.clone();
+            serde_json::to_vec(&grant).unwrap()
+        })
+        .await;
+        assert_unknown_reserve_ack(&control, &provider, &case).await;
+    }
+    for (object, key) in [
+        ("", "binding"),
+        ("", "attempt_id"),
+        ("", "ordinal"),
+        ("", "reservation"),
+        ("/binding", "budget_id"),
+        ("/reservation", "cost_micro_cny"),
+    ] {
+        let control = control_with_reserve_reply(move |mut grant| {
+            grant
+                .pointer_mut(object)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .unwrap();
+            serde_json::to_vec(&grant).unwrap()
+        })
+        .await;
+        assert_unknown_reserve_ack(&control, &provider, &format!("missing {object}/{key}")).await;
+    }
+    for field in ["/binding/budget_id", "/attempt_id"] {
+        let control = control_with_reserve_reply(move |mut grant| {
+            let id = grant.pointer_mut(field).unwrap();
+            *id = json!(id.as_str().unwrap().replace('-', ""));
+            serde_json::to_vec(&grant).unwrap()
+        })
+        .await;
+        assert_unknown_reserve_ack(&control, &provider, &format!("compact UUID at {field}")).await;
+    }
+
+    let duplicate = control_with_reserve_reply(|grant| {
+        grant
+            .to_string()
+            .replacen("\"ordinal\":1", "\"ordinal\":1,\"ordinal\":1", 1)
+            .into_bytes()
+    })
+    .await;
+    assert_unknown_reserve_ack(&duplicate, &provider, "duplicate ordinal").await;
+
+    let oversized = control_with_reserve_reply(|grant| {
+        let mut bytes = serde_json::to_vec(&grant).unwrap();
+        bytes.resize(budget::MAX_CONTROL_BYTES + 1, b' ');
+        bytes
+    })
+    .await;
+    assert_unknown_reserve_ack(&oversized, &provider, "oversized valid acknowledgement").await;
+}
+
+#[tokio::test]
+async fn recognized_reserve_acknowledgements_dispatch_and_settle() {
+    for ordinal in [1, budget::profile().max_limits.attempts] {
+        let control = control_with_reserve_reply(move |mut grant| {
+            grant["ordinal"] = json!(ordinal);
+            let mut bytes = serde_json::to_vec(&grant).unwrap();
+            bytes.resize(budget::MAX_CONTROL_BYTES, b' ');
+            bytes
+        })
+        .await;
+        let provider = reserve_test_provider().await;
+        client(&control, &provider).chat(request()).await.unwrap();
+        assert_eq!((control.count(), provider.count()), (2, 1));
+        embedding_client(&control, &provider)
+            .embed(embedding_request())
             .await
-            .unwrap_err()
-            .is::<BudgetControlError>());
-        assert_eq!(control.count(), 1);
-        assert_eq!(provider.count(), 0);
+            .unwrap();
+        assert_eq!((control.count(), provider.count()), (4, 2));
     }
 }
 
 #[tokio::test]
-async fn denied_or_lost_reservation_never_dispatches_or_retries() {
-    for lost_ack in [false, true] {
-        let control = LocalHttp::start(move |_, _| {
-            if lost_ack {
-                None
+async fn denied_lost_or_malformed_reservation_never_dispatches_or_retries() {
+    let provider = reserve_test_provider().await;
+    for (case, status) in [
+        ("denied", Some(429)),
+        ("lost", None),
+        ("malformed", Some(200)),
+    ] {
+        let control = LocalHttp::start(move |path, request| {
+            let status = status?;
+            let body = if status == 200 {
+                b"{".to_vec()
             } else {
-                Some((429, "application/json", b"{}".to_vec()))
-            }
+                control_reply(path, request)?.2
+            };
+            Some((status, "application/json", body))
         })
         .await;
-        let provider = LocalHttp::start(|_, _| json_reply(completion("ok", true))).await;
+        assert_unknown_reserve_ack(&control, &provider, case).await;
         let client = client(&control, &provider);
-        assert!(client
-            .chat(request())
-            .await
-            .unwrap_err()
-            .is::<BudgetControlError>());
-        assert_eq!(control.count(), 1);
-        assert_eq!(provider.count(), 0);
         assert!(client
             .chat_stream(request())
             .await
             .err()
             .unwrap()
             .is::<BudgetControlError>());
-        assert_eq!(control.count(), 2);
+        assert_eq!(control.count(), 3);
         assert_eq!(provider.count(), 0);
         assert!(client
             .embed(EmbeddingRequest {
@@ -572,7 +704,7 @@ async fn denied_or_lost_reservation_never_dispatches_or_retries() {
             .await
             .unwrap_err()
             .is::<BudgetControlError>());
-        assert_eq!(control.count(), 2, "unpriced embedding does not reserve");
+        assert_eq!(control.count(), 3, "unpriced embedding does not reserve");
         assert_eq!(provider.count(), 0);
     }
 }
