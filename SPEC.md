@@ -884,12 +884,11 @@ For a full-book conversation turn, Agent MUST construct the prompt as follows:
    unscoped memory layers.
 3. **Conversation history**: bounded recent committed PostgreSQL `ChatMessage`
    records within the chapter boundary, in chronological order. Scope MUST be
-   applied in PostgreSQL before ordering and limiting: `self` admits completed
-   self claims plus legacy messages without a persisted identity claim, while
-   `character` admits only completed claims whose `reader_character_id` exactly
-   matches that turn's persisted identity snapshot. Failed, incomplete,
-   other-character, self, and unprovenanced rows MUST be absent from a character
-   prompt. Redis is only a projection and is not prompt authority.
+   applied in PostgreSQL before ordering and limiting. Both modes require a
+   completed claim with valid persona source provenance. A `self` turn admits
+   only self history. A `character` turn admits only history with the same
+   persisted `reader_character_id`. PostgreSQL owns prompt history. Redis
+   may cache a projection.
 4. **Source and reader context**: bounded chapter-visible lore, persisted
    progress, identity, and deviation mode.
 5. **Causal revision and world context**: before claiming a new attempt, Agent
@@ -1592,8 +1591,9 @@ existing wire name is retained for compatibility:
   by completed claims for the exact same `reader_character_id`, with the scope
   predicate applied before pagination. Self, another character, failed or
   incomplete turns, and legacy messages without an identity claim MUST be
-  omitted. Self-mode prompt/history reads MAY retain legacy unclaimed messages
-  for compatibility.
+  omitted. Self-mode prompt and history reads also require a completed self
+  claim with valid persona source provenance. Export and lifecycle deletion
+  retain access to legacy unclaimed messages.
 - Until memory records gain equally durable identity provenance, character mode
   MUST return no mid/long/permanent/semantic memory, MUST expose no such records
   through the memory read endpoint, and MUST NOT create summary or promotion

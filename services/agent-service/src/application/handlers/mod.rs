@@ -1780,7 +1780,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::{
-        collections::VecDeque,
+        collections::{BTreeSet, VecDeque},
         sync::{atomic::AtomicUsize, atomic::Ordering, Mutex},
     };
 
@@ -1825,12 +1825,19 @@ mod tests {
         }
     }
 
-    struct FixedCharacters(Vec<CharacterInfo>);
+    struct FixedCharacters {
+        characters: Vec<CharacterInfo>,
+        goals: Vec<CharacterCanonGoal>,
+    }
 
     #[async_trait]
     impl CharacterInfoRepository for FixedCharacters {
         async fn find_by_id(&self, id: Uuid, _user_id: Uuid) -> Result<Option<CharacterInfo>> {
-            Ok(self.0.iter().find(|character| character.id == id).cloned())
+            Ok(self
+                .characters
+                .iter()
+                .find(|character| character.id == id)
+                .cloned())
         }
 
         async fn find_canon_grounding(
@@ -1841,7 +1848,7 @@ mod tests {
             _user_id: Uuid,
         ) -> Result<Option<CharacterCanonGrounding>> {
             Ok(self
-                .0
+                .characters
                 .iter()
                 .any(|character| character.id == character_id && character.novel_id == novel_id)
                 .then(|| CharacterCanonGrounding {
@@ -1849,7 +1856,7 @@ mod tests {
                     model_version: 1,
                     checkpoint_chapter,
                     character_id,
-                    goals: vec![],
+                    goals: self.goals.clone(),
                     relationships: vec![],
                 }))
         }
@@ -1931,13 +1938,13 @@ mod tests {
                 LoreExcerpt {
                     chapter_number: max_chapter,
                     title: Some("Known chapter".into()),
-                    content: "Trusted source fact".into(),
+                    content: "Trusted source fact TAG[lore]".into(),
                     score: 1.0,
                 },
                 LoreExcerpt {
                     chapter_number: max_chapter + 1,
                     title: Some("Future chapter".into()),
-                    content: "Future spoiler".into(),
+                    content: "Future spoiler TAG[future-lore]".into(),
                     score: 1.0,
                 },
             ])
@@ -1992,6 +1999,35 @@ mod tests {
         }
     }
 
+    fn world_context_fixture(
+        user_id: Uuid,
+        novel_id: Uuid,
+        character_id: Uuid,
+        source_chapter_high_water: Option<i32>,
+    ) -> CharacterWorldContext {
+        CharacterWorldContext {
+            user_id,
+            novel_id,
+            character_id,
+            character_alive: true,
+            canon_model_version: 1,
+            checkpoint_chapter: 1,
+            source_chapter_high_water,
+            turn_number: 0,
+            world_time: 0,
+            player_id: Uuid::new_v4(),
+            player_name: "Traveler".into(),
+            player_location_id: Some("gate".into()),
+            relationship: None,
+            goals: vec![],
+            perception_of_player: None,
+            current_canonical_event: None,
+            recent_actions: vec![],
+            recent_player_events: vec![],
+            active_threads: vec![],
+        }
+    }
+
     struct SequencedWorldContext {
         calls: AtomicUsize,
         contexts: Mutex<VecDeque<Option<CharacterContextEnvelope>>>,
@@ -2018,6 +2054,7 @@ mod tests {
     struct RecordingMemoryRepository {
         layer_chapters: Mutex<Vec<i32>>,
         semantic_chapters: Mutex<Vec<i32>>,
+        candidates: Mutex<Vec<Memory>>,
     }
 
     #[async_trait]
@@ -2040,13 +2077,20 @@ mod tests {
             _character_id: Uuid,
             _user_id: Uuid,
             _novel_id: Uuid,
-            _layer: MemoryLayer,
+            layer: MemoryLayer,
             max_chapter: i32,
             _limit: i64,
             _offset: i64,
         ) -> Result<Vec<Memory>> {
             self.layer_chapters.lock().unwrap().push(max_chapter);
-            Ok(vec![])
+            Ok(self
+                .candidates
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|memory| memory.layer == layer)
+                .cloned()
+                .collect())
         }
 
         async fn find_permanent_candidates(
@@ -2059,7 +2103,14 @@ mod tests {
             _legacy_limit: i64,
         ) -> Result<Vec<Memory>> {
             self.layer_chapters.lock().unwrap().push(max_chapter);
-            Ok(vec![])
+            Ok(self
+                .candidates
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|memory| memory.layer == MemoryLayer::Permanent)
+                .cloned()
+                .collect())
         }
 
         async fn search_similar(
@@ -2072,7 +2123,7 @@ mod tests {
             _limit: usize,
         ) -> Result<Vec<Memory>> {
             self.semantic_chapters.lock().unwrap().push(max_chapter);
-            Ok(vec![])
+            Ok(self.candidates.lock().unwrap().clone())
         }
     }
 
@@ -2487,6 +2538,336 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PromptSource {
+        RevisionOnly,
+        Branch,
+        World,
+    }
+
+    #[tokio::test]
+    async fn generated_chat_turns_project_exact_visibility_markers() {
+        use self::PromptSource::{Branch, RevisionOnly, World};
+
+        let cases = [
+            (false, false, Branch),
+            (false, false, World),
+            (false, true, RevisionOnly),
+            (true, false, World),
+            (true, true, RevisionOnly),
+        ];
+        let sync = cases
+            .into_iter()
+            .flat_map(|mode| [(2, 0, false), (3, 1, false)].map(|boundary| (mode, boundary)));
+        for ((partial, adopted, source), (chapter, ahead, stream)) in
+            sync.chain(std::iter::once(((false, false, World), (3, 0, true))))
+        {
+            let case = format!("partial={partial}, adopted={adopted}, {source:?}, chapter={chapter}, ahead={ahead}, stream={stream}");
+            let repo = Arc::new(RecordingChatRepository::default());
+            let llm = Arc::new(RecordingLlm::default());
+            let (mut handler, memory, _, user, novel, character) =
+                test_handler(repo.clone(), llm.clone());
+            let adopted_character = Uuid::new_v4();
+            let reader_character_id = adopted.then_some(adopted_character);
+            let reader_identity_type = if adopted { "character" } else { "self" };
+            handler.reading_context = Arc::new(FixedReading(ReadingContext {
+                user_id: user,
+                novel_id: novel,
+                current_chapter: chapter,
+                reader_identity: Some("TAG[identity]".into()),
+                reader_identity_type: reader_identity_type.into(),
+                reader_character_id,
+                deviation_mode: "canon".into(),
+            }));
+            let supplied_character = if partial {
+                let mut info = chapter_chat_character(character, novel);
+                let excerpt = info.chapter_chat_v1.as_mut().unwrap();
+                excerpt.through_chapter = chapter;
+                excerpt.excerpt = "ALICE opens the library. TAG[excerpt]".into();
+                info
+            } else {
+                CharacterInfo {
+                    id: character,
+                    novel_id: novel,
+                    personality: Some("TAG[persona]".into()),
+                    persona_source_chapter_high_water: Some(chapter),
+                    world_summary: Some("TAG[summary]".into()),
+                    ..persona_character()
+                }
+            };
+            handler.character_repo = Arc::new(FixedCharacters {
+                characters: vec![
+                    supplied_character,
+                    CharacterInfo {
+                        id: adopted_character,
+                        novel_id: novel,
+                        name: "TAG[identity]".into(),
+                        ..persona_character()
+                    },
+                ],
+                goals: vec![CharacterCanonGoal {
+                    description: "TAG[canon]".into(),
+                    source_chapters: vec![chapter],
+                }],
+            });
+            // Return synthetic candidates beyond the read bound to exercise the prompt-side guard.
+            let history_turn = Uuid::new_v4();
+            *repo.recent.lock().unwrap() = [
+                ("user", "history-user", chapter, Some(chapter)),
+                ("character", "history-assistant", chapter, Some(chapter)),
+                ("character", "future-history", chapter + 1, Some(chapter)),
+                (
+                    "character",
+                    "future-persona-history",
+                    chapter - 1,
+                    Some(chapter),
+                ),
+                ("character", "unmarked-history", chapter, None),
+            ]
+            .map(|(role, marker, at, high_water)| {
+                let turn_id = if marker.starts_with("history-") {
+                    history_turn
+                } else {
+                    Uuid::new_v4()
+                };
+                let mut message = ChatMessage::new(
+                    user,
+                    character,
+                    novel,
+                    role.into(),
+                    format!("TAG[{marker}]"),
+                    Some("TAG[identity]".into()),
+                    Some(at),
+                )
+                .with_turn_id(turn_id);
+                message.persona_source_chapter_high_water = high_water;
+                message
+            })
+            .into();
+            *memory.candidates.lock().unwrap() = [
+                (MemoryLayer::Permanent, "permanent", chapter, None),
+                (MemoryLayer::Mid, "mid", chapter, Some(chapter)),
+                (MemoryLayer::Mid, "unmarked-mid", chapter, None),
+                (MemoryLayer::Long, "long", chapter, Some(chapter)),
+                (
+                    MemoryLayer::Long,
+                    "future-long",
+                    chapter + 1,
+                    Some(chapter + 1),
+                ),
+            ]
+            .map(|(layer, marker, at, high_water)| {
+                let mut entry =
+                    Memory::new_short(character, user, novel, format!("TAG[{marker}]"), Some(at));
+                entry.layer = layer;
+                entry.persona_source_chapter_high_water = high_water;
+                entry
+            })
+            .into();
+
+            let mut context = revision_context(user, novel, character, [7; 32]);
+            let source_chapter = chapter + ahead;
+            match source {
+                RevisionOnly => {}
+                Branch => {
+                    context.branch_context = Some(CharacterBranchContext {
+                        source_chapter_high_water: source_chapter,
+                        events: [
+                            (source_chapter - 1, "TAG[earlier-branch]"),
+                            (source_chapter, "TAG[branch]"),
+                        ]
+                        .map(|(chapter_number, summary)| CharacterBranchEvent {
+                            chapter_number,
+                            summary: summary.into(),
+                            actor_character_ids: vec![character],
+                        })
+                        .into(),
+                    })
+                }
+                World => {
+                    context.world_context = Some(CharacterWorldContext {
+                        turn_number: 1,
+                        world_time: 1,
+                        player_name: "TAG[player]".into(),
+                        relationship: Some(WorldRelationship {
+                            score: 60,
+                            last_change: "TAG[unwitnessed-relation]".into(),
+                        }),
+                        recent_actions: vec![WorldActionContext {
+                            turn_id: Uuid::new_v4(),
+                            turn_number: 1,
+                            action: WorldActionData {
+                                kind: "converse".into(),
+                                target_id: Some(character.to_string()),
+                            },
+                        }],
+                        recent_player_events: vec![WorldHistoryItem {
+                            id: "world-event".into(),
+                            turn_id: Uuid::new_v4(),
+                            turn_number: 1,
+                            world_time: 1,
+                            summary: "TAG[world]".into(),
+                            actor_character_ids: vec![character],
+                            location_id: Some("TAG[unwitnessed-location]".into()),
+                        }],
+                        ..world_context_fixture(user, novel, character, Some(source_chapter))
+                    })
+                }
+            }
+            let world_context = Arc::new(RecordingWorldContext {
+                calls: AtomicUsize::new(0),
+                context,
+            });
+            handler.world_context = world_context.clone();
+            let reading = Some(ExpectedReadingContext {
+                chapter,
+                reader_character_id,
+            });
+            let turn = Uuid::new_v4();
+            let message = "My question TAG[current]";
+            if stream {
+                let events: Vec<_> = handler
+                    .chat_stream_with_expected(
+                        turn,
+                        character,
+                        user,
+                        Some(novel),
+                        message.into(),
+                        reading,
+                    )
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await;
+                assert_eq!(
+                    events.into_iter().collect::<Result<Vec<_>>>().unwrap(),
+                    [
+                        AgentStreamEvent::Delta("Trusted response".into()),
+                        AgentStreamEvent::Done { replayed: false }
+                    ]
+                );
+            } else {
+                let result = handler
+                    .chat_with_expected(turn, character, user, Some(novel), message.into(), reading)
+                    .await;
+                if partial && adopted {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(error.downcast_ref::<AgentRequestError>(), Some(AgentRequestError::Validation(message)) if message == "Chapter chat requires reading as yourself"),
+                        "{case}: {error}"
+                    );
+                    assert!(repo.begun_claims.lock().unwrap().is_empty(), "{case}");
+                    assert!(llm.prompts.lock().unwrap().is_empty(), "{case}");
+                    assert_eq!(world_context.calls.load(Ordering::SeqCst), 0, "{case}");
+                    continue;
+                }
+                assert_eq!(result.unwrap().message, "Trusted response", "{case}");
+            }
+            assert_eq!(repo.saved.lock().unwrap().len(), 2, "{case}");
+            assert_eq!(*llm.user_ids.lock().unwrap(), [user], "{case}");
+            assert_eq!(world_context.calls.load(Ordering::SeqCst), 2, "{case}");
+            assert_eq!(
+                *repo.recent_reader_characters.lock().unwrap(),
+                [reader_character_id],
+                "{case}"
+            );
+            assert_eq!(*repo.recent_chapters.lock().unwrap(), [chapter], "{case}");
+            let claims = repo.completed_claims.lock().unwrap();
+            assert_eq!(claims.len(), 1, "{case}");
+            assert_eq!(
+                claims[0].persona_source_chapter_high_water,
+                Some(chapter),
+                "{case}"
+            );
+            let prompts = llm.prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 1, "{case}");
+            let prompt = &prompts[0];
+            let mut expected = BTreeSet::from(["history-user", "history-assistant", "current"]);
+            if partial {
+                expected.insert("excerpt");
+            } else {
+                expected.extend(["identity", "persona", "summary", "canon", "lore"]);
+                if !adopted {
+                    expected.extend(["permanent", "mid", "long"]);
+                    if ahead == 0 {
+                        if source == Branch {
+                            expected.extend(["earlier-branch", "branch"]);
+                        } else {
+                            expected.insert("world");
+                        }
+                    }
+                }
+            }
+            let actual: BTreeSet<_> = prompt
+                .iter()
+                .flat_map(|(_, text)| {
+                    text.split("TAG[")
+                        .skip(1)
+                        .map(|token| token.split_once(']').unwrap().0)
+                })
+                .collect();
+            assert_eq!(actual, expected, "{case}");
+            let (system, conversation) = prompt.split_at(prompt.len() - 3);
+            assert!(
+                system
+                    .iter()
+                    .all(|(role, text)| role == "system" && !text.contains("TAG[current]")),
+                "{case}"
+            );
+            let progress = if partial {
+                format!("reader has reached chapter {chapter}")
+            } else {
+                format!("读者目前读到第{chapter}章")
+            };
+            assert!(
+                system.iter().any(|(_, text)| text.contains(&progress)),
+                "{case}"
+            );
+            assert_eq!(
+                conversation,
+                &[
+                    ("user".into(), "TAG[history-user]".into()),
+                    ("assistant".into(), "TAG[history-assistant]".into()),
+                    ("user".into(), message.into())
+                ],
+                "{case}"
+            );
+            let visible = !partial && !adopted && ahead == 0;
+            let branch_blocks = system
+                .iter()
+                .filter(|(_, text)| text.starts_with("## 已提交分支上下文\n"))
+                .count();
+            assert_eq!(
+                branch_blocks,
+                usize::from(visible && source == Branch),
+                "{case}"
+            );
+            let mut world_blocks = system
+                .iter()
+                .filter(|(_, text)| text.starts_with("## 已提交开放世界上下文\n"));
+            let world_block = world_blocks.next();
+            assert_eq!(world_block.is_some(), visible && source == World, "{case}");
+            assert!(
+                world_blocks.next().is_none(),
+                "duplicate world block: {case}"
+            );
+            if let Some((_, text)) = world_block {
+                let payload: serde_json::Value =
+                    serde_json::from_str(text.rsplit_once('\n').unwrap().1).unwrap();
+                assert_eq!(
+                    payload["relationship"],
+                    serde_json::json!({"score": 60}),
+                    "{case}"
+                );
+                assert_eq!(
+                    payload["recent_actions"],
+                    serde_json::json!([{"turn_number": 1, "kind": "converse", "target_id": character}]),
+                    "{case}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn chapter_chat_rejects_mixed_future_and_unanchored_source() {
         let valid = chapter_chat_character(Uuid::new_v4(), Uuid::new_v4());
@@ -2733,76 +3114,6 @@ mod tests {
             Some(AgentRequestError::ReadingContextChanged)
         ));
         assert!(repo.saved.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn trusted_turn_context_precedes_committed_history_for_native_messages() {
-        let chat_repo = Arc::new(RecordingChatRepository::default());
-        let llm = Arc::new(RecordingLlm::default());
-        let (handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), llm.clone());
-        let turn_id = Uuid::new_v4();
-        let history = [
-            ("user", "Previous user turn"),
-            ("character", "Previous character turn"),
-        ]
-        .map(|(role, content)| {
-            let mut message = ChatMessage::new(
-                user_id,
-                character_id,
-                novel_id,
-                role.into(),
-                content.into(),
-                Some("Trusted Reader".into()),
-                Some(3),
-            );
-            message.turn_id = Some(turn_id);
-            message.persona_source_chapter_high_water = Some(3);
-            message
-        });
-        *chat_repo.recent.lock().unwrap() = history.into();
-        handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "Current user turn".into(),
-            )
-            .await
-            .unwrap();
-        let prompts = llm.prompts.lock().unwrap();
-        let prompt = &prompts[0];
-        let first_conversation = prompt
-            .iter()
-            .position(|(role, _)| role != "system")
-            .unwrap();
-        assert!(prompt[..first_conversation]
-            .iter()
-            .all(|(role, _)| role == "system"));
-        assert!(
-            prompt[first_conversation..]
-                .iter()
-                .all(|(role, _)| role == "user" || role == "assistant"),
-            "trusted context must precede history for native Messages"
-        );
-        assert_eq!(
-            &prompt[first_conversation..],
-            &[
-                ("user".into(), "Previous user turn".into()),
-                ("assistant".into(), "Previous character turn".into()),
-                ("user".into(), "Current user turn".into()),
-            ]
-        );
-        let trusted_context = prompt[..first_conversation]
-            .iter()
-            .map(|(_, content)| content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(trusted_context.contains("Trusted Reader"));
-        assert!(trusted_context.contains("\"goals\":[]"));
-        assert!(trusted_context.contains("Trusted source fact"));
-        assert_eq!(chat_repo.saved.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -3096,69 +3407,8 @@ mod tests {
     }
 
     #[test]
-    fn world_context_omits_derived_history_after_reading_progress_rewind() {
-        let character_id = Uuid::new_v4();
-        let world = CharacterWorldContext {
-            user_id: Uuid::new_v4(),
-            novel_id: Uuid::new_v4(),
-            character_id,
-            character_alive: true,
-            canon_model_version: 1,
-            checkpoint_chapter: 2,
-            source_chapter_high_water: Some(2),
-            turn_number: 1,
-            world_time: 1,
-            player_id: Uuid::new_v4(),
-            player_name: "云舟".into(),
-            player_location_id: Some("gate".into()),
-            relationship: None,
-            goals: vec![],
-            perception_of_player: None,
-            // The source event may already be resolved, so there is no current
-            // canonical event for the older per-event guard to inspect.
-            current_canonical_event: None,
-            recent_actions: vec![],
-            recent_player_events: vec![crate::domain::ports::WorldHistoryItem {
-                id: "derived-from-chapter-two".into(),
-                turn_id: Uuid::new_v4(),
-                turn_number: 1,
-                world_time: 1,
-                summary: "第二章来源事件已被解决".into(),
-                actor_character_ids: vec![character_id],
-                location_id: Some("gate".into()),
-            }],
-            active_threads: vec![],
-        };
-
-        let mut prompt = Vec::new();
-        AgentCommandHandler::add_world_context(&mut prompt, world, 1).unwrap();
-        assert!(prompt.is_empty());
-    }
-
-    #[test]
     fn legacy_world_context_without_source_provenance_is_omitted() {
-        let mut world = CharacterWorldContext {
-            user_id: Uuid::new_v4(),
-            novel_id: Uuid::new_v4(),
-            character_id: Uuid::new_v4(),
-            character_alive: true,
-            canon_model_version: 1,
-            checkpoint_chapter: 1,
-            source_chapter_high_water: Some(1),
-            turn_number: 0,
-            world_time: 0,
-            player_id: Uuid::new_v4(),
-            player_name: "云舟".into(),
-            player_location_id: Some("gate".into()),
-            relationship: None,
-            goals: vec![],
-            perception_of_player: None,
-            current_canonical_event: None,
-            recent_actions: vec![],
-            recent_player_events: vec![],
-            active_threads: vec![],
-        };
-        world.source_chapter_high_water = None;
+        let world = world_context_fixture(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), None);
 
         let mut prompt = Vec::new();
         AgentCommandHandler::add_world_context(&mut prompt, world, 1).unwrap();
@@ -3216,30 +3466,6 @@ mod tests {
         for private_id in [user_id, novel_id, character_id] {
             assert!(!content.contains(&private_id.to_string()));
         }
-    }
-
-    #[test]
-    fn branch_context_is_omitted_as_a_whole_after_progress_rewind() {
-        let character_id = Uuid::new_v4();
-        let branch = CharacterBranchContext {
-            source_chapter_high_water: 2,
-            events: vec![
-                CharacterBranchEvent {
-                    chapter_number: 1,
-                    summary: "第一章事实".into(),
-                    actor_character_ids: vec![character_id],
-                },
-                CharacterBranchEvent {
-                    chapter_number: 2,
-                    summary: "第二章事实".into(),
-                    actor_character_ids: vec![character_id],
-                },
-            ],
-        };
-
-        let mut prompt = Vec::new();
-        AgentCommandHandler::add_branch_context(&mut prompt, branch, 1).unwrap();
-        assert!(prompt.is_empty());
     }
 
     #[tokio::test]
@@ -3499,10 +3725,10 @@ mod tests {
         adopted_character.id = adopted_id;
         adopted_character.novel_id = novel_id;
         adopted_character.name = "Reader Character".into();
-        handler.character_repo = Arc::new(FixedCharacters(vec![
-            conversation_character,
-            adopted_character,
-        ]));
+        handler.character_repo = Arc::new(FixedCharacters {
+            characters: vec![conversation_character, adopted_character],
+            goals: vec![],
+        });
         handler.reading_context = Arc::new(FixedReading(ReadingContext {
             user_id,
             novel_id,

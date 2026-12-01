@@ -3156,6 +3156,82 @@ mod tests {
     }
 
     #[test]
+    fn public_world_context_keeps_only_the_characters_latest_witnessed_events() {
+        use serde_json::json;
+
+        let [witness, other, unknown] = [3, 4, 5].map(Uuid::from_u128);
+        let mut entry = context(witness);
+        entry.characters.push(WorldCharacterRef {
+            id: other,
+            name: "巡夜人".into(),
+        });
+        let mut state = state(&entry);
+        let (reader, book) = (state.user_id, state.novel_id);
+        let item = |name: &str, turn, actors: &[Uuid]| {
+            json!({
+                "id": name, "origin": "player", "turn_id": Uuid::from_u128(turn),
+                "turn_number": turn, "world_time": turn, "summary": name,
+                "actor_character_ids": actors, "location_id": format!("location-{name}"),
+            })
+        };
+        let mut legacy = item("missing-provenance", 3, &[]);
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("actor_character_ids");
+        state.state["world_events"] = json!([
+            item("oldest", 1, &[witness]),
+            item("first", 2, &[witness]),
+            item("secret", 2, &[other]),
+            item("shared", 2, &[other, witness]),
+            item("implicit", 3, &[]),
+            legacy,
+            item("third", 3, &[witness]),
+            item("fourth", 3, &[witness]),
+            item("other-late", 3, &[other]),
+        ]);
+        let mut session = state.open_world().unwrap().unwrap();
+        session.turn_number = 3;
+        session.world_time = 3;
+        state.state["open_world"] = serde_json::to_value(session).unwrap();
+
+        for (character, expected) in [
+            (witness, &["first", "shared", "third", "fourth"][..]),
+            (other, &["secret", "shared", "other-late"][..]),
+        ] {
+            let context = state.character_world_context(character).unwrap().unwrap();
+            assert_eq!(
+                (context.user_id, context.novel_id, context.character_id),
+                (reader, book, character)
+            );
+            assert_eq!(
+                (
+                    context.checkpoint_chapter,
+                    context.source_chapter_high_water
+                ),
+                (1, 3)
+            );
+            assert_eq!(
+                context
+                    .recent_player_events
+                    .iter()
+                    .map(|event| event.summary.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+            for event in context.recent_player_events {
+                assert_eq!(event.actor_character_ids.first(), Some(&character));
+                assert_eq!(
+                    event.location_id,
+                    Some(format!("location-{}", event.summary))
+                );
+            }
+            assert!(context.recent_actions.is_empty());
+        }
+        assert!(state.character_world_context(unknown).unwrap().is_none());
+    }
+
+    #[test]
     fn character_context_omits_open_threads_without_witness_provenance() {
         let first_character_id = Uuid::new_v4();
         let second_character_id = Uuid::new_v4();
