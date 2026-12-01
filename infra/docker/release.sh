@@ -110,8 +110,10 @@ acquire_release_lock() {
 }
 
 require_clean_worktree() {
-  [[ -z "$(git status --porcelain=v1 --untracked-files=normal)" ]] \
-    || die "working tree is not clean"
+  local status
+  status=$(git status --porcelain=v1 --untracked-files=normal) \
+    || die "cannot inspect working tree status"
+  [[ -z "$status" ]] || die "working tree is not clean"
 }
 
 secret_value() {
@@ -761,10 +763,10 @@ promote_schema_transition() {
 }
 
 finalize_schema_transition() {
-  # Persist current/previous promotion and candidate removal before deleting
-  # the sole recovery authority. If either sync fails, set -e leaves the
-  # marker in place. A crash between marker removal and the second sync sees
-  # either the durable marker or the already-durable promoted pair.
+  # Persist the promoted pair and candidate removal before unlinking the marker.
+  # Failure of the first sync leaves the marker in place. Failure of the final
+  # sync is fatal with the marker already absent from the live namespace.
+  # After a crash the exact marker may reappear, or the durable pair stands alone.
   sync
   rm -f "$schema_transition_manifest"
   sync
@@ -855,10 +857,9 @@ case "$command" in
     [[ $# -eq 1 ]] || die "usage: $0 restore"
     acquire_release_lock
     if [[ -f "$schema_transition_manifest" ]]; then
-      # The marker is written only after the human client gate and durably
-      # flushed before migration. Always roll that exact transition forward;
-      # choosing current by schema compatibility can tear the release pair or
-      # revive a writer after its migration already committed.
+      # A marker can be visible before its first sync succeeds. Roll its exact
+      # target forward and sync before replay. Choosing current can tear the
+      # release pair or revive a writer after its migration already committed.
       validate_manifest "$schema_transition_manifest"
       validate_transition_candidate
       if [[ -f "$current_manifest" ]]; then

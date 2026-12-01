@@ -765,6 +765,25 @@ exit 0
 EOF
 cat >"$roll_bin/sync" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${MOCK_FINAL_SYNC_DIR:-}" ]]; then
+  marker="$RELEASE_STATE_DIR/schema-transition.pending"
+  if cmp -s "$MOCK_PROMOTED_CURRENT" "$RELEASE_STATE_DIR/current.env" \
+    && cmp -s "$MOCK_PROMOTED_PREVIOUS" "$RELEASE_STATE_DIR/previous.env" \
+    && [[ ! -e "$RELEASE_STATE_DIR/candidate.env" ]]; then
+    if [[ -f "$marker" ]]; then
+      cmp -s "$MOCK_PROMOTED_CURRENT" "$marker" || exit 79
+      cp "$marker" "$MOCK_FINAL_SYNC_DIR/pre-unlink-marker" || exit 79
+      if [[ "$MOCK_FINAL_SYNC_FAILURE" == before-unlink ]]; then
+        printf 'mock sync failed before marker unlink\n' >&2
+        exit 80
+      fi
+      : >"$MOCK_FINAL_SYNC_DIR/promoted-pair"
+    elif [[ -f "$MOCK_FINAL_SYNC_DIR/promoted-pair" && "$MOCK_FINAL_SYNC_FAILURE" == after-unlink ]]; then
+      printf 'mock sync failed after marker unlink\n' >&2
+      exit 81
+    fi
+  fi
+fi
 if [[ -n "${MOCK_COLD_RESTORE_RUN:-}" && -f "$RELEASE_STATE_DIR/schema-transition.pending" ]]; then
   if [[ "${MOCK_COLD_RESTORE_FAILURE:-}" == sync ]]; then
     printf 'mock cold restore sync failed\n' >&2
@@ -774,7 +793,26 @@ if [[ -n "${MOCK_COLD_RESTORE_RUN:-}" && -f "$RELEASE_STATE_DIR/schema-transitio
 fi
 exit 0
 EOF
-chmod +x "$roll_bin/docker" "$roll_bin/curl" "$roll_bin/sync"
+cat >"$roll_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${MOCK_GIT_STATUS_FAILURE:-}" ]]; then
+  case "${1:-}" in
+    checkout) printf 'checkout\n' >>"$MOCK_GIT_STATUS_LOG" ;;
+    status)
+      printf 'status\n' >>"$MOCK_GIT_STATUS_LOG"
+      if grep -Fqx checkout "$MOCK_GIT_STATUS_LOG"; then
+        [[ "$MOCK_GIT_STATUS_FAILURE" != post ]] || exit 82
+      else
+        [[ "$MOCK_GIT_STATUS_FAILURE" != pre ]] || exit 82
+      fi
+      ;;
+  esac
+fi
+exec "$MOCK_REAL_GIT" "$@"
+EOF
+export MOCK_REAL_GIT
+MOCK_REAL_GIT=$(command -v git)
+chmod +x "$roll_bin/docker" "$roll_bin/curl" "$roll_bin/sync" "$roll_bin/git"
 
 roll_marker=$(mktemp "$work/roll-marker.XXXXXX")
 write_manifest "$roll_marker" "$roll_sha"
@@ -1034,8 +1072,11 @@ for provision_failure in false true; do
         'diagnostic budget preflight failed' "$release" upgrade "$roll_marker"
       expect_fail 'diagnostic incomplete marker forbids rollback' \
         'diagnostic budget preflight failed' "$release" rollback "$roll_sha"
-      expect_fail 'diagnostic restore cannot recover allowance' \
-        'diagnostic budget cannot restore and resume' "$release" restore
+      (
+        flock -n 8
+        expect_fail 'diagnostic restore refuses before attempting the release lock' \
+          'diagnostic budget cannot restore and resume' "$release" restore
+      ) 8>"$diagnostic_state/release.lock"
       test "$(wc -l < "$diagnostic_log")" -eq "$before_retry"
     fi
   )
@@ -1063,6 +1104,98 @@ printf 'drill: ok   diagnostic probes precede migration and one-shot provisionin
 
 roll_base_manifest=$(mktemp "$work/roll-base.XXXXXX")
 write_manifest "$roll_base_manifest" "$roll_base_sha"
+
+for scope in ordinary qualification; do
+  for phase in pre post; do
+    guard_state=$(new_state)
+    cp "$roll_marker" "$guard_state/schema-transition.pending"
+    if [[ "$scope" == ordinary ]]; then
+      cp "$roll_base_manifest" "$guard_state/current.env"
+    fi
+    git -C "$roll_repo" checkout --quiet --detach "$roll_base_sha"
+    (
+      cd "$roll_repo"
+      export PATH="$roll_bin:$PATH" RELEASE_STATE_DIR="$guard_state"
+      if [[ "$scope" == qualification ]]; then
+        export RELEASE_COMPOSE_PROJECT=nwq-0123456789 RELEASE_CONTAINER_PREFIX=nwq-0123456789
+        export RELEASE_HTTP_BIND=127.0.0.1 RELEASE_HTTP_PORT=18080
+      fi
+      MOCK_GIT_STATUS_LOG="$guard_state/git" MOCK_GIT_STATUS_FAILURE="$phase" \
+        MOCK_DOCKER_LOG="$guard_state/docker" MOCK_CURL_LOG="$guard_state/curl" \
+        expect_fail "$scope restore rejects a failed $phase-checkout status" \
+          'cannot inspect working tree status' "$release" restore
+    )
+    if [[ "$phase" == pre ]]; then
+      test "$(cat "$guard_state/git")" = status
+      test "$(git -C "$roll_repo" rev-parse HEAD)" = "$roll_base_sha"
+    else
+      test "$(cat "$guard_state/git")" = "$(printf 'status\ncheckout\nstatus')"
+      test "$(git -C "$roll_repo" rev-parse HEAD)" = "$roll_sha"
+    fi
+    cmp "$roll_marker" "$guard_state/schema-transition.pending"
+    test ! -e "$guard_state/previous.env"
+    test ! -e "$guard_state/docker"
+    test ! -e "$guard_state/curl"
+    if [[ "$scope" == ordinary ]]; then
+      cmp "$roll_base_manifest" "$guard_state/current.env"
+    else
+      test ! -e "$guard_state/current.env"
+    fi
+  done
+done
+
+# The sync double observes the just-promoted pair and saves the real marker
+# before unlink. The retry fixtures model both possible post-crash namespaces.
+for boundary in before-unlink after-unlink; do
+  sync_state=$(new_state)
+  sync_log=$(mktemp -d "$work/final-sync.XXXXXX")
+  cp "$roll_base_manifest" "$sync_state/current.env"
+  cp "$roll_marker" "$sync_state/candidate.env"
+  cp "$roll_marker" "$sync_state/schema-transition.pending"
+  (
+    cd "$roll_repo"
+    PATH="$roll_bin:$PATH" RELEASE_STATE_DIR="$sync_state" \
+      MOCK_FINAL_SYNC_DIR="$sync_log" MOCK_FINAL_SYNC_FAILURE="$boundary" \
+      MOCK_PROMOTED_CURRENT="$roll_marker" MOCK_PROMOTED_PREVIOUS="$roll_base_manifest" \
+      expect_fail "restore reports a failed sync $boundary" \
+        "mock sync failed ${boundary/-/ marker }" "$release" restore
+  )
+  cmp "$roll_marker" "$sync_state/current.env"
+  cmp "$roll_base_manifest" "$sync_state/previous.env"
+  cmp "$roll_marker" "$sync_log/pre-unlink-marker"
+  test ! -e "$sync_state/candidate.env"
+  if [[ "$boundary" == before-unlink ]]; then
+    cmp "$sync_log/pre-unlink-marker" "$sync_state/schema-transition.pending"
+    test ! -e "$sync_log/promoted-pair"
+    continue
+  fi
+
+  test -f "$sync_log/promoted-pair"
+  test ! -e "$sync_state/schema-transition.pending"
+  for recovered in without-marker with-marker; do
+    retry_state=$(new_state)
+    cp "$sync_state/current.env" "$sync_state/previous.env" "$retry_state/"
+    manifest=current.env
+    if [[ "$recovered" == with-marker ]]; then
+      manifest=schema-transition.pending
+      cp "$sync_log/pre-unlink-marker" "$retry_state/$manifest"
+    fi
+    (
+      cd "$roll_repo"
+      PATH="$roll_bin:$PATH" RELEASE_STATE_DIR="$retry_state" \
+        MOCK_DOCKER_LOG="$retry_state/docker" MOCK_CURL_LOG="$retry_state/curl" \
+        expect_ok "restore after final-sync failure $recovered" '' "$release" restore
+    )
+    cmp "$sync_state/current.env" "$retry_state/current.env"
+    cmp "$sync_state/previous.env" "$retry_state/previous.env"
+    test ! -e "$retry_state/schema-transition.pending"
+    test ! -e "$retry_state/candidate.env"
+    test "$(grep -cF -- "--env-file $retry_state/$manifest run --rm --no-deps postgres-migrate" "$retry_state/docker")" = 1
+    grep -Fxq -- '--fail --silent --show-error http://localhost/health' "$retry_state/curl"
+    grep -Fxq -- '--fail --silent --show-error http://localhost/ready' "$retry_state/curl"
+  done
+done
+
 roll_upgrade_state=$(new_state)
 cp "$roll_base_manifest" "$roll_upgrade_state/current.env"
 cp "$roll_marker" "$roll_upgrade_state/schema-transition.pending"

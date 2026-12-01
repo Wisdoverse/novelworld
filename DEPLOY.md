@@ -528,6 +528,12 @@ Diagnostic 模式生效时，`restore` 在获得发布锁之前退出，不进�
 之后、`sync` 返回之前，标记可能已经在当前发布状态目录中可见；此时迁移尚未开始，但
 `restore` 检查时看到该标记，仍走“标记存在”的分支。
 
+发布脚本在 checkout 前后都要求 `git status` 执行成功且输出为空。提升后，脚本先
+同步 current、previous（如存在）及 candidate 的删除，再移除标记并再次同步。
+第一次同步失败时保留标记。最后一次同步失败时命令仍报错，此时提升后的 manifest
+已经成功同步，标记已从当前目录移除。主机崩溃重启后按实际状态运行 `restore`：
+若原标记重新出现，恢复其确切目标；若标记不存在，恢复已提升的 current。
+
 `upgrade` 依次检查参数和 candidate 文件、获得发布锁、检查标记守卫，然后才验证
 `current.env` 和 candidate manifest。`rollback` 依次检查 SHA 参数、获得发布锁、验证
 `current.env`，然后才检查标记守卫。遗留 `rollback.pending` 保存的 manifest 在获得
