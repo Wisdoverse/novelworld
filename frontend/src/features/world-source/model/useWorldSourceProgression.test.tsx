@@ -610,6 +610,8 @@ describe('committed reader receipt schedules', () => {
       for (const [mock, wait] of [[api.confirm, 'receipt'], [api.world, 'world'], [api.savedProgress, 'progress']] as const) {
         expect(mock).toHaveBeenCalledTimes([...old.started, ...next.started].filter(read => read === wait).length);
       }
+      // The ordinary progress endpoint may initialize a row.
+      expect(api.progress).not.toHaveBeenCalled();
       expect(api.advance).not.toHaveBeenCalled();
       expect(api.source).not.toHaveBeenCalled();
     };
