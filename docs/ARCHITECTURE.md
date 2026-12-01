@@ -254,6 +254,28 @@ fixtures on PostgreSQL 18.6. The longest uncontended repository call replaced
 existing chapters in the 400-chapter fixture. It took 10.455 seconds from the
 call to its successful return.
 
+The import writer now inserts chapters and lore chunks with bounded `UNNEST`
+statements. One statement holds at most 128 chapters or 512 chunks, and at most
+1 MiB of binary array payloads. The limit includes the 20-byte header of each
+array. One chapter that exceeds the limit goes in a statement alone. A failed
+statement rolls back the whole acceptance or replacement transaction. The
+writer does not retry a batch.
+
+The same 400-chapter fixture has 4,001 chunks. On a disposable PostgreSQL 18.6
+instance, `pg_stat_statements` counted 13 writer statements per call. The
+per-row writer sent 4,801. A whole acceptance call sent 19 statements instead
+of 4,807, and a populated replacement sent 17 instead of 4,805.
+The statement gate requires observed calls in both insert classes and exactly
+400 inserted chapters and 4,001 inserted chunks before applying the 48-call cap.
+
+The latency comparison used 200 measured calls per revision and caller, in
+alternating blocks. Candidate p95 was 2.028 seconds for acceptance and 2.134
+seconds for replacement. Baseline p95 was 20.443 and 22.893 seconds. The shared
+host had a median load average near 80 on 12 CPUs, and CPU pressure near 90%.
+Host load dominated these times, so the latency result is inconclusive. The
+statement count is the gate.
+[Batched writer measurements](https://github.com/Wisdoverse/novelworld/pull/738).
+
 A renewal waiting behind a stage writer succeeded for the same active import
 attempt after commit. After import completion, renewal returned `false`.
 The planner rejected the separate 2,048-chapter stress fixture. The study
@@ -409,3 +431,56 @@ batches, and refresh the shelf; users must inspect the shelf before resubmitting
 unknown files. Batch credentials stay bound to the initiating session; a token change stops
 later submissions. No browser or proxy automatically retries an upload after
 an ambiguous outcome.
+
+### Chapter boundary repair preparation
+
+The Novel handler builds an ordered list of chapter indexes and expected boundary
+counts from one Unicode scalar count per chapter. The plan applies to the current
+chapter set. After each successful fenced write, the next round plans against the
+repaired set. The handler retains the three-round limit, eight-segment cumulative
+budget, two concurrent repairs, and admission check before writing each repair.
+
+For the local #740 measurement, use 120 contiguous, untitled chapters. Start
+each chapter at the beginning of the same string, cycle its Unicode scalars, and
+take exactly 10,000 scalars, except for zero-based indexes 7, 22, 37, 52, 67, 82,
+97, and 112, which take 70,000 each. The Rust string literal includes a blank
+line between repetitions.
+
+```rust
+"夜雨停了。 The travelers crossed the stone bridge and watched the river below.\n\n"
+```
+
+The fixture contains 1,904,800 UTF-8 bytes. The real import-budget preflight
+admits 274 of 640 planned dispatch slots, including 88 character scans, 152 canon
+scans, and 34 fixed slots. The eight suspects fit the segment limit. Each expects
+six boundaries and produces an 85,621-byte prompt.
+
+Save the checksum-identified script under “Reproduce the comparison” in
+[issue #740](https://github.com/Wisdoverse/novelworld/issues/740). From a
+checkout containing this change and commit `3ad8a27e`, run:
+
+```sh
+python3 benchmark_chapter_boundaries.py
+```
+
+The runner compares ordered indexes, expected counts, and full prompt bytes
+before timing. It uses 12 pairs of 40 preparations in one optimized process,
+reverses the order in every other pair, and excludes admission checks, database
+activity, and provider calls from timing.
+
+The original-only run preceded implementation. Its median was 5.508 ms of
+thread CPU time (4.900–6.635 ms block range) and 74.864 ms of elapsed time
+(12.302–226.149 ms). The paired run used optimized Rust 1.95.0 on Linux x86-64
+with 12 AMD EPYC 7763 vCPUs. All eight complete prompt strings matched byte for
+byte.
+
+| Time per full preparation | Baseline median (block range), ms | Candidate median (block range), ms | Baseline / candidate medians |
+| --- | ---: | ---: | ---: |
+| Thread CPU | 5.472 (4.623–6.525) | 2.607 (2.461–2.863) | 2.10× |
+| Elapsed | 49.593 (14.326–96.355) | 20.934 (5.936–84.302) | 2.37× |
+
+The host was heavily loaded. Individual paired CPU speedups ranged from 1.88×
+to 2.28×. Individual paired elapsed speedups ranged from 0.62× to 9.86×,
+with a 1.66× median, so elapsed speedup remains noisy. This measurement covers
+deterministic preparation on the fixture. Provider quality, import-to-Ready
+latency, and release qualification require separate evidence.
