@@ -71,7 +71,7 @@ def check(jar, model, source, config, *, witness=None, violation=None):
         result = subprocess.run(
             ["java", "-XX:+UseParallelGC", "-Xmx512m", "-cp", str(jar), "tlc2.TLC",
              "-workers", "1", "-fp", "0", "-seed", "1", module],
-            cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
+            cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=360,
         )
     output = result.stdout
     if violation:

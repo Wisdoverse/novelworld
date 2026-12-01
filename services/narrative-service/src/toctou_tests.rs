@@ -4838,11 +4838,20 @@ async fn lost_fact_ack_then_partial_progress_skips_projection_without_recommitti
     fixture
         .current_chapter
         .store(final_chapter, Ordering::SeqCst);
+    let mut entry = fixture.entry_context(source, Some(character_id));
+    entry
+        .character_goals
+        .push(crate::domain::entities::world_session::CharacterGoalRef {
+            id: "guard-the-gate".into(),
+            character_id,
+            description: "守住城门".into(),
+            source_chapters: vec![source],
+        });
     fixture
         .world_state
         .lock()
         .unwrap()
-        .start_open_world(&fixture.entry_context(source, Some(character_id)))
+        .start_open_world(&entry)
         .unwrap();
     fixture
         .acquire_next_world_turn
@@ -4866,7 +4875,10 @@ async fn lost_fact_ack_then_partial_progress_skips_projection_without_recommitti
         ),
         fixture.release_provider(),
     );
-    assert!(matches!(first, Err(NarrativeError::TurnOutcomeUnknown)));
+    assert!(
+        matches!(first, Err(NarrativeError::TurnOutcomeUnknown)),
+        "initial submission must reach the lost fact acknowledgement: {first:?}",
+    );
     assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 3);
     assert_eq!(fixture.finish_projection_calls.load(Ordering::SeqCst), 0);
@@ -4878,7 +4890,7 @@ async fn lost_fact_ack_then_partial_progress_skips_projection_without_recommitti
     assert_eq!(*fixture.saved_memory_ids.lock().unwrap(), only_fact);
     let committed = fixture.world_state.lock().unwrap().clone();
     assert_eq!(committed.open_world().unwrap().unwrap().turn_number, 1);
-    assert_eq!(committed.source_chapter_high_water().unwrap(), source);
+    assert_eq!(committed.source_chapter_high_water().unwrap(), Some(source));
 
     fixture.current_chapter.store(source, Ordering::SeqCst);
     // Novel omits the role at partial progress and Narrative decodes it as empty.
