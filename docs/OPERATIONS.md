@@ -201,6 +201,18 @@ provably fire (promtool unit tests), every target scrapes, the
 instance-down alert fires and resolves against a live service stop/start,
 and Grafana serves the dashboard.
 
+### Gateway request accounting
+
+`http_requests_in_flight` counts active Gateway metrics middleware calls. It
+rises when the middleware starts and falls when the response returns or the
+call is dropped. A future dropped before polling never enters the middleware.
+
+`http_requests_total` and the sample count of
+`http_request_duration_seconds` advance when the middleware returns a response,
+including error responses. Cancellation before that point contributes to
+neither metric. The accounting ends at response return, even if a response
+body is still streaming.
+
 ### Optional operator notifications
 
 Add [`docker-compose.alerting.yml`](../docker-compose.alerting.yml) after the base
