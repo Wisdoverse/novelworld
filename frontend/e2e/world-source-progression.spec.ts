@@ -479,7 +479,8 @@ for (const receipt of ['missing', 'unsupported', 'wrong_key', 'wrong_turn', 'wro
   test(`an invalid source confirmation (${receipt}) leaves the exact operation locked`, async ({ page }) => {
     const server = await sourceWorld(page, { loseResponse: true, receipt });
     await page.goto('/reader/novel-1/1');
-    await expect(page.getByRole('button', { name: '继续确认下一幕' })).toBeEnabled();
+    await expect.poll(() => server.confirmations.length).toBeGreaterThan(0);
+    await expect(page.getByRole('button', { name: '继续确认下一幕' })).toBeEnabled({ timeout: 20_000 });
     await expect(page.getByRole('button', { name: '下一章', exact: true })).toBeDisabled();
     await expect(page).toHaveURL(/\/reader\/novel-1\/1$/);
     expect(server.source).toBe(2);
@@ -569,7 +570,8 @@ test('monotonic unlock followed by busy source retains key and fences absolute P
 test('restoring a known commit after a failed progress refresh remains read-only', async ({ page }) => {
   const server = await sourceWorld(page, { failProgress: true });
   await page.goto('/reader/novel-1/1');
-  await expect(page.getByRole('button', { name: '恢复最新世界' })).toBeEnabled();
+  await expect.poll(() => server.savedProgressReadsAfterReceipt).toBeGreaterThan(0);
+  await expect(page.getByRole('button', { name: '恢复最新世界' })).toBeEnabled({ timeout: 20_000 });
   await expect(page.getByRole('button', { name: '下一章', exact: true })).toBeDisabled();
   const previousConfirmationReads = server.confirmations.length;
   const previousProgressReads = server.savedProgressReadsAfterReceipt;

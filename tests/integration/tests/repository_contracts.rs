@@ -23,7 +23,10 @@ use agent_service::{
 };
 use narrative_service::domain::{
     entities::{
-        game_rules::{ActionCheck, AdjudicationDecision},
+        game_rules::{
+            resolve_action_check, ActionCheck, AdjudicationDecision,
+            GameRuleTemplate as NarrativeGameRuleTemplate, PlayerRuleProfile, ResolutionMode,
+        },
         narrative_node::{NarrativeChoice, NarrativeNode, WorldState, WorldStateError},
         player_entity::PlayerEntity,
         world_session::{
@@ -36,7 +39,7 @@ use narrative_service::domain::{
     repositories::{
         BeginWorldTurn, CharacterContextSnapshotRepository, ChoiceCommit, MemoryProjectionStatus,
         NarrativeNodeRepository, UserChoiceRepository, WorldStateRepository, WorldTurnClaim,
-        WorldTurnRepository, WorldTurnStatus,
+        WorldTurnRepository, WorldTurnResult, WorldTurnStatus,
     },
     services::narrative_transition::{
         NarrativeTransition, RelationshipChange, TransitionEvent, TRANSITION_PROMPT_VERSION,
@@ -7054,27 +7057,20 @@ async fn world_entry_row_lock_wait_is_bounded_and_writes_nothing() {
 
 async fn seed_world_turn(pool: &PgPool) -> (Uuid, Uuid, WorldEntryContext) {
     let (user_id, novel_id) = seed_ready_novel(pool, "world-turn", "World turn contract").await;
-    let world_state_repo = PgWorldStateRepository::new(pool.clone());
-    world_state_repo
-        .get_or_create(user_id, novel_id)
-        .await
-        .unwrap();
-    let player = PlayerEntity::new(
+    let context = world_turn_entry_context();
+    start_world_turn_reader(
+        &PgWorldStateRepository::new(pool.clone()),
         user_id,
         novel_id,
-        1,
-        "云舟".into(),
-        "来自边城的地图学徒。".into(),
-        vec!["辨认古地图".into()],
-        Some("north-tower".into()),
-        vec!["旧地图".into()],
+        &context,
+        None,
     )
-    .unwrap();
-    world_state_repo
-        .create_player_entity(&player)
-        .await
-        .unwrap();
-    let context = WorldEntryContext {
+    .await;
+    (user_id, novel_id, context)
+}
+
+fn world_turn_entry_context() -> WorldEntryContext {
+    WorldEntryContext {
         series_setting: None,
         model_version: 1,
         checkpoint_chapter: 1,
@@ -7105,12 +7101,58 @@ async fn seed_world_turn(pool: &PgPool) -> (Uuid, Uuid, WorldEntryContext) {
             source_chapters: vec![2],
         }],
         character_goals: vec![],
-    };
+    }
+}
+
+async fn start_world_turn_reader(
+    world_state_repo: &PgWorldStateRepository,
+    user_id: Uuid,
+    novel_id: Uuid,
+    context: &WorldEntryContext,
+    template: Option<&NarrativeGameRuleTemplate>,
+) -> WorldState {
     world_state_repo
-        .start_open_world(user_id, novel_id, &context, None)
+        .get_or_create(user_id, novel_id)
         .await
         .unwrap();
-    (user_id, novel_id, context)
+    let rules = template.map_or_else(PlayerRuleProfile::narrative, |template| {
+        let profile = PlayerRuleProfile {
+            mode: ResolutionMode::Advanced,
+            canon_model_version: Some(template.canon_model_version),
+            template_schema_version: Some(template.schema_version),
+            template_prompt_version: Some(template.prompt_version.clone()),
+            attributes: template
+                .attributes
+                .iter()
+                .map(|attribute| (attribute.key.clone(), attribute.default_score))
+                .collect(),
+            series_binding: None,
+        };
+        profile
+            .validate_initial_allocation_against(template)
+            .unwrap();
+        profile
+    });
+    let player = PlayerEntity::new_with_rules(
+        user_id,
+        novel_id,
+        1,
+        "云舟".into(),
+        "来自边城的地图学徒。".into(),
+        vec!["辨认古地图".into()],
+        Some("north-tower".into()),
+        vec!["旧地图".into()],
+        rules,
+    )
+    .unwrap();
+    world_state_repo
+        .create_player_entity(&player)
+        .await
+        .unwrap();
+    world_state_repo
+        .start_open_world(user_id, novel_id, context, template)
+        .await
+        .unwrap()
 }
 
 const PENDING_PROJECTION_SCAN_TEST_LOCK: i64 = 0x4E57_5052_4F4A;
@@ -8458,168 +8500,269 @@ async fn world_turn_replay_does_not_advance_state() {
 }
 
 #[tokio::test]
-async fn world_turn_journal_rebuilds_equivalent_state() {
+async fn world_turn_generated_journals_rebuild_each_reader_state() {
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(&db_url())
         .await
         .unwrap();
-    let (user_id, novel_id, context) = seed_world_turn(&pool).await;
-    let world_state_repo = PgWorldStateRepository::new(pool.clone());
-    let pre_state = world_state_repo
-        .get_or_create(user_id, novel_id)
-        .await
-        .unwrap();
-    let repo = PgWorldTurnRepository::new(pool.clone());
-    let claim = world_turn_claim(user_id, novel_id);
-    let transition = world_turn_transition();
-    let attempt = match repo.begin_turn(&claim).await.unwrap() {
-        BeginWorldTurn::Acquired { attempt, .. } => attempt,
-        result => panic!("unexpected reservation: {result:?}"),
-    };
-    let completed = repo
-        .complete_turn(&claim, attempt, &transition, &context)
-        .await
-        .unwrap();
-    // Rebuilding from the committed journal must reproduce equivalent
-    // authoritative state (H4 exit evidence: checkpoint + journal replay).
-    let journal = repo.journal(user_id, novel_id, 100).await.unwrap();
-    assert_eq!(journal.len(), 1);
-    let entry = &journal[0];
-    assert_eq!(entry.turn_id, claim.id);
-    assert_eq!(entry.action, claim.action);
-    assert_eq!(entry.transition, transition);
-    let mut rebuilt = pre_state;
-    rebuilt
-        .apply_world_turn(entry.turn_id, &entry.action, &entry.transition, &context)
-        .unwrap();
-    assert_eq!(rebuilt.state, completed.world_state.state);
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn world_turn_multi_turn_journal_rebuilds_equivalent_state() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
-    let (user_id, novel_id, context) = seed_world_turn(&pool).await;
-    let world_state_repo = PgWorldStateRepository::new(pool.clone());
-    // The turn-0 checkpoint the journal must rebuild from.
-    let checkpoint = world_state_repo
-        .get_or_create(user_id, novel_id)
-        .await
-        .unwrap();
-    let repo = PgWorldTurnRepository::new(pool.clone());
-
-    // Turn 1: travel to the tower, witness the siege event, gain a map.
-    let claim1 = world_turn_claim(user_id, novel_id);
-    let attempt1 = world_turn_acquire(&repo, &claim1).await;
-    let transition1 = WorldTurnTransition {
-        schema_version: WORLD_TURN_SCHEMA_VERSION,
-        prompt_version: WORLD_TURN_PROMPT_VERSION.into(),
-        canon_model_version: 1,
-        canonical_checkpoint_chapter: 1,
-        rendered_narrative: "你赶到北塔,目睹围城开始。".into(),
-        events: vec![TransitionEvent {
-            summary: "玩家目睹围城".into(),
-            actor_character_ids: vec![],
-            location_id: Some("north-tower".into()),
-        }],
-        relationship_changes: vec![],
-        location_changes: vec![],
-        thread_changes: vec![],
-        player_location_id: Some("north-tower".into()),
-        inventory_additions: vec!["隐秘地图".into()],
-        inventory_removals: vec![],
-        knowledge_discoveries: vec![],
-        faction_changes: vec![],
-        attribute_changes: vec![],
-        canonical_event_change: Some(CanonicalEventChange {
-            event_id: "siege-event".into(),
-            status: CanonicalEventStatus::Witnessed,
-            reason: "玩家目睹围城".into(),
-        }),
-    };
-    repo.complete_turn(&claim1, attempt1, &transition1, &context)
-        .await
-        .unwrap();
-    assert!(repo
-        .finish_memory_projection(
-            claim1.id,
-            user_id,
-            novel_id,
-            MemoryProjectionStatus::Skipped,
-        )
-        .await
-        .unwrap());
-
-    // Turn 2: travel to the harbor, learn its secret.
-    let claim2 = WorldTurnClaim {
-        expected_source_chapter: None,
-        id: Uuid::new_v4(),
-        user_id,
-        novel_id,
-        request_fingerprint: vec![8; 32],
-        action: world_turn_action_to("harbor", "前往港湾"),
-        expected_turn_number: 1,
-        resolution: None,
-    };
-    let attempt2 = world_turn_acquire(&repo, &claim2).await;
-    let transition2 = WorldTurnTransition {
-        schema_version: WORLD_TURN_SCHEMA_VERSION,
-        prompt_version: WORLD_TURN_PROMPT_VERSION.into(),
-        canon_model_version: 1,
-        canonical_checkpoint_chapter: 1,
-        rendered_narrative: "你在港湾发现走私船的暗号。".into(),
-        events: vec![TransitionEvent {
-            summary: "玩家发现暗号".into(),
-            actor_character_ids: vec![],
-            location_id: Some("harbor".into()),
-        }],
-        relationship_changes: vec![],
-        location_changes: vec![],
-        thread_changes: vec![],
-        player_location_id: Some("harbor".into()),
-        inventory_additions: vec![],
-        inventory_removals: vec![],
-        knowledge_discoveries: vec!["港湾有走私暗号".into()],
-        faction_changes: vec![],
-        attribute_changes: vec![],
-        canonical_event_change: None,
-    };
-    let completed = repo
-        .complete_turn(&claim2, attempt2, &transition2, &context)
-        .await
-        .unwrap();
-
-    // Rebuilding from the turn-0 checkpoint through the committed journal
-    // must reproduce the final world state exactly (H4 exit evidence).
-    let journal = repo.journal(user_id, novel_id, 100).await.unwrap();
-    assert_eq!(journal.len(), 2);
-    assert_eq!(journal[0].turn_number, 1);
-    assert_eq!(journal[1].turn_number, 2);
-    let mut rebuilt = checkpoint;
-    for entry in &journal {
-        rebuilt
-            .apply_world_turn(entry.turn_id, &entry.action, &entry.transition, &context)
+    let (owner, novel) = seed_ready_novel(&pool, "world-turn", "World turn contract").await;
+    let reader = insert_test_user(&pool, "world-turn-reader").await;
+    let catalog = NovelPgRepository::new(pool.clone());
+    for user in [owner, reader] {
+        catalog
+            .attach_to_user(user, novel, DeviationMode::Creative)
+            .await
             .unwrap();
     }
-    assert_eq!(rebuilt.state, completed.world_state.state);
-    assert_eq!(rebuilt.open_world().unwrap().unwrap().turn_number, 2);
-    let player = rebuilt.player_entity().unwrap().unwrap();
-    assert_eq!(player.location_id.as_deref(), Some("harbor"));
-    assert!(player.inventory.contains(&"隐秘地图".to_string()));
-    assert!(player
-        .discovered_knowledge
-        .contains(&"港湾有走私暗号".to_string()));
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
+    let context = world_turn_entry_context();
+    let template: NarrativeGameRuleTemplate =
+        serde_json::from_value(serde_json::to_value(test_basic_game_rule_template(novel)).unwrap())
+            .unwrap();
+    let users = [owner, reader];
+    let state_repo = PgWorldStateRepository::new(pool.clone());
+    let repo = PgWorldTurnRepository::new(pool.clone());
+    let checkpoints = [
+        start_world_turn_reader(&state_repo, owner, novel, &context, Some(&template)).await,
+        start_world_turn_reader(&state_repo, reader, novel, &context, Some(&template)).await,
+    ];
+    let mut authorities = checkpoints.clone();
+    let mut histories: [Vec<(WorldTurnClaim, WorldTurnResult)>; 2] = [Vec::new(), Vec::new()];
+
+    // Interleave distinct clocks and leave the other reader's projection pending.
+    for index in [0, 1, 1, 0, 1, 0, 0] {
+        let user = users[index];
+        let turn = histories[index].len();
+        let other = 1 - index;
+        if let Some((previous, _)) = histories[index].last() {
+            assert!(
+                repo.finish_memory_projection(
+                    previous.id,
+                    user,
+                    novel,
+                    MemoryProjectionStatus::Skipped,
+                )
+                .await
+                .unwrap()
+            );
+        }
+        let mut request = world_turn_claim_at(user, novel, turn as i64);
+        request.request_fingerprint = vec![((index + 1) * 10 + turn) as u8; 32];
+        let mut transition = world_turn_transition();
+        match turn {
+            0 => {
+                transition.rendered_narrative = "你赶到北塔,目睹围城开始。".into();
+                transition.events[0].summary = "玩家目睹围城".into();
+                transition.inventory_additions = vec![format!("隐秘地图-{index}")];
+                transition.canonical_event_change = Some(CanonicalEventChange {
+                    event_id: "siege-event".into(),
+                    status: CanonicalEventStatus::Witnessed,
+                    reason: "玩家目睹围城".into(),
+                });
+            }
+            1 => {
+                request.action = world_turn_action_to("harbor", "前往港湾");
+                transition.rendered_narrative = "你在港湾发现走私船的暗号。".into();
+                transition.events[0].summary = "玩家发现暗号".into();
+                transition.events[0].location_id = Some("harbor".into());
+                transition.player_location_id = Some("harbor".into());
+                transition.knowledge_discoveries = vec![format!("港湾有走私暗号-{index}")];
+            }
+            2 => {
+                transition.rendered_narrative = "你抵达北塔，丢掉了旧地图。".into();
+                transition.events[0].summary = "玩家丢掉旧地图".into();
+                transition.inventory_removals = vec!["旧地图".into()];
+            }
+            _ => {
+                request.action = WorldAction {
+                    kind: WorldActionKind::Investigate,
+                    target_id: Some("harbor".into()),
+                    intent: "调查走私暗号".into(),
+                };
+                transition.rendered_narrative = "你在港湾查明了走私船的去向。".into();
+                transition.events[0].summary = "玩家查明走私船去向".into();
+                transition.events[0].location_id = Some("harbor".into());
+                transition.player_location_id = None;
+                transition.knowledge_discoveries = vec!["查明走私船去向".into()];
+            }
+        }
+
+        let decision = match (index, turn) {
+            (1, 1) => AdjudicationDecision::EasyCheck,
+            (0, 2) => AdjudicationDecision::HardCheck,
+            _ => AdjudicationDecision::TemplateFallback,
+        };
+        let player = authorities[index].player_entity().unwrap().unwrap();
+        request.resolution = Some(
+            resolve_action_check(&template, &player.rules, request.action.kind, 14)
+                .unwrap()
+                .with_pending_adjudication(),
+        );
+        let mut attempt = world_turn_acquire(&repo, &request).await;
+        let frozen = repo
+            .settle_adjudication(&request, attempt, decision)
+            .await
+            .unwrap()
+            .unwrap();
+        let lost = decision == AdjudicationDecision::HardCheck;
+        assert_eq!(frozen.succeeded, !lost);
+        assert_eq!(frozen.roll, 14);
+        let claim = WorldTurnClaim {
+            resolution: Some(frozen),
+            ..request.clone()
+        };
+        if decision == AdjudicationDecision::EasyCheck {
+            assert!(repo
+                .fail_turn(request.id, attempt, "test_retry")
+                .await
+                .unwrap());
+            let BeginWorldTurn::Acquired {
+                claim: resumed,
+                attempt: next_attempt,
+            } = repo.begin_turn(&request).await.unwrap()
+            else {
+                panic!("failed to reclaim turn {turn} for reader {index}");
+            };
+            assert_eq!(*resumed, claim);
+            assert_eq!(next_attempt, attempt + 1);
+            attempt = next_attempt;
+        }
+
+        let mut invalid = transition.clone();
+        if !lost {
+            invalid
+                .inventory_removals
+                .push("missing inventory item".into());
+        }
+        let rejected = repo
+            .complete_turn(&claim, attempt, &invalid, &context)
+            .await
+            .unwrap_err();
+        let reason = if lost {
+            "failed action must not change player state"
+        } else {
+            "player does not hold inventory item"
+        };
+        assert!(rejected.to_string().contains(reason), "{rejected:#}");
+        assert_eq!(
+            state_repo.get(user, novel).await.unwrap().unwrap(),
+            authorities[index],
+        );
+        assert_eq!(repo.journal(user, novel, 100).await.unwrap().len(), turn);
+
+        if lost {
+            transition.rendered_narrative = "你试图前往北塔，但未能抵达。".into();
+            transition.events = vec![TransitionEvent {
+                summary: "玩家行动检定失败，主要意图未实现".into(),
+                actor_character_ids: vec![],
+                location_id: None,
+            }];
+            transition.player_location_id = None;
+            transition.inventory_removals.clear();
+        }
+        let completed = repo
+            .complete_turn(&claim, attempt, &transition, &context)
+            .await
+            .unwrap();
+        if lost {
+            assert_eq!(
+                completed.world_state.player_entity().unwrap(),
+                authorities[index].player_entity().unwrap(),
+            );
+        }
+        assert_eq!(completed.resolution, claim.resolution);
+        assert_eq!(completed.transition, transition);
+        if (index, turn) == (0, 0) {
+            assert_eq!(
+                repo.begin_turn(&WorldTurnClaim {
+                    user_id: reader,
+                    ..request.clone()
+                })
+                .await
+                .unwrap(),
+                BeginWorldTurn::Conflict,
+            );
+            assert_eq!(
+                repo.begin_turn(&WorldTurnClaim {
+                    id: Uuid::new_v4(),
+                    ..request.clone()
+                })
+                .await
+                .unwrap(),
+                BeginWorldTurn::Stale,
+            );
+        }
+
+        authorities[index] = state_repo.get(user, novel).await.unwrap().unwrap();
+        assert_eq!(authorities[index], completed.world_state);
+        assert_eq!(
+            state_repo.get(users[other], novel).await.unwrap().unwrap(),
+            authorities[other],
+        );
+        histories[index].push((request, completed));
+    }
+
+    // Replay the ordered deltas with persisted checks, and compare every prefix.
+    for (index, mut rebuilt) in checkpoints.into_iter().enumerate() {
+        let journal = repo.journal(users[index], novel, 100).await.unwrap();
+        assert_eq!(journal.len(), histories[index].len());
+        for (offset, (entry, (request, completed))) in
+            journal.iter().zip(&histories[index]).enumerate()
+        {
+            assert_eq!(entry.turn_number, offset as i64 + 1);
+            assert_eq!(entry.turn_id, request.id);
+            assert_eq!(entry.action, request.action);
+            assert_eq!(entry.transition, completed.transition);
+            assert_eq!(entry.resolution, completed.resolution);
+            rebuilt
+                .apply_world_turn_with_check(
+                    entry.turn_id,
+                    &entry.action,
+                    &entry.transition,
+                    &context,
+                    entry.resolution.as_ref(),
+                )
+                .unwrap();
+            assert_eq!(rebuilt.state, completed.world_state.state);
+            let session = rebuilt.open_world().unwrap().unwrap();
+            assert_eq!(session.turn_number, entry.turn_number);
+            assert_eq!(session.world_time, entry.turn_number);
+            assert_eq!(
+                session.canonical_events[0].status,
+                CanonicalEventStatus::Witnessed
+            );
+        }
+        let player = rebuilt.player_entity().unwrap().unwrap();
+        assert_eq!(
+            player.location_id.as_deref(),
+            Some(if index == 0 { "harbor" } else { "north-tower" })
+        );
+        assert!(player.inventory.contains(&format!("隐秘地图-{index}")));
+        assert_eq!(
+            player.inventory.iter().any(|item| item == "旧地图"),
+            index == 0
+        );
+        assert!(player
+            .discovered_knowledge
+            .contains(&format!("港湾有走私暗号-{index}")));
+
+        // Exact-key reuse after later commits returns the original terminal result.
+        let (first, original) = &histories[index][0];
+        assert_eq!(
+            repo.begin_turn(first).await.unwrap(),
+            BeginWorldTurn::Completed {
+                result: Box::new(original.clone()),
+                memory_projection: MemoryProjectionStatus::Skipped,
+            }
+        );
+        assert_eq!(
+            state_repo.get(users[index], novel).await.unwrap().unwrap(),
+            authorities[index]
+        );
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1 OR id = $2")
+        .bind(reader)
+        .bind(owner)
         .execute(&pool)
         .await
         .unwrap();

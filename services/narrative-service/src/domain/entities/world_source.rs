@@ -189,7 +189,11 @@ impl WorldState {
         let last_advanced_sequence = session
             .canonical_events
             .iter()
-            .filter(|event| event.advanced_at_world_time.is_some())
+            // Legacy sessions record the outcome even when the advancement time is absent.
+            .filter(|event| {
+                event.advanced_at_world_time.is_some()
+                    || event.status != CanonicalEventStatus::Scheduled
+            })
             .map(|event| event.event.sequence)
             .max()
             .unwrap_or(0);
@@ -290,7 +294,10 @@ mod tests {
         world_session::{WorldEntryContext, WorldSession},
     };
 
-    fn world() -> WorldState {
+    fn world(
+        unlocked_through_chapter: i32,
+        scheduled_events: Vec<ScheduledCanonEvent>,
+    ) -> WorldState {
         let mut state = WorldState::new(Uuid::new_v4(), Uuid::new_v4());
         let player = PlayerEntity::new(
             state.user_id,
@@ -308,7 +315,7 @@ mod tests {
             series_setting: None,
             model_version: 1,
             checkpoint_chapter: 1,
-            unlocked_through_chapter: 1,
+            unlocked_through_chapter,
             characters: vec![],
             locations: vec![],
             factions: vec![],
@@ -318,7 +325,7 @@ mod tests {
                 id: "old-thread".into(),
                 name: "旧事件".into(),
             }],
-            scheduled_events: vec![],
+            scheduled_events,
             character_goals: vec![],
         };
         state.start_open_world(&context).unwrap();
@@ -362,7 +369,7 @@ mod tests {
 
     #[test]
     fn source_admission_preserves_origin_overlay_and_legacy_bytes() {
-        let mut state = world();
+        let mut state = world(1, vec![]);
         let before = state.open_world().unwrap().unwrap();
         let legacy_json = serde_json::to_value(&before).unwrap();
         assert!(legacy_json.get("source_context").is_none());
@@ -405,11 +412,89 @@ mod tests {
         assert_eq!(second.entry_context, before.entry_context);
         assert_eq!(second.canonical_events[0], first.canonical_events[0]);
         assert_eq!(state.source_chapter_high_water().unwrap(), Some(3));
+
+        state.state["open_world"]["source_context"]["threads"][0]["name"] =
+            serde_json::json!("Changed origin");
+        assert!(
+            matches!(state.open_world(), Err(WorldStateError::InvalidWorldSession(reason))
+            if reason.contains("rewrites its sealed origin"))
+        );
+    }
+
+    #[test]
+    fn source_admission_preserves_visited_event_order_with_or_without_legacy_time() {
+        use crate::domain::entities::world_session::CanonicalEventStatus::*;
+
+        let command = WorldSourceCommand {
+            expected_turn_number: 1,
+            expected_source_chapter: 2,
+            target_chapter: 3,
+        };
+        let old_event = ScheduledCanonEvent {
+            id: "old-event".into(),
+            sequence: 2,
+            ..delta(1).scheduled_events[0].definition.clone()
+        };
+        let state = world(2, vec![old_event]);
+        for status in [
+            Scheduled, Occurred, Witnessed, Assisted, Obstructed, Delayed, Redirected, Prevented,
+        ] {
+            for time in [None, Some(1)] {
+                let mut legacy = state.clone();
+                let mut session = legacy.open_world().unwrap().unwrap();
+                (session.turn_number, session.world_time) = (1, 1);
+                let existing = &mut session.canonical_events[0];
+                existing.status = status;
+                existing.reason = (status != Scheduled).then(|| "Prior event outcome".into());
+                existing.advanced_at_world_time = time;
+                legacy.state["open_world"] = serde_json::to_value(&session).unwrap();
+                let saved = &legacy.state["open_world"];
+                assert_eq!(saved["schema_version"], 1);
+                assert!(saved.get("source_context").is_none());
+                assert_eq!(
+                    saved["canonical_events"][0]
+                        .get("advanced_at_world_time")
+                        .is_some(),
+                    time.is_some()
+                );
+                assert_eq!(legacy.open_world().unwrap().unwrap(), session);
+
+                for sequence in [1, 3] {
+                    let mut candidate = legacy.clone();
+                    let mut source = delta(2);
+                    source.scheduled_events[0].definition.sequence = sequence;
+                    let result = candidate.extend_world_source(&command, &source);
+                    if sequence == 1 && (status != Scheduled || time.is_some()) {
+                        let error = result.unwrap_err();
+                        assert!(
+                            matches!(error.downcast_ref(), Some(WorldSourceError::OrderConflict)),
+                            "{status:?}, {time:?}: {error}"
+                        );
+                        assert_eq!(candidate, legacy);
+                    } else {
+                        result.unwrap();
+                        let admitted = candidate.open_world().unwrap().unwrap();
+                        assert_eq!((admitted.turn_number, admitted.world_time), (1, 1));
+                        assert_eq!(admitted.context().unlocked_through_chapter, 3);
+                        let new_index = usize::from(sequence == 3);
+                        assert_eq!(
+                            admitted.canonical_events[1 - new_index],
+                            session.canonical_events[0]
+                        );
+                        assert_eq!(
+                            admitted.canonical_events[new_index].event,
+                            source.scheduled_events[0].definition
+                        );
+                        assert_eq!(admitted.canonical_events[new_index].status, Scheduled);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn mixed_future_authority_wrong_scope_and_stale_source_are_atomic_rejections() {
-        let state = world();
+        let state = world(1, vec![]);
         let command = WorldSourceCommand {
             expected_turn_number: 0,
             expected_source_chapter: 1,
@@ -437,7 +522,7 @@ mod tests {
 
     #[test]
     fn new_goals_use_source_upper_without_relaxing_origin_and_old_ids_never_overwrite() {
-        let mut state = world();
+        let mut state = world(1, vec![]);
         let mut source = delta(1);
         let actor = Uuid::new_v4();
         source.characters.push(SourceDefinition {

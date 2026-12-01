@@ -153,7 +153,16 @@ missing events may be filled from an eligible frozen canon event or goal. On a
 failed advanced check, model-proposed effects are discarded and only the
 neutral failed attempt plus source-backed character continuations are stored;
 characters with no source-backed continuation receive no invented action.
-Each reader's committed action advances only their world time by one step.
+Each committed action advances that reader's turn number and world time by one,
+including an unsuccessful D20 check. A rejected action preserves the world
+state. A reader who still has access can repeat the exact completed request
+with its original key to retrieve the saved result.
+
+The turn journal returns up to 100 committed turns in order. Within one source
+chapter, replay from the preceding world checkpoint uses each stored action,
+transition and dice check, if present. To cross a chapter admission during
+replay, use the admitted source at that point or resume from a later checkpoint.
+
 Each template's initial attribute scores stay within 8–15 and a fixed point
 budget; readers may redistribute points only within that budget. Checks use
 `floor((score - 10) / 2)` as the modifier. A successful advanced turn may change

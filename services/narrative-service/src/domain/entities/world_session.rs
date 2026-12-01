@@ -1392,51 +1392,30 @@ impl WorldSession {
         {
             return invalid("invalid or oversized world session");
         }
-        self.entry_context.validate()?;
-        self.context().validate_source()?;
-        let active = self.context();
-        if active.checkpoint_chapter != self.entry_context.checkpoint_chapter
-            || active.model_version != self.entry_context.model_version
-            || active.series_setting != self.entry_context.series_setting
-            || active.unlocked_through_chapter < self.entry_context.unlocked_through_chapter
-            || !self
-                .entry_context
-                .characters
-                .iter()
-                .all(|v| active.characters.contains(v))
-            || !self
-                .entry_context
-                .locations
-                .iter()
-                .all(|v| active.locations.contains(v))
-            || !self
-                .entry_context
-                .factions
-                .iter()
-                .all(|v| active.factions.contains(v))
-            || !self
-                .entry_context
-                .hard_rules
-                .iter()
-                .all(|v| active.hard_rules.contains(v))
-            || !self
-                .entry_context
-                .threads
-                .iter()
-                .all(|v| active.threads.contains(v))
-            || !self
-                .entry_context
-                .scheduled_events
-                .iter()
-                .all(|v| active.scheduled_events.contains(v))
-            || !self
-                .entry_context
-                .character_goals
-                .iter()
-                .all(|v| active.character_goals.contains(v))
-            || active.dead_character_ids != self.entry_context.dead_character_ids
-        {
-            return invalid("active source context rewrites its sealed origin");
+        let origin = &self.entry_context;
+        origin.validate()?;
+        // The entry goal citation bound cannot exceed the unlocked chapter.
+        if let Some(active) = &self.source_context {
+            fn contains_all<T: PartialEq>(current: &[T], origin: &[T]) -> bool {
+                origin.iter().all(|item| current.contains(item))
+            }
+
+            active.validate_source()?;
+            if active.checkpoint_chapter != origin.checkpoint_chapter
+                || active.model_version != origin.model_version
+                || active.series_setting != origin.series_setting
+                || active.unlocked_through_chapter < origin.unlocked_through_chapter
+                || !contains_all(&active.characters, &origin.characters)
+                || !contains_all(&active.locations, &origin.locations)
+                || !contains_all(&active.factions, &origin.factions)
+                || !contains_all(&active.hard_rules, &origin.hard_rules)
+                || !contains_all(&active.threads, &origin.threads)
+                || !contains_all(&active.scheduled_events, &origin.scheduled_events)
+                || !contains_all(&active.character_goals, &origin.character_goals)
+                || active.dead_character_ids != origin.dead_character_ids
+            {
+                return invalid("active source context rewrites its sealed origin");
+            }
         }
         if let Some(template) = &self.game_rules {
             template
@@ -1726,11 +1705,11 @@ mod tests {
     use super::*;
     use crate::domain::entities::{
         game_rules::{
-            resolve_action_check, GameActionRule, GameAttribute, PlayerRuleProfile, ResolutionMode,
-            GAME_RULE_PROMPT_VERSION,
+            resolve_action_check, AdjudicationDecision, GameActionRule, GameAttribute,
+            PlayerRuleProfile, ResolutionMode, GAME_RULE_PROMPT_VERSION,
         },
-        narrative_node::WorldState,
-        player_entity::PlayerEntity,
+        narrative_node::{WorldState, WorldStateError},
+        player_entity::{PlayerEntity, RelationshipState},
     };
     use crate::domain::services::narrative_transition::{
         LocationChange, RelationshipChange, ThreadChange, ThreadStatus, TransitionEvent,
@@ -2011,6 +1990,232 @@ mod tests {
             total: roll,
             succeeded,
             adjudication: None,
+        }
+    }
+
+    #[test]
+    fn generated_turn_histories_preserve_atomicity_clocks_and_frozen_replay() {
+        #[derive(Clone, Copy, Debug)]
+        enum Command {
+            Inventory,
+            Attribute,
+            DiceLoss,
+            InvalidThreads,
+        }
+
+        let character_id = Uuid::new_v4();
+        let mut context = context(character_id);
+        context.scheduled_events[0].death_character_ids.clear();
+        let (initial, template) = advanced_state(&context);
+        let mut initial_player = initial.player_entity().unwrap().unwrap();
+        initial_player.inventory = (0..31).map(|id| format!("initial-{id}")).collect();
+        let action = WorldAction {
+            kind: WorldActionKind::Investigate,
+            target_id: Some("spy".into()),
+            intent: "Investigate the gate".into(),
+        };
+        let commands = [
+            Command::Inventory,
+            Command::Attribute,
+            Command::DiceLoss,
+            Command::InvalidThreads,
+        ];
+        // v1 narrative replay has a separate fixture with no D20 check.
+        for version in [
+            WORLD_TURN_PROMPT_VERSION,
+            LEGACY_D20_WORLD_TURN_PROMPT_VERSION,
+            LEGACY_ADJUDICATED_WORLD_TURN_PROMPT_VERSION,
+        ] {
+            for (delta, score, cap, relationship, standing) in
+                [(1, 19, 20, 99, 99), (-1, 2, 1, 1, -99)]
+            {
+                let mut player = initial_player.clone();
+                player.rules.attributes.insert("insight".into(), score);
+                player.relationships.insert(
+                    character_id,
+                    RelationshipState {
+                        score: relationship,
+                        last_change: "Earlier event".into(),
+                    },
+                );
+                player.faction_standing.insert("guard".into(), standing);
+                let mut checkpoint = initial.clone();
+                checkpoint.state["player_entity"] = serde_json::to_value(&player).unwrap();
+                checkpoint.state["open_world"]["world_time"] = 7.into();
+
+                for history in 0..commands.len().pow(3) {
+                    let mut world = checkpoint.clone();
+                    let mut expected = player.clone();
+                    let mut journal = Vec::new();
+                    for index in 0..3 {
+                        let command =
+                            commands[(history / commands.len().pow(index)) % commands.len()];
+                        let case = format!("{version}, delta {delta:+}, history {history}, step {index}: {command:?}");
+                        let item = format!("item-{index}");
+                        let mut raw = serde_json::json!({
+                            "schema_version": 1,
+                            "rendered_narrative": "你在城门寻找线索。",
+                            "events": [{"summary": "The reader searches the gate.", "actor_character_ids": [], "location_id": "gate"}]
+                        });
+                        match command {
+                            Command::Inventory | Command::DiceLoss => {
+                                raw["inventory_additions"] = serde_json::json!([item])
+                            }
+                            Command::Attribute => {
+                                raw["attribute_changes"] = serde_json::json!([{"attribute_key":"insight", "delta":delta, "reason":"Observed clues", "event_index":0}]);
+                                raw["relationship_changes"] = serde_json::json!([{"character_id":character_id, "delta":5 * delta, "reason":"Observed clues"}]);
+                                raw["faction_changes"] = serde_json::json!([{"faction_id":"guard", "delta":5 * delta, "reason":"Observed clues"}]);
+                            }
+                            Command::InvalidThreads => {
+                                raw["knowledge_discoveries"] = serde_json::json!([item])
+                            }
+                        }
+                        let d20_loss = matches!(command, Command::DiceLoss);
+                        let legacy_d20 = version == LEGACY_D20_WORLD_TURN_PROMPT_VERSION;
+                        let roll = if legacy_d20 && !d20_loss { 20 } else { 1 };
+                        let check = resolve_action_check(
+                            &template,
+                            &world.player_entity().unwrap().unwrap().rules,
+                            action.kind,
+                            roll,
+                        )
+                        .unwrap();
+                        let check = if legacy_d20 {
+                            check
+                        } else {
+                            assert!(!check.succeeded, "unadjudicated roll: {case}");
+                            check
+                                .with_pending_adjudication()
+                                .settle_adjudication(if d20_loss {
+                                    AdjudicationDecision::StandardCheck
+                                } else {
+                                    AdjudicationDecision::AutomaticSuccess
+                                })
+                                .unwrap()
+                        };
+                        assert_eq!(check.succeeded, !d20_loss, "{case}");
+                        let mut transition = parse_world_turn_transition_with_check(
+                            &raw.to_string(),
+                            &action,
+                            &context,
+                            &world.open_world().unwrap().unwrap(),
+                            Some(&check),
+                        )
+                        .unwrap();
+                        transition.prompt_version = version.into();
+                        if version != WORLD_TURN_PROMPT_VERSION {
+                            transition.events.truncate(1);
+                        }
+
+                        let mut candidate = world.clone();
+                        if matches!(command, Command::InvalidThreads) {
+                            candidate.state["threads"] = serde_json::json!([]);
+                        }
+                        candidate.updated_at = chrono::DateTime::from_timestamp(0, 0).unwrap();
+                        let before = candidate.clone();
+                        let id = Uuid::from_u128(u128::from(index) + 1);
+                        let result = candidate.apply_world_turn_with_check(
+                            id,
+                            &action,
+                            &transition,
+                            &context,
+                            Some(&check),
+                        );
+                        let accepted = match command {
+                            Command::InvalidThreads => {
+                                assert!(
+                                    matches!(
+                                        result,
+                                        Err(WorldStateError::InvalidObject("threads"))
+                                    ),
+                                    "{case}: {result:?}"
+                                );
+                                false
+                            }
+                            Command::Inventory if expected.inventory.len() == 32 => {
+                                assert!(
+                                    matches!(&result, Err(WorldStateError::InvalidPlayerEntity(error)) if error.contains("inventory")),
+                                    "{case}: {result:?}"
+                                );
+                                false
+                            }
+                            Command::Attribute if expected.rules.attributes["insight"] == cap => {
+                                assert!(
+                                    matches!(&result, Err(WorldStateError::InvalidWorldSession(error)) if error.contains("attribute change exceeds score bounds")),
+                                    "{case}: {result:?}"
+                                );
+                                false
+                            }
+                            _ => {
+                                result.unwrap_or_else(|error| panic!("{case}: {error}"));
+                                true
+                            }
+                        };
+                        if accepted {
+                            match command {
+                                Command::Inventory => expected.inventory.push(item),
+                                Command::Attribute => {
+                                    expected.rules.attributes.insert("insight".into(), cap);
+                                    expected.relationships.insert(
+                                        character_id,
+                                        RelationshipState {
+                                            score: if delta > 0 { 100 } else { 0 },
+                                            last_change: "Observed clues".into(),
+                                        },
+                                    );
+                                    expected
+                                        .faction_standing
+                                        .insert("guard".into(), 100 * delta);
+                                }
+                                _ => {}
+                            }
+                            journal.push(
+                                serde_json::to_value((id, &action, &transition, &check)).unwrap(),
+                            );
+                            world = candidate;
+                        } else {
+                            assert_eq!(
+                                candidate, before,
+                                "rejected turn changed state or timestamp: {case}"
+                            );
+                        }
+
+                        let turns = journal.len() as i64;
+                        let session = world.open_world().unwrap().unwrap();
+                        assert_eq!(
+                            (session.turn_number, session.world_time),
+                            (turns, 7 + turns),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            session.canonical_events[0].advanced_at_world_time,
+                            (turns > 0).then_some(8),
+                            "{case}"
+                        );
+                        assert_eq!(world.player_entity().unwrap().unwrap(), expected, "{case}");
+
+                        let mut replayed = checkpoint.clone();
+                        for row in &journal {
+                            let (id, action, transition, frozen): (
+                                Uuid,
+                                WorldAction,
+                                WorldTurnTransition,
+                                ActionCheck,
+                            ) = serde_json::from_value(row.clone()).unwrap();
+                            replayed
+                                .apply_world_turn_with_check(
+                                    id,
+                                    &action,
+                                    &transition,
+                                    &context,
+                                    Some(&frozen),
+                                )
+                                .unwrap();
+                        }
+                        assert_eq!(replayed.state, world.state, "replay of {case}");
+                    }
+                }
+            }
         }
     }
 
