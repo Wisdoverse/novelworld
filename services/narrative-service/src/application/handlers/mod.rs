@@ -136,27 +136,29 @@ fn recent_character_branch_context(
     character_id: Uuid,
     current_chapter: i32,
 ) -> Option<CharacterBranchContext> {
-    let mut visible = choices
-        .iter()
-        .filter(|choice| choice.user_id == user_id && choice.novel_id == novel_id)
-        .flat_map(|choice| {
-            choice
-                .transition
-                .events
-                .iter()
-                .enumerate()
-                .filter_map(move |(event_index, event)| {
-                    if !(1..=current_chapter).contains(&choice.chapter_number)
-                        || !event.actor_character_ids.contains(&character_id)
-                    {
-                        return None;
-                    }
-                    let summary =
-                        bounded_trimmed_chars(&event.summary, MAX_CHARACTER_CONTEXT_TEXT_CHARS)?;
-                    Some((choice.chapter_number, choice.id, event_index, summary))
-                })
-        })
-        .collect::<Vec<_>>();
+    let mut visible =
+        choices
+            .iter()
+            .filter(|choice| choice.user_id == user_id && choice.novel_id == novel_id)
+            .flat_map(|choice| {
+                choice.transition.events.iter().enumerate().filter_map(
+                    move |(event_index, event)| {
+                        if !(1..=current_chapter).contains(&choice.chapter_number)
+                            || !event.actor_character_ids.contains(&character_id)
+                        {
+                            return None;
+                        }
+                        let summary = event.summary.trim();
+                        (!summary.is_empty()).then_some((
+                            choice.chapter_number,
+                            choice.id,
+                            event_index,
+                            summary,
+                        ))
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
     visible.sort_by(|left, right| {
         left.0
             .cmp(&right.0)
@@ -171,7 +173,7 @@ fn recent_character_branch_context(
         .into_iter()
         .map(|(chapter_number, _, _, summary)| CharacterBranchEvent {
             chapter_number,
-            summary,
+            summary: leading_chars(summary, MAX_CHARACTER_CONTEXT_TEXT_CHARS),
             actor_character_ids: vec![character_id],
         })
         .collect();
@@ -3496,126 +3498,158 @@ mod timeline_tests {
     }
 
     #[test]
-    fn branch_context_is_scoped_bounded_and_explicit_actor_only() {
+    fn branch_context_matches_labeled_histories_across_scope_progress_and_ties() {
         use crate::domain::services::narrative_transition::TransitionEvent;
 
-        let user_id = Uuid::new_v4();
-        let novel_id = Uuid::new_v4();
-        let character_id = Uuid::new_v4();
-        let unrelated_character_id = Uuid::new_v4();
-        let mut choices = (1..=6)
-            .map(|chapter_number| {
-                branch_choice(
-                    user_id,
-                    novel_id,
-                    chapter_number,
-                    vec![TransitionEvent {
-                        summary: if chapter_number == 6 {
-                            format!(
-                                "{}{}",
-                                " ".repeat(MAX_CHARACTER_CONTEXT_TEXT_CHARS + 20),
-                                "界".repeat(MAX_CHARACTER_CONTEXT_TEXT_CHARS + 20)
-                            )
-                        } else {
-                            format!("角色见证第 {chapter_number} 章")
-                        },
-                        actor_character_ids: vec![character_id, unrelated_character_id],
-                        location_id: Some("PRIVATE_LOCATION".into()),
-                    }],
-                )
+        let [alice, bob, book, other_book, witness, other_witness] =
+            [1, 2, 3, 4, 5, 6].map(Uuid::from_u128);
+        let partitions = [
+            (alice, book, "alice"),
+            (bob, book, "bob"),
+            (alice, other_book, "other-book"),
+        ];
+        let unicode = format!("{}🚪", "界".repeat(255));
+        let space_at_limit = format!("{} ", "界".repeat(255));
+        let raw_event = |summary, actors: &[Uuid]| TransitionEvent {
+            summary,
+            actor_character_ids: actors.to_vec(),
+            location_id: Some("PRIVATE_LOCATION".into()),
+        };
+        let mut choices = Vec::new();
+        for (reader, novel, label) in partitions {
+            let mine = &[witness][..];
+            let theirs = &[other_witness][..];
+            let both = &[other_witness, witness][..];
+            let event = |name, actors| raw_event(format!("\u{3000}{label}-{name}\u{2003}"), actors);
+            let mut add = |chapter, id, events| {
+                let mut choice = branch_choice(reader, novel, chapter, events);
+                choice.id = Uuid::from_u128(id);
+                choices.push(choice);
+            };
+            add(7, 70, vec![event("future", mine)]);
+            add(
+                2,
+                20,
+                vec![event("b0", mine), event("b1", theirs), event("b2", both)],
+            );
+            add(0, 0, vec![event("invalid-chapter", mine)]);
+            add(2, 10, vec![event("a0", mine), event("a1", mine)]);
+            add(
+                3,
+                50,
+                vec![
+                    raw_event(format!("\t{unicode}越界\u{3000}"), both),
+                    event("c-other", theirs),
+                    raw_event(format!("\u{2003}{space_at_limit}越界"), mine),
+                    raw_event("\u{3000}\t\n".into(), mine),
+                ],
+            );
+            add(3, 40, vec![event("implicit-only", &[])]);
+        }
+
+        // Fixture labels enumerate the admitted prefix after the latest-four cut.
+        for _ in 0..2 {
+            for (reader, novel, label) in partitions {
+                let named = |suffix| format!("{label}-{suffix}");
+                let chapter_three = vec![
+                    (2, named("b0")),
+                    (2, named("b2")),
+                    (3, unicode.clone()),
+                    (3, space_at_limit.clone()),
+                ];
+                let expected = [
+                    (witness, 0, vec![]),
+                    (witness, 1, vec![]),
+                    (
+                        witness,
+                        2,
+                        vec![
+                            (2, named("a0")),
+                            (2, named("a1")),
+                            (2, named("b0")),
+                            (2, named("b2")),
+                        ],
+                    ),
+                    (
+                        witness,
+                        7,
+                        vec![
+                            (2, named("b2")),
+                            (3, unicode.clone()),
+                            (3, space_at_limit.clone()),
+                            (7, named("future")),
+                        ],
+                    ),
+                    // Rewind below a previously visible choice.
+                    (witness, 6, chapter_three),
+                    (
+                        other_witness,
+                        3,
+                        vec![
+                            (2, named("b1")),
+                            (2, named("b2")),
+                            (3, unicode.clone()),
+                            (3, named("c-other")),
+                        ],
+                    ),
+                ];
+                for (character, progress, events) in expected {
+                    let expected = events.last().map(|(chapter, _)| CharacterBranchContext {
+                        source_chapter_high_water: *chapter,
+                        events: events
+                            .iter()
+                            .map(|(chapter, summary)| CharacterBranchEvent {
+                                chapter_number: *chapter,
+                                summary: summary.clone(),
+                                actor_character_ids: vec![character],
+                            })
+                            .collect(),
+                    });
+                    let actual = recent_character_branch_context(
+                        &choices, reader, novel, character, progress,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "reader={label}, character={character}, progress={progress}"
+                    );
+                    let encoded = serde_json::to_string(&actual).unwrap();
+                    for private in [
+                        "PRIVATE_CHOICE_TEXT",
+                        "PRIVATE_CONSEQUENCE",
+                        "PRIVATE_RENDERED_NARRATIVE",
+                        "PRIVATE_LOCATION",
+                    ] {
+                        assert!(!encoded.contains(private));
+                    }
+                }
+            }
+            assert!(
+                recent_character_branch_context(&choices, bob, other_book, witness, 7).is_none()
+            );
+            choices.reverse();
+        }
+
+        // Preserve source order when legacy input repeats the entire sort key.
+        let legacy = (1..=5)
+            .map(|index| {
+                let mut choice = branch_choice(
+                    alice,
+                    book,
+                    2,
+                    vec![raw_event(format!("legacy-{index}"), &[witness])],
+                );
+                choice.id = Uuid::nil();
+                choice
             })
             .collect::<Vec<_>>();
-        choices.push(branch_choice(
-            user_id,
-            novel_id,
-            6,
-            vec![TransitionEvent {
-                summary: "PRIVATE_UNRELATED_EVENT".into(),
-                actor_character_ids: vec![unrelated_character_id],
-                location_id: None,
-            }],
-        ));
-        choices.push(branch_choice(
-            user_id,
-            novel_id,
-            7,
-            vec![TransitionEvent {
-                summary: "   \n\t".into(),
-                actor_character_ids: vec![character_id],
-                location_id: None,
-            }],
-        ));
-        choices.push(branch_choice(
-            Uuid::new_v4(),
-            novel_id,
-            7,
-            vec![TransitionEvent {
-                summary: "PRIVATE_OTHER_USER".into(),
-                actor_character_ids: vec![character_id],
-                location_id: None,
-            }],
-        ));
-
-        let context =
-            recent_character_branch_context(&choices, user_id, novel_id, character_id, 7).unwrap();
-
-        assert_eq!(context.source_chapter_high_water, 6);
+        let context = recent_character_branch_context(&legacy, alice, book, witness, 2).unwrap();
         assert_eq!(
             context
                 .events
                 .iter()
-                .map(|event| event.chapter_number)
+                .map(|event| event.summary.as_str())
                 .collect::<Vec<_>>(),
-            vec![3, 4, 5, 6]
-        );
-        assert!(context.events.iter().all(|event| {
-            event.actor_character_ids == vec![character_id]
-                && event.summary.chars().count() <= MAX_CHARACTER_CONTEXT_TEXT_CHARS
-        }));
-        let encoded = serde_json::to_string(&context).unwrap();
-        for private in [
-            "PRIVATE_CHOICE_TEXT",
-            "PRIVATE_CONSEQUENCE",
-            "PRIVATE_RENDERED_NARRATIVE",
-            "PRIVATE_LOCATION",
-            "PRIVATE_UNRELATED_EVENT",
-            "PRIVATE_OTHER_USER",
-        ] {
-            assert!(!encoded.contains(private));
-        }
-    }
-
-    #[test]
-    fn branch_context_filters_future_events_using_final_progress() {
-        use crate::domain::services::narrative_transition::TransitionEvent;
-
-        let user_id = Uuid::new_v4();
-        let novel_id = Uuid::new_v4();
-        let character_id = Uuid::new_v4();
-        let choices = [2, 4]
-            .into_iter()
-            .map(|chapter_number| {
-                branch_choice(
-                    user_id,
-                    novel_id,
-                    chapter_number,
-                    vec![TransitionEvent {
-                        summary: format!("第 {chapter_number} 章事实"),
-                        actor_character_ids: vec![character_id],
-                        location_id: None,
-                    }],
-                )
-            })
-            .collect::<Vec<_>>();
-
-        let rewound =
-            recent_character_branch_context(&choices, user_id, novel_id, character_id, 2).unwrap();
-        assert_eq!(rewound.source_chapter_high_water, 2);
-        assert_eq!(rewound.events.len(), 1);
-        assert_eq!(rewound.events[0].chapter_number, 2);
-        assert!(
-            recent_character_branch_context(&choices, user_id, novel_id, character_id, 1,)
-                .is_none()
+            ["legacy-2", "legacy-3", "legacy-4", "legacy-5"],
         );
     }
 
@@ -3897,11 +3931,18 @@ mod timeline_tests {
                         location_id: Some(repeated.clone()),
                     },
                 ],
-                relationship_changes: vec![RelationshipChange {
-                    character_id,
-                    delta: 2,
-                    reason: repeated.clone(),
-                }],
+                relationship_changes: vec![
+                    RelationshipChange {
+                        character_id: unrelated_character_id,
+                        delta: -3,
+                        reason: "PRIVATE_OTHER_RELATIONSHIP".into(),
+                    },
+                    RelationshipChange {
+                        character_id,
+                        delta: 2,
+                        reason: repeated.clone(),
+                    },
+                ],
                 location_changes: vec![LocationChange {
                     location_id: "north-tower".into(),
                     state: repeated.clone(),
@@ -3937,9 +3978,22 @@ mod timeline_tests {
         let fact: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         let changes = &fact["committed_changes"];
 
-        assert_eq!(changes["relationships"][0]["delta"], 2);
-        assert_eq!(changes["events"][0]["summary"], "主角明确见证的事件");
-        assert!(fact["reader_action"].is_null());
+        assert_eq!(
+            changes,
+            &serde_json::json!({
+                "relationships": [{"character_id": character_id, "delta": 2}],
+                "events": [{
+                    "summary": "主角明确见证的事件",
+                    "actor_character_ids": [character_id],
+                    "location_id": "north-tower",
+                }],
+            })
+        );
+        assert_eq!(
+            fact["change_counts"],
+            serde_json::json!({"relationships": 1, "events": 1, "reader_action": 0})
+        );
+        assert!(fact.get("reader_action").is_none());
         assert!(!encoded.contains("异地角色的秘密事件"));
         assert!(!encoded.contains("玩家私有发现"));
         assert!(!encoded.contains("changing-of-the-guard"));

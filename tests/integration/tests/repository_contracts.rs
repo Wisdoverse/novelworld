@@ -6839,6 +6839,279 @@ async fn seed_character(pool: &PgPool, novel_id: Uuid) -> Uuid {
 }
 
 #[tokio::test]
+async fn postgres_chat_and_memory_provenance_is_noninterfering() {
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&db_url())
+        .await
+        .unwrap();
+    let (reader, book) = seed_ready_novel(&pool, "provenance-reader", "Shared book").await;
+    let (other_reader, other_book) =
+        seed_ready_novel(&pool, "provenance-other-reader", "Other book").await;
+    let novels = NovelPgRepository::new(pool.clone());
+    for user in [reader, other_reader] {
+        assert!(novels
+            .attach_to_user(user, book, DeviationMode::Canon)
+            .await
+            .unwrap());
+    }
+    let target = seed_character(&pool, book).await;
+    let other_target = seed_character(&pool, book).await;
+    let identity_a = seed_character(&pool, book).await;
+    let identity_b = seed_character(&pool, book).await;
+    let chat = PgChatRepository::new(pool.clone());
+    let memory = PgMemoryRepository::new(pool.clone());
+
+    let check_chat = async || {
+        for (identity, marker) in [
+            (None, "self-visible"),
+            (Some(identity_a), "identity-visible"),
+        ] {
+            let recent = chat
+                .find_recent(target, reader, book, identity, 1, 2)
+                .await
+                .unwrap();
+            assert_eq!(
+                recent
+                    .iter()
+                    .map(|message| message.content.as_str())
+                    .collect::<Vec<_>>(),
+                [marker, "visible reply"],
+                "recent history for {identity:?}"
+            );
+            let history = chat
+                .find_by_character_user(target, reader, book, identity, 1, 2, 0, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                history
+                    .iter()
+                    .map(|message| message.content.as_str())
+                    .collect::<Vec<_>>(),
+                ["visible reply", marker],
+                "paged history for {identity:?}"
+            );
+            assert_eq!(
+                chat.count(target, reader, book, identity, 1).await.unwrap(),
+                2
+            );
+        }
+    };
+
+    for (index, (user_id, novel_id, character_id, identity, chapter, source, marker)) in [
+        (reader, book, target, None, 1, 1, "self-visible"),
+        (
+            reader,
+            book,
+            target,
+            Some(identity_a),
+            1,
+            1,
+            "identity-visible",
+        ),
+        (other_reader, book, target, None, 1, 1, "foreign-reader"),
+        // Keep the target fixed across book IDs so the novel predicate has independent coverage.
+        (reader, other_book, target, None, 1, 1, "foreign-book"),
+        (reader, book, other_target, None, 1, 1, "foreign-target"),
+        (
+            reader,
+            book,
+            target,
+            Some(identity_b),
+            1,
+            1,
+            "other-identity",
+        ),
+        (reader, book, target, None, 2, 1, "future-chapter"),
+        (reader, book, target, None, 2, 2, "future-source"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index == 2 {
+            check_chat().await;
+        }
+        let request_fingerprint = sqlx::query_scalar("SELECT sha256(convert_to($1, 'UTF8'))")
+            .bind(marker)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let claim = ChatTurnClaim {
+            id: Uuid::new_v4(),
+            user_id,
+            character_id,
+            novel_id,
+            request_fingerprint,
+            chapter_context: chapter,
+            persona_source_chapter_high_water: Some(source),
+            reader_identity: Some("Same display name".into()),
+            reader_identity_type: if identity.is_some() {
+                "character"
+            } else {
+                "self"
+            }
+            .into(),
+            reader_character_id: identity,
+            deviation_mode: "canon".into(),
+            world_revision: [1; 32],
+        };
+        let BeginChatTurn::Acquired { attempt, .. } = chat.begin_turn(&claim).await.unwrap() else {
+            panic!("expected claim for {marker}");
+        };
+        let messages = [("user", marker), ("character", "visible reply")].map(|(role, content)| {
+            let mut message = ChatMessage::new(
+                user_id,
+                character_id,
+                novel_id,
+                role.into(),
+                content.into(),
+                claim.reader_identity.clone(),
+                Some(chapter),
+            )
+            .with_turn_id(claim.id);
+            message.created_at =
+                chrono::DateTime::from_timestamp(1_700_000_000 + index as i64, 0).unwrap();
+            message
+        });
+        chat.complete_turn(&claim, attempt, &messages[0], &messages[1])
+            .await
+            .unwrap();
+    }
+
+    // Historical rows can lack a source marker or carry messages without a completed claim.
+    for (status, source, marker) in [
+        ("completed", None::<i32>, "legacy-unproven-turn"),
+        ("failed", Some(1), "failed-turn"),
+    ] {
+        let turn = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO chat_turns
+                 (id, user_id, novel_id, character_id, request_fingerprint, chapter_context,
+                  persona_source_chapter_high_water, reader_identity_type, deviation_mode,
+                  status, completed_at, failure_code)
+             VALUES ($1, $2, $3, $4, sha256(convert_to($5, 'UTF8')), 1, $6, 'self', 'canon', $7,
+                     CASE WHEN $7 = 'completed' THEN NOW() END,
+                     CASE WHEN $7 = 'failed' THEN 'synthetic_failure' END)",
+        )
+        .bind(turn)
+        .bind(reader)
+        .bind(book)
+        .bind(target)
+        .bind(marker)
+        .bind(source)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO chat_messages
+                 (turn_id, user_id, novel_id, character_id, role, content, chapter_context)
+             VALUES ($1, $2, $3, $4, 'user', $5, 1)",
+        )
+        .bind(turn)
+        .bind(reader)
+        .bind(book)
+        .bind(target)
+        .bind(marker)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    check_chat().await;
+
+    let mut query_vector = vec![0.0; 1536];
+    query_vector[0] = 1.0;
+    let check_memory = async || {
+        let direct = memory
+            .find_by_layer(target, reader, book, MemoryLayer::Long, 1, 2, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            direct
+                .iter()
+                .map(|row| row.content.as_str())
+                .collect::<Vec<_>>(),
+            ["visible-important", "visible-similar"]
+        );
+        let semantic = memory
+            .search_similar(target, reader, book, &query_vector, 1, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            semantic
+                .iter()
+                .map(|row| row.content.as_str())
+                .collect::<Vec<_>>(),
+            ["visible-similar", "visible-important"]
+        );
+    };
+
+    let future_id = Uuid::new_v4();
+    for (index, (user, novel, character, chapter, importance, angle, marker)) in [
+        (reader, book, target, 1, 8, 2.0, "visible-important"),
+        (reader, book, target, 1, 6, 1.0, "visible-similar"),
+        (
+            other_reader,
+            book,
+            target,
+            1,
+            10,
+            0.0,
+            "foreign-reader-memory",
+        ),
+        (
+            reader,
+            other_book,
+            target,
+            1,
+            10,
+            0.0,
+            "foreign-book-memory",
+        ),
+        (
+            reader,
+            book,
+            other_target,
+            1,
+            10,
+            0.0,
+            "foreign-target-memory",
+        ),
+        (reader, book, target, 2, 10, 0.0, "future-memory"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index == 2 {
+            check_memory().await;
+        }
+        let mut row =
+            Memory::new_permanent(character, user, novel, marker.into(), importance, chapter);
+        if chapter == 2 {
+            row.id = future_id;
+        }
+        row.layer = MemoryLayer::Long;
+        row.persona_source_chapter_high_water = Some(chapter);
+        let mut embedding = query_vector.clone();
+        embedding[1] = angle;
+        row.embedding = Some(embedding);
+        memory.save(&row).await.unwrap();
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO character_memories
+             (character_id, user_id, novel_id, layer, content, importance, chapter_number, embedding)
+         SELECT character_id, user_id, novel_id, 'long', 'legacy-unproven-memory', 10, 1, embedding
+         FROM character_memories WHERE id = $1",
+    )
+    .bind(future_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 1);
+    check_memory().await;
+}
+
+#[tokio::test]
 async fn player_creation_replay_preserves_evolved_attributes() {
     let pool = PgPoolOptions::new()
         .max_connections(4)

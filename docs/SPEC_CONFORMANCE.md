@@ -189,6 +189,12 @@ state in two places.
   reused only under the exact prompt version that wrote them. Prompt tests prove
   instruction wiring and merger tests prove mechanics only; model compliance
   and live H1 acceptance remain unverified.
+- Character chat visibility has three test boundaries. A recording model captures
+  the final messages for full-book self chat, adopted-character chat, and
+  source-backed excerpt chat. The PostgreSQL test checks that higher-ranked
+  rows from another reader, book, or character cannot displace eligible results.
+  Narrative tests check the explicit actors of each event and the latest four
+  eligible summaries. The cases use synthetic data.
 - Self-mode prompt context currently retrieves two independently bounded permanent
   candidate buckets: the ten most recently created UUIDv5 journey candidates
   and ten non-v5 legacy rows by importance/recency. Rust then authenticates the
