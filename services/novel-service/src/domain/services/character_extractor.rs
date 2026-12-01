@@ -816,60 +816,60 @@ pub(crate) fn source_name_offset(
     name: &str,
     known_names: &HashSet<&str>,
 ) -> Option<usize> {
-    if name.is_empty() {
-        return None;
-    }
     let ascii = name.is_ascii();
+    let first_width = name.chars().next()?.len_utf8();
     // A single non-ASCII scalar has no reliable lexical boundary. Treating it
     // as a source mention could expose a character named `安` from the ordinary
     // word `平安`. Keep the pre-completion proof fail-closed;
     // the complete-novel projection can still publish the canonical record.
-    if !ascii && name.chars().count() < 2 {
+    if !ascii && first_width == name.len() {
         return None;
     }
-    let text = if ascii {
+    let name = source_match_case(name, ascii);
+    let text = source_match_case(text, ascii);
+    let word_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let mut cursor = 0;
+    let mut candidates = std::iter::from_fn(|| {
+        let start = cursor + text[cursor..].find(name.as_ref())?;
+        cursor = start + first_width;
+        Some(start)
+    })
+    .filter(|&start| {
+        !ascii
+            || !(text[..start].chars().next_back().is_some_and(word_char)
+                || text[start + name.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(word_char))
+    });
+    let first_candidate = candidates.next()?;
+    let longer: Vec<_> = known_names
+        .iter()
+        .filter(|other| other.len() > name.len() && other.len() <= text.len())
+        .map(|other| source_match_case(other, ascii))
+        .filter(|other| other.contains(name.as_ref()))
+        .collect();
+    std::iter::once(first_candidate)
+        .chain(candidates)
+        .find(|&start| {
+            let end = start + name.len();
+            !longer.iter().any(|other| {
+                // These windows start at or before `start` and end at or after `end`.
+                let from = end.saturating_sub(other.len());
+                let to = (start + other.len()).min(text.len());
+                text.as_bytes()[from..to]
+                    .windows(other.len())
+                    .any(|span| span == other.as_bytes())
+            })
+        })
+}
+
+fn source_match_case(text: &str, ascii: bool) -> Cow<'_, str> {
+    if ascii {
         Cow::Owned(text.to_ascii_lowercase())
     } else {
         Cow::Borrowed(text)
-    };
-    let name = if ascii {
-        Cow::Owned(name.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(name)
-    };
-    let known_names = known_names
-        .iter()
-        .map(|known| {
-            if ascii {
-                Cow::Owned(known.to_ascii_lowercase())
-            } else {
-                Cow::Borrowed(*known)
-            }
-        })
-        .collect::<Vec<_>>();
-
-    text.match_indices(name.as_ref()).find_map(|(start, _)| {
-        let end = start + name.len();
-        if known_names
-            .iter()
-            .filter(|known| known.len() > name.len())
-            .any(|known| {
-                text.match_indices(known.as_ref()).any(|(known_start, _)| {
-                    known_start <= start && known_start + known.len() >= end
-                })
-            })
-        {
-            return None;
-        }
-        if !ascii {
-            return Some(start);
-        }
-        let before = text[..start].chars().next_back();
-        let after = text[end..].chars().next();
-        (!before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            && !after.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
-        .then_some(start)
-    })
+    }
 }
 
 #[cfg(test)]
@@ -1486,6 +1486,112 @@ mod tests {
         let single_scalar = HashSet::from(["安"]);
         assert!(!text_contains_name("愿你平安。", "安", &single_scalar));
         assert!(!text_contains_name("安说他会回来。", "安", &single_scalar));
+    }
+
+    fn definition_source_name_offset(
+        text: &str,
+        name: &str,
+        known_names: &HashSet<&str>,
+    ) -> Option<usize> {
+        let ascii = name.is_ascii();
+        if name.is_empty() || (!ascii && name.chars().count() == 1) {
+            return None;
+        }
+
+        let equivalent = |left: &str, right: &str| {
+            if ascii {
+                left.eq_ignore_ascii_case(right)
+            } else {
+                left == right
+            }
+        };
+        let boundaries: Vec<_> = text
+            .char_indices()
+            .map(|(start, _)| start)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        let mut covers = Vec::new();
+        let mut candidates = Vec::new();
+        for (index, &start) in boundaries.iter().enumerate() {
+            for &end in &boundaries[index + 1..] {
+                let span = &text[start..end];
+                if equivalent(span, name) {
+                    candidates.push((start, end));
+                } else if span.len() > name.len()
+                    && known_names.iter().any(|known| equivalent(span, known))
+                {
+                    covers.push((start, end));
+                }
+            }
+        }
+
+        let word_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+        candidates.into_iter().find_map(|(start, end)| {
+            let bounded = !ascii
+                || !(text[..start].chars().next_back().is_some_and(word_char)
+                    || text[end..].chars().next().is_some_and(word_char));
+            let covered = covers
+                .iter()
+                .any(|&(left, right)| left <= start && end <= right);
+            (bounded && !covered).then_some(start)
+        })
+    }
+
+    #[test]
+    fn source_name_offsets_match_the_lexical_definition_for_overlaps() {
+        for (source, name, known, expected) in [
+            ("张张张张", "张张", "张张张", None),
+            ("张张张张张。张张", "张张", "张张张", Some(18)),
+            ("甲张张张。张张", "张张", "甲张张", Some(6)),
+            ("😀𠮷𠮷𠮷。𠮷𠮷", "𠮷𠮷", "𠮷𠮷𠮷", Some(19)),
+            ("!---", "--", "!--", Some(2)),
+            ("Ann-Marie xANN Ann_ éaNné", "Ann", "ANN-MARIE", Some(22)),
+        ] {
+            let known_names = HashSet::from([name, known]);
+            assert_eq!(
+                definition_source_name_offset(source, name, &known_names),
+                expected
+            );
+            assert_eq!(source_name_offset(source, name, &known_names), expected);
+        }
+
+        let cases: &[(&str, &[&str])] = &[
+            ("张张", &["张张张", "a张张", "张张a"]),
+            ("𠮷张", &["𠮷张𠮷", "张𠮷张"]),
+            ("𠮷", &["张𠮷"]),
+            ("A", &["张A", "A𠮷", "A--A"]),
+            ("a张", &["A张𠮷", "a张𠮷", "𠮷a张"]),
+            ("--", &["a--", "--张", "---"]),
+            ("a-a", &["𠮷A-A", "a-a张"]),
+            ("", &["a"]),
+        ];
+        let alphabet = ['a', 'A', '-', '_', '张', '𠮷'];
+        for width in 0..=4 {
+            for mut word in 0..alphabet.len().pow(width) {
+                let source: String = (0..width)
+                    .map(|_| {
+                        let ch = alphabet[word % alphabet.len()];
+                        word /= alphabet.len();
+                        ch
+                    })
+                    .collect();
+                for &(name, additional) in cases {
+                    let mut known_names = HashSet::from([name]);
+                    let mut earliest = Some(0);
+                    for alias in std::iter::once(name).chain(additional.iter().copied()) {
+                        known_names.insert(alias);
+                        let actual = source_name_offset(&source, name, &known_names);
+                        assert_eq!(
+                            actual,
+                            definition_source_name_offset(&source, name, &known_names),
+                            "source {source:?}, name {name:?}, known names {known_names:?}"
+                        );
+                        assert!(actual.is_none_or(|at| earliest.is_some_and(|old| old <= at)));
+                        earliest = actual;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
