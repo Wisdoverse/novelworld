@@ -15,7 +15,7 @@ RUN pnpm build
 FROM nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913 AS runtime
 
 RUN apk add --no-cache --upgrade \
-    curl=8.23.0-r0 libcurl=8.23.0-r0 libcrypto3=3.5.9-r1 libssl3=3.5.9-r1 \
+    curl=8.23.0-r0 libcurl=8.23.0-r0 libcrypto3=3.5.9-r2 libssl3=3.5.9-r2 \
     libuuid=2.42.3-r1 libexpat=2.11.0-r0 pcre2=10.49-r0 libx11=1.8.14-r0 \
     tiff=4.7.2-r0 musl-utils=1.2.6-r3 libxml2=2.13.9-r5 libxslt=1.1.43-r4
 
