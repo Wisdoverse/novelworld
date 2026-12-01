@@ -2014,25 +2014,30 @@ already in a valid post-contract state.
 Upgrade, rollback, adoption of an existing installation, and restore use the
 managed deployment path that replaces running services (`deploy_manifest` in
 `infra/docker/release.sh`), except for the qualification cold paths below.
-That path MUST first stop and drain the Narrative Service world-turn producer
-before candidate client assets are exposed. It MUST then stop and drain the
-Novel Service persona reader and the Agent Service context/memory consumer
-before Compose runs the target's migrations, including every required schema
-barrier such as 0021, 0024, and 0025.
+That path MUST stop the Narrative Service world-turn producer before it
+exposes candidate client assets. It MUST then stop the Novel Service persona
+reader and the Agent Service context/memory consumer before Compose runs the
+target's migrations, including any required schema barriers present in the
+target. Each stop allows 120 seconds for graceful shutdown. Docker can
+force-stop the service when that time expires, and the script continues after
+the stop command succeeds.
 During the client contract gate, a candidate world action MUST receive a
 retryable `5xx` from the stopped producer rather than a terminal validation
 response from an older DTO, so its exact recovery key remains retained.
 Zero-downtime world actions are not claimed. On this path, the migrations run
-only after all three services quiesce, so first-adoption backfill and
-activation of the consumer quarantine share one clean release boundary.
+only after the stop commands for all three services succeed, so first-adoption
+backfill and activation of the consumer quarantine share one release boundary.
 
 Isolated qualification cold adoption uses a separate initial deployment. It
-requires an empty Compose project, starts PostgreSQL, runs the migrations, and
-only then starts the applications. A marked restore that has no current
-release reuses that initial deployment in qualification scope, without the
-empty-project check. If adoption stopped after the applications started and
-before promotion, that restore replays the migrations while those applications
-run.
+requires `CACHE_MODE=postgres` and an empty Compose project. It starts
+PostgreSQL, runs the migrations, and only then starts the applications. A
+marked restore that has no current release reuses that initial deployment in
+qualification scope, without the empty-project check. That restore can replay
+the migrations while applications from the interrupted adoption are still
+running. The script does not check or stop them first. That restore also has
+no `sync` step of its own for a marker that it finds before migration, so it
+does not guarantee the marker-sync requirement below. Issue
+[#732](https://github.com/Wisdoverse/novelworld/issues/732) owns both gaps.
 
 An installation whose active release script predates this drain/barrier logic
 MUST use a two-stage managed upgrade: first activate a control-only release
