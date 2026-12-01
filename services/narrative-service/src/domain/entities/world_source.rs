@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn source_admission_preserves_visited_event_order_with_or_without_legacy_time() {
-        use CanonicalEventStatus::*;
+        use crate::domain::entities::world_session::CanonicalEventStatus::*;
 
         let command = WorldSourceCommand {
             expected_turn_number: 1,

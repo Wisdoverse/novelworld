@@ -2002,7 +2002,6 @@ mod tests {
             DiceLoss,
             InvalidThreads,
         }
-        use Command::*;
 
         let character_id = Uuid::new_v4();
         let mut context = context(character_id);
@@ -2015,7 +2014,12 @@ mod tests {
             target_id: Some("spy".into()),
             intent: "Investigate the gate".into(),
         };
-        let commands = [Inventory, Attribute, DiceLoss, InvalidThreads];
+        let commands = [
+            Command::Inventory,
+            Command::Attribute,
+            Command::DiceLoss,
+            Command::InvalidThreads,
+        ];
         // v1 narrative replay has a separate fixture with no D20 check.
         for version in [
             WORLD_TURN_PROMPT_VERSION,
@@ -2054,19 +2058,19 @@ mod tests {
                             "events": [{"summary": "The reader searches the gate.", "actor_character_ids": [], "location_id": "gate"}]
                         });
                         match command {
-                            Inventory | DiceLoss => {
+                            Command::Inventory | Command::DiceLoss => {
                                 raw["inventory_additions"] = serde_json::json!([item])
                             }
-                            Attribute => {
+                            Command::Attribute => {
                                 raw["attribute_changes"] = serde_json::json!([{"attribute_key":"insight", "delta":delta, "reason":"Observed clues", "event_index":0}]);
                                 raw["relationship_changes"] = serde_json::json!([{"character_id":character_id, "delta":5 * delta, "reason":"Observed clues"}]);
                                 raw["faction_changes"] = serde_json::json!([{"faction_id":"guard", "delta":5 * delta, "reason":"Observed clues"}]);
                             }
-                            InvalidThreads => {
+                            Command::InvalidThreads => {
                                 raw["knowledge_discoveries"] = serde_json::json!([item])
                             }
                         }
-                        let d20_loss = matches!(command, DiceLoss);
+                        let d20_loss = matches!(command, Command::DiceLoss);
                         let legacy_d20 = version == LEGACY_D20_WORLD_TURN_PROMPT_VERSION;
                         let roll = if legacy_d20 && !d20_loss { 20 } else { 1 };
                         let check = resolve_action_check(
@@ -2104,7 +2108,7 @@ mod tests {
                         }
 
                         let mut candidate = world.clone();
-                        if matches!(command, InvalidThreads) {
+                        if matches!(command, Command::InvalidThreads) {
                             candidate.state["threads"] = serde_json::json!([]);
                         }
                         candidate.updated_at = chrono::DateTime::from_timestamp(0, 0).unwrap();
@@ -2118,7 +2122,7 @@ mod tests {
                             Some(&check),
                         );
                         let accepted = match command {
-                            InvalidThreads => {
+                            Command::InvalidThreads => {
                                 assert!(
                                     matches!(
                                         result,
@@ -2128,14 +2132,14 @@ mod tests {
                                 );
                                 false
                             }
-                            Inventory if expected.inventory.len() == 32 => {
+                            Command::Inventory if expected.inventory.len() == 32 => {
                                 assert!(
                                     matches!(&result, Err(WorldStateError::InvalidPlayerEntity(error)) if error.contains("inventory")),
                                     "{case}: {result:?}"
                                 );
                                 false
                             }
-                            Attribute if expected.rules.attributes["insight"] == cap => {
+                            Command::Attribute if expected.rules.attributes["insight"] == cap => {
                                 assert!(
                                     matches!(&result, Err(WorldStateError::InvalidWorldSession(error)) if error.contains("attribute change exceeds score bounds")),
                                     "{case}: {result:?}"
@@ -2149,8 +2153,8 @@ mod tests {
                         };
                         if accepted {
                             match command {
-                                Inventory => expected.inventory.push(item),
-                                Attribute => {
+                                Command::Inventory => expected.inventory.push(item),
+                                Command::Attribute => {
                                     expected.rules.attributes.insert("insight".into(), cap);
                                     expected.relationships.insert(
                                         character_id,
