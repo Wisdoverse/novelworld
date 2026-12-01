@@ -499,8 +499,7 @@ UUID v4 `Idempotency-Key` 后，输入脚本
 同一事务写入一对消息并完成 turn；`done` 是数据库提交确认。
 
 下文描述每个检查和步骤都成功时各命令的行为。任一检查或步骤失败时，该点之后描述的
-结果不再得到保证；脚本在 `set -euo pipefail` 下运行，未被显式容忍的失败会使命令以
-错误停止。
+结果不再得到保证。
 
 `upgrade` 在获得发布锁时尝试完成遗留的 `rollback.pending` 恢复，只有该恢复成功后才
 继续。此后到提升（promotion）开始之前，升级失败不会改变 current 和 previous。提升先
@@ -512,7 +511,8 @@ UUID v4 `Idempotency-Key` 后，输入脚本
 ```
 
 Diagnostic 模式生效时，`restore` 在获得发布锁之前退出，不进入下面任一分支。否则，
-`restore` 按 `.release/schema-transition.pending` 标记是否存在选择分支：
+`restore` 的分支取决于它检查时当前发布状态目录（默认是仓库根目录下的
+`.release`，可由 `RELEASE_STATE_DIR` 指定）中是否存在 `schema-transition.pending` 标记：
 
 - 标记不存在：`restore` 删除未标记的 candidate，然后部署 current。
 - 标记存在：`restore` 只部署标记中的 exact release，不会退回到 current。它拒绝与
@@ -522,8 +522,8 @@ Diagnostic 模式生效时，`restore` 在获得发布锁之前退出，不进�
   现有的 previous；没有 current 时（中断的初次采用），提升不创建 previous。
 
 `upgrade` 写入标记后，只有 `sync` 成功返回才开始迁移。如果中断发生在标记 rename
-之后、`sync` 返回之前，标记可能已经可见；此时迁移尚未开始，但 `restore` 仍走
-“标记存在”的分支。
+之后、`sync` 返回之前，标记可能已经在当前发布状态目录中可见；此时迁移尚未开始，但
+`restore` 检查时看到该标记，仍走“标记存在”的分支。
 
 `upgrade` 依次检查参数和 candidate 文件、获得发布锁、检查标记守卫，然后才验证
 `current.env` 和 candidate manifest。`rollback` 依次检查 SHA 参数、获得发布锁、验证
