@@ -48,25 +48,178 @@ impl From<LoreExcerptRow> for LoreExcerpt {
     }
 }
 
-fn split_chapter_content(content: &str) -> Vec<String> {
-    let chars: Vec<char> = content.chars().collect();
+/// One bounded write statement binds at most this many value bytes.
+const BATCH_BYTES: usize = 1 << 20;
+const CHAPTER_BATCH_ROWS: usize = 128;
+const CHUNK_BATCH_ROWS: usize = 512;
+/// Binary array elements carry a 4-byte length. Fixed-width fields add their own width.
+const CHAPTER_ROW_FIXED_BYTES: usize = 10 * 4 + 16 + 16 + 4 + 1 + 4 + 8;
+const CHUNK_ROW_FIXED_BYTES: usize = 4 * 4 + 16 + 16 + 4;
+
+/// Returns trimmed, non-empty overlapping windows that borrow `content`.
+fn split_chapter_content(content: &str) -> Vec<&str> {
+    let bounds: Vec<usize> = content
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain([content.len()])
+        .collect();
+    let chars = bounds.len() - 1;
     let mut chunks = Vec::new();
     let mut start = 0;
 
-    while start < chars.len() {
-        let end = (start + CHUNK_CHARS).min(chars.len());
-        let chunk: String = chars[start..end].iter().collect();
-        let chunk = chunk.trim();
+    while start < chars {
+        let end = (start + CHUNK_CHARS).min(chars);
+        let chunk = content[bounds[start]..bounds[end]].trim();
         if !chunk.is_empty() {
-            chunks.push(chunk.to_owned());
+            chunks.push(chunk);
         }
-        if end == chars.len() {
+        if end == chars {
             break;
         }
         start = end - CHUNK_OVERLAP_CHARS;
     }
 
     chunks
+}
+
+struct ChunkRow<'a> {
+    chapter_id: Uuid,
+    chunk_index: i32,
+    content: &'a str,
+}
+
+/// Splits one chapter and numbers its kept windows from zero.
+fn chapter_chunk_rows(chapter: &Chapter) -> Vec<(ChunkRow<'_>, usize)> {
+    split_chapter_content(&chapter.content)
+        .into_iter()
+        .enumerate()
+        .map(|(chunk_index, content)| {
+            let row = ChunkRow {
+                chapter_id: chapter.id,
+                chunk_index: chunk_index as i32,
+                content,
+            };
+            (row, CHUNK_ROW_FIXED_BYTES + content.len())
+        })
+        .collect()
+}
+
+fn chapter_row(chapter: &Chapter) -> (&Chapter, usize) {
+    let optional = [
+        chapter.title.as_deref(),
+        chapter.summary.as_deref(),
+        chapter.key_node_description.as_deref(),
+    ];
+    let bytes = CHAPTER_ROW_FIXED_BYTES
+        + chapter.content.len()
+        + optional.into_iter().flatten().map(str::len).sum::<usize>();
+    (chapter, bytes)
+}
+
+/// Rows for one bounded statement.
+struct Batch<T> {
+    rows: Vec<T>,
+    bytes: usize,
+    max_rows: usize,
+}
+
+impl<T> Batch<T> {
+    fn new(max_rows: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            bytes: 0,
+            max_rows,
+        }
+    }
+
+    /// Adds a row. Returns the earlier rows when the row would exceed either
+    /// limit, so a row larger than `BATCH_BYTES` forms a batch alone.
+    fn push(&mut self, row: T, bytes: usize) -> Option<Vec<T>> {
+        let full = !self.rows.is_empty()
+            && (self.rows.len() == self.max_rows || self.bytes + bytes > BATCH_BYTES);
+        let flushed = full.then(|| {
+            self.bytes = 0;
+            std::mem::take(&mut self.rows)
+        });
+        self.rows.push(row);
+        self.bytes += bytes;
+        flushed
+    }
+}
+
+async fn insert_chapters(tx: &mut Transaction<'_, Postgres>, chapters: &[&Chapter]) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO chapters (
+            id, novel_id, chapter_number, title, content,
+            summary, is_key_node, key_node_description,
+            word_count, created_at
+        )
+        SELECT * FROM UNNEST(
+            $1::UUID[], $2::UUID[], $3::INTEGER[], $4::TEXT[], $5::TEXT[],
+            $6::TEXT[], $7::BOOLEAN[], $8::TEXT[], $9::INTEGER[], $10::TIMESTAMPTZ[]
+        )
+        "#,
+    )
+    .bind(chapters.iter().map(|c| c.id).collect::<Vec<_>>())
+    .bind(chapters.iter().map(|c| c.novel_id).collect::<Vec<_>>())
+    .bind(
+        chapters
+            .iter()
+            .map(|c| c.chapter_number)
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        chapters
+            .iter()
+            .map(|c| c.title.as_deref())
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        chapters
+            .iter()
+            .map(|c| c.content.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        chapters
+            .iter()
+            .map(|c| c.summary.as_deref())
+            .collect::<Vec<_>>(),
+    )
+    .bind(chapters.iter().map(|c| c.is_key_node).collect::<Vec<_>>())
+    .bind(
+        chapters
+            .iter()
+            .map(|c| c.key_node_description.as_deref())
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        chapters
+            .iter()
+            .map(|c| c.word_count() as i32)
+            .collect::<Vec<_>>(),
+    )
+    .bind(chapters.iter().map(|c| c.created_at).collect::<Vec<_>>())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn insert_chunks(tx: &mut Transaction<'_, Postgres>, chunks: &[ChunkRow<'_>]) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO chapter_chunks (id, chapter_id, chunk_index, content)
+        SELECT * FROM UNNEST($1::UUID[], $2::UUID[], $3::INTEGER[], $4::TEXT[])
+        "#,
+    )
+    .bind(chunks.iter().map(|_| Uuid::new_v4()).collect::<Vec<_>>())
+    .bind(chunks.iter().map(|c| c.chapter_id).collect::<Vec<_>>())
+    .bind(chunks.iter().map(|c| c.chunk_index).collect::<Vec<_>>())
+    .bind(chunks.iter().map(|c| c.content).collect::<Vec<_>>())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 fn lore_search_terms(query: &str) -> Vec<String> {
@@ -106,34 +259,6 @@ fn lore_search_terms(query: &str) -> Vec<String> {
     terms
 }
 
-async fn replace_chapter_chunks(
-    tx: &mut Transaction<'_, Postgres>,
-    chapter_id: Uuid,
-    content: &str,
-) -> Result<()> {
-    sqlx::query("DELETE FROM chapter_chunks WHERE chapter_id = $1")
-        .bind(chapter_id)
-        .execute(&mut **tx)
-        .await?;
-
-    for (chunk_index, content) in split_chapter_content(content).into_iter().enumerate() {
-        sqlx::query(
-            r#"
-            INSERT INTO chapter_chunks (
-                id, chapter_id, chunk_index, content
-            ) VALUES ($1, $2, $3, $4)
-            "#,
-        )
-        .bind(Uuid::new_v4())
-        .bind(chapter_id)
-        .bind(chunk_index as i32)
-        .bind(content)
-        .execute(&mut **tx)
-        .await?;
-    }
-    Ok(())
-}
-
 impl From<ChapterRow> for Chapter {
     fn from(r: ChapterRow) -> Self {
         Chapter {
@@ -154,35 +279,36 @@ pub struct ChapterPgRepository {
     pool: PgPool,
 }
 
+/// Inserts new chapters and their lore chunks with bounded statements.
+///
+/// Chapter IDs must be new: a repeated ID fails with `23505`. Fenced replacement
+/// deletes the old chapters first, and their chunks cascade. A failed statement
+/// fails the caller's transaction. No batch is retried.
 pub(crate) async fn save_batch_in_transaction(
     tx: &mut Transaction<'_, Postgres>,
     chapters: &[Chapter],
 ) -> Result<()> {
+    let mut batch = Batch::new(CHAPTER_BATCH_ROWS);
     for chapter in chapters {
-        let chapter_id = sqlx::query_scalar::<_, Uuid>(
-            r#"
-            INSERT INTO chapters (
-                id, novel_id, chapter_number, title, content,
-                summary, is_key_node, key_node_description,
-                word_count, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            RETURNING id
-            "#,
-        )
-        .bind(chapter.id)
-        .bind(chapter.novel_id)
-        .bind(chapter.chapter_number)
-        .bind(&chapter.title)
-        .bind(&chapter.content)
-        .bind(&chapter.summary)
-        .bind(chapter.is_key_node)
-        .bind(&chapter.key_node_description)
-        .bind(chapter.word_count() as i32)
-        .bind(chapter.created_at)
-        .fetch_one(&mut **tx)
-        .await?;
-
-        replace_chapter_chunks(tx, chapter_id, &chapter.content).await?;
+        let (row, bytes) = chapter_row(chapter);
+        if let Some(full) = batch.push(row, bytes) {
+            insert_chapters(tx, &full).await?;
+        }
+    }
+    if !batch.rows.is_empty() {
+        insert_chapters(tx, &batch.rows).await?;
+    }
+    // The chunk foreign key is checked immediately, so chunks follow their chapters.
+    let mut batch = Batch::new(CHUNK_BATCH_ROWS);
+    for chapter in chapters {
+        for (row, bytes) in chapter_chunk_rows(chapter) {
+            if let Some(full) = batch.push(row, bytes) {
+                insert_chunks(tx, &full).await?;
+            }
+        }
+    }
+    if !batch.rows.is_empty() {
+        insert_chunks(tx, &batch.rows).await?;
     }
     Ok(())
 }
@@ -356,6 +482,96 @@ mod tests {
                 .take(CHUNK_OVERLAP_CHARS)
                 .collect::<String>()
         );
+    }
+
+    /// Drives `Batch` the way the writer does.
+    fn batches<T>(rows: impl IntoIterator<Item = (T, usize)>, max_rows: usize) -> Vec<Vec<T>> {
+        let mut batch = Batch::new(max_rows);
+        let mut batches = Vec::new();
+        for (row, bytes) in rows {
+            batches.extend(batch.push(row, bytes));
+        }
+        if !batch.rows.is_empty() {
+            batches.push(batch.rows);
+        }
+        batches
+    }
+
+    fn batch_lengths(sizes: &[usize], max_rows: usize) -> Vec<usize> {
+        batches(sizes.iter().map(|size| (*size, *size)), max_rows)
+            .iter()
+            .map(Vec::len)
+            .collect()
+    }
+
+    #[test]
+    fn batches_flush_before_either_limit_and_keep_row_order() {
+        let rows = batches((0..129).map(|row| (row, 1)), CHAPTER_BATCH_ROWS);
+        assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), [128, 1]);
+        assert_eq!(rows.concat(), (0..129).collect::<Vec<_>>());
+        assert_eq!(batch_lengths(&[1; 513], CHUNK_BATCH_ROWS), [512, 1]);
+
+        let quarter = BATCH_BYTES / 4;
+        assert_eq!(batch_lengths(&[quarter; 5], CHUNK_BATCH_ROWS), [4, 1]);
+        assert_eq!(batch_lengths(&[quarter + 1; 4], CHUNK_BATCH_ROWS), [3, 1]);
+        assert_eq!(
+            batch_lengths(&[1, BATCH_BYTES + 1, 1], CHAPTER_BATCH_ROWS),
+            [1, 1, 1]
+        );
+    }
+
+    #[test]
+    fn chunk_indexes_restart_per_chapter_and_skip_blank_windows() {
+        let content = format!("{}{}end", "港口".repeat(50), " \n\u{3000}".repeat(1_000));
+        let chapters = [
+            Chapter::new(Uuid::nil(), 1, None, content),
+            Chapter::new(Uuid::nil(), 2, None, "next".into()),
+        ];
+        let rows = chapters
+            .iter()
+            .flat_map(chapter_chunk_rows)
+            .map(|(row, _)| (row.chapter_id, row.chunk_index, row.content))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.iter().map(|row| row.1).collect::<Vec<_>>(), [0, 1, 0]);
+        assert_eq!(rows[1], (chapters[0].id, 1, "end"));
+        assert_eq!(rows[2], (chapters[1].id, 0, "next"));
+    }
+
+    #[test]
+    fn issue_690_fixture_needs_at_most_48_writer_statements() {
+        use crate::domain::services::novel_parser::NovelParserService;
+        use std::fmt::Write as _;
+
+        let mut text = String::new();
+        for chapter in 1..=400 {
+            writeln!(text, "Chapter {chapter}\nThe travelers reach the harbor.").unwrap();
+            if chapter == 1 {
+                for index in 1..=50 {
+                    write!(text, "Traveler{index:02} ").unwrap();
+                }
+                text.push('\n');
+            }
+            for sentence in 0..94 {
+                writeln!(
+                    text,
+                    "At marker {chapter:04}-{sentence:04}, the harbor guard checks the lantern and records the names of the people leaving the city."
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(text.len(), 4_191_643);
+        let chapters = NovelParserService::parse_chapters(Uuid::nil(), &text).unwrap();
+        let chapter_statements =
+            batches(chapters.iter().map(chapter_row), CHAPTER_BATCH_ROWS).len();
+        let chunk_count = chapters.iter().flat_map(chapter_chunk_rows).count();
+        let chunk_statements = batches(
+            chapters.iter().flat_map(chapter_chunk_rows),
+            CHUNK_BATCH_ROWS,
+        )
+        .len();
+        assert_eq!((chapters.len(), chunk_count), (400, 4_001));
+        // Per-row writes used 400 + 400 + 4,001 = 4,801 statements.
+        assert!(chapter_statements + chunk_statements <= 48);
     }
 
     #[test]

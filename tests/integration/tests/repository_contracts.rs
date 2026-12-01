@@ -894,6 +894,545 @@ async fn batch_import_acceptance_is_atomic() {
     assert_eq!(rolled_back, 0);
 }
 
+/// Splits lore chunks as the per-row import writer did before #728.
+fn reference_chunks(content: &str) -> Vec<String> {
+    let chars: Vec<char> = content.chars().collect();
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let end = (start + 1_200).min(chars.len());
+        let chunk: String = chars[start..end].iter().collect();
+        let chunk = chunk.trim();
+        if !chunk.is_empty() {
+            chunks.push(chunk.to_owned());
+        }
+        if end == chars.len() {
+            break;
+        }
+        start = end - 150;
+    }
+    chunks
+}
+
+/// Writes `chapters` into a new novel one row at a time, as before #728.
+async fn reference_write(pool: &PgPool, user_id: Uuid, novel_id: Uuid, chapters: &[Chapter]) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Reference writer')")
+        .bind(novel_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for chapter in chapters {
+        let chapter_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO chapters (id, novel_id, chapter_number, title, content, summary, \
+             is_key_node, key_node_description, word_count, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(chapter_id)
+        .bind(novel_id)
+        .bind(chapter.chapter_number)
+        .bind(&chapter.title)
+        .bind(&chapter.content)
+        .bind(&chapter.summary)
+        .bind(chapter.is_key_node)
+        .bind(&chapter.key_node_description)
+        .bind(chapter.word_count() as i32)
+        .bind(chapter.created_at)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        for (chunk_index, content) in reference_chunks(&chapter.content).into_iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO chapter_chunks (id, chapter_id, chunk_index, content) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(chapter_id)
+            .bind(chunk_index as i32)
+            .bind(content)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+    }
+    tx.commit().await.unwrap();
+}
+
+/// Returns ordered stored chapter and chunk values without row identifiers.
+async fn stored_chapter_values(pool: &PgPool, novel_id: Uuid) -> serde_json::Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object( \
+             'chapters', (SELECT jsonb_agg(jsonb_build_array(chapter_number, title, content, \
+                              summary, is_key_node, key_node_description, word_count, \
+                              created_at) ORDER BY chapter_number) \
+                          FROM chapters WHERE novel_id = $1), \
+             'chunks', (SELECT jsonb_agg(jsonb_build_array(c.chapter_number, chunk.chunk_index, \
+                            chunk.content) ORDER BY c.chapter_number, chunk.chunk_index) \
+                        FROM chapter_chunks AS chunk JOIN chapters AS c ON c.id = chunk.chapter_id \
+                        WHERE c.novel_id = $1))",
+    )
+    .bind(novel_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Deterministic xorshift input generator. Failures print the seed.
+struct TextRng(u64);
+
+impl TextRng {
+    fn next(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % bound as u64) as usize
+    }
+
+    /// Mixed English and Chinese text of at least `chars` characters.
+    fn text(&mut self, chars: usize) -> String {
+        const WORDS: [&str; 6] = ["harbor ", "lantern ", "蛇怪", "密室中的", "\n", "旅人。"];
+        let (mut text, mut count) = (String::new(), 0);
+        while count < chars {
+            let word = WORDS[self.next(WORDS.len())];
+            text.push_str(word);
+            count += word.chars().count();
+        }
+        text
+    }
+
+    fn optional(&mut self, value: &str) -> Option<String> {
+        match self.next(3) {
+            0 => None,
+            1 => Some(String::new()),
+            _ => Some(value.to_owned()),
+        }
+    }
+}
+
+fn generated_chapter(number: i32, content: String, rng: &mut TextRng) -> Chapter {
+    let mut chapter = Chapter::new(Uuid::nil(), number, rng.optional("第一章 Harbor"), content);
+    chapter.summary = rng.optional("旅人抵达港口。");
+    if rng.next(4) == 0 {
+        chapter.mark_as_key_node("The travelers choose a road.".into());
+    }
+    chapter
+}
+
+/// Each case crosses a different writer batch boundary.
+fn writer_equivalence_cases(seed: u64) -> Vec<(&'static str, Vec<Chapter>)> {
+    let mut rng = TextRng(seed);
+    // 130 English chapters of about six chunks cross the 128- and 512-row limits.
+    let mut rows = (1..=130)
+        .map(|number| {
+            let content = "Harbor lantern names. ".repeat(250 + rng.next(30));
+            generated_chapter(number, content, &mut rng)
+        })
+        .collect::<Vec<_>>();
+    // The second window of this readable chapter is only whitespace.
+    rows[64].content = format!("{}{}end", "港口".repeat(50), " \n\u{3000}".repeat(1_000));
+    // 302 KB chapters cross the chapter byte limit. 3.6 KB chunks cross the chunk byte limit.
+    let bytes = (1..=5)
+        .map(|number| generated_chapter(number, "蛇怪在密室中苏醒。".repeat(11_200), &mut rng))
+        .collect();
+    // The second chapter is larger than 1 MiB and goes alone.
+    let oversized = (1..=3)
+        .map(|number| {
+            let chars = if number == 2 {
+                700_000
+            } else {
+                2_000 + rng.next(5_000)
+            };
+            let content = rng.text(chars);
+            generated_chapter(number, content, &mut rng)
+        })
+        .collect();
+    let mixed = (1..=1 + rng.next(40) as i32)
+        .map(|number| {
+            let chars = 1 + rng.next(9_000);
+            let content = format!("{}x", rng.text(chars));
+            generated_chapter(number, content, &mut rng)
+        })
+        .collect();
+    vec![
+        ("rows", rows),
+        ("bytes", bytes),
+        ("oversized", oversized),
+        ("mixed", mixed),
+    ]
+}
+
+#[tokio::test]
+async fn batched_chapter_writer_matches_the_per_row_reference() {
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&db_url())
+        .await
+        .unwrap();
+    let user_id = insert_test_user(&pool, "writer-equivalence").await;
+    let repo = NovelPgRepository::new(pool.clone());
+    for seed in [0x728_0001_u64, 0x728_0002, 0x728_0003] {
+        for (case, chapters) in writer_equivalence_cases(seed) {
+            let novel = Novel::create(user_id, format!("Batched writer {case}"), None);
+            let batched = chapters
+                .iter()
+                .map(|chapter| Chapter {
+                    id: Uuid::new_v4(),
+                    novel_id: novel.id,
+                    ..chapter.clone()
+                })
+                .collect::<Vec<_>>();
+            repo.create_import_batch(&[(novel.clone(), batched)])
+                .await
+                .unwrap();
+            let reference = Uuid::new_v4();
+            reference_write(&pool, user_id, reference, &chapters).await;
+
+            let stored = stored_chapter_values(&pool, novel.id).await;
+            assert_eq!(
+                stored,
+                stored_chapter_values(&pool, reference).await,
+                "seed {seed:#x} case {case}"
+            );
+            let expected_chunks: usize = chapters
+                .iter()
+                .map(|chapter| reference_chunks(&chapter.content).len())
+                .sum();
+            assert_eq!(stored["chunks"].as_array().unwrap().len(), expected_chunks);
+            sqlx::query("DELETE FROM novels WHERE id = $1 OR id = $2")
+                .bind(novel.id)
+                .bind(reference)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// Installs a test-only trigger that fails each chunk insert containing `marker`.
+/// `marker` is a generated UUID in hexadecimal.
+async fn install_chunk_fault(pool: &PgPool, marker: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION fault_{marker}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF POSITION('{marker}' IN NEW.content) > 0 THEN \
+                 RAISE EXCEPTION 'injected chunk failure'; \
+             END IF; \
+             RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER fault_{marker} BEFORE INSERT ON chapter_chunks \
+         FOR EACH ROW EXECUTE FUNCTION fault_{marker}();"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn remove_chunk_fault(pool: &PgPool, marker: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER fault_{marker} ON chapter_chunks; DROP FUNCTION fault_{marker}();"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// About 600 chunks: the first chunk batch succeeds and the final batch holds `marker`.
+fn chapters_failing_in_final_chunk_batch(novel_id: Uuid, marker: &str) -> Vec<Chapter> {
+    (1..=6)
+        .map(|number| {
+            let mut content = "Harbor lantern names. ".repeat(4_800);
+            if number == 6 {
+                content.push_str(marker);
+            }
+            Chapter::new(novel_id, number, None, content)
+        })
+        .collect()
+}
+
+fn database_error_code(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|error| error.code())
+        .map(|code| code.into_owned())
+}
+
+/// Counts novel, shelf, progress, job, chapter and chunk rows for one novel.
+async fn accepted_import_rows(pool: &PgPool, novel_id: Uuid) -> [i64; 6] {
+    let counts: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM novels WHERE id = $1), \
+                (SELECT COUNT(*) FROM user_novels WHERE novel_id = $1), \
+                (SELECT COUNT(*) FROM reading_progress WHERE novel_id = $1), \
+                (SELECT COUNT(*) FROM novel_import_jobs WHERE novel_id = $1), \
+                (SELECT COUNT(*) FROM chapters WHERE novel_id = $1), \
+                (SELECT COUNT(*) FROM chapter_chunks AS chunk \
+                 JOIN chapters AS chapter ON chapter.id = chunk.chapter_id \
+                 WHERE chapter.novel_id = $1)",
+    )
+    .bind(novel_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    [counts.0, counts.1, counts.2, counts.3, counts.4, counts.5]
+}
+
+/// Chapters, chunks, translations and the job row of one import.
+async fn replacement_state(pool: &PgPool, novel_id: Uuid) -> serde_json::Value {
+    let translations: serde_json::Value = sqlx::query_scalar(
+        "SELECT jsonb_agg(to_jsonb(t) ORDER BY t.chapter_id) FROM chapter_translations AS t \
+         JOIN chapters AS c ON c.id = t.chapter_id WHERE c.novel_id = $1",
+    )
+    .bind(novel_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let job: serde_json::Value = sqlx::query_scalar(
+        "SELECT to_jsonb(job) FROM novel_import_jobs AS job WHERE novel_id = $1",
+    )
+    .bind(novel_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    serde_json::json!({
+        "chapters": import_chapter_snapshot(pool, novel_id).await,
+        "translations": translations,
+        "job": job,
+    })
+}
+
+#[tokio::test]
+async fn import_writer_failure_in_the_final_chunk_batch_rolls_back() {
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&db_url())
+        .await
+        .unwrap();
+    let user_id = insert_test_user(&pool, "writer-rollback").await;
+    let repo = NovelPgRepository::new(pool.clone());
+    let previous = Novel::create(user_id, "Previous chapters".into(), None);
+    let chapters = vec![
+        Chapter::new(previous.id, 1, None, "Previous first chapter. ".repeat(80)),
+        Chapter::new(previous.id, 2, None, "Previous second chapter. ".repeat(80)),
+    ];
+    repo.create_import(&previous, &chapters).await.unwrap();
+    let claim = repo
+        .claim_import(previous.id, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO chapter_translations \
+         (chapter_id, source_sha256, profile, status, translated_content, completed_at) \
+         VALUES ($1, decode(repeat('ab', 32), 'hex'), 'en', 'ready', 'Translated.', NOW())",
+    )
+    .bind(chapters[0].id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = replacement_state(&pool, previous.id).await;
+
+    let marker = Uuid::new_v4().simple().to_string();
+    let single = Novel::create(user_id, "Failed single import".into(), None);
+    let (first, second) = (
+        Novel::create(user_id, "Valid batch sibling".into(), None),
+        Novel::create(user_id, "Failed batch sibling".into(), None),
+    );
+    install_chunk_fault(&pool, &marker).await;
+    let single_result = repo
+        .create_import_batch(&[(
+            single.clone(),
+            chapters_failing_in_final_chunk_batch(single.id, &marker),
+        )])
+        .await;
+    let batch_result = repo
+        .create_import_batch(&[
+            (
+                first.clone(),
+                vec![Chapter::new(first.id, 1, None, "Valid sibling. ".repeat(8))],
+            ),
+            (
+                second.clone(),
+                chapters_failing_in_final_chunk_batch(second.id, &marker),
+            ),
+        ])
+        .await;
+    let replacement_result = repo
+        .replace_import_chapters(
+            previous.id,
+            claim.attempt,
+            &chapters_failing_in_final_chunk_batch(previous.id, &marker),
+        )
+        .await;
+    remove_chunk_fault(&pool, &marker).await;
+
+    for error in [
+        single_result.unwrap_err(),
+        batch_result.unwrap_err(),
+        replacement_result.unwrap_err(),
+    ] {
+        // P0001 is the injected RAISE EXCEPTION.
+        assert_eq!(database_error_code(&error).as_deref(), Some("P0001"));
+    }
+    for novel_id in [single.id, first.id, second.id] {
+        assert_eq!(accepted_import_rows(&pool, novel_id).await, [0; 6]);
+    }
+    assert_eq!(replacement_state(&pool, previous.id).await, before);
+
+    // Same-ID replacement reinserts the previous chapter IDs after the cascade.
+    assert!(repo
+        .replace_import_chapters(previous.id, claim.attempt, &chapters)
+        .await
+        .unwrap());
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM chapters WHERE novel_id = $1 ORDER BY chapter_number")
+            .bind(previous.id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ids, vec![chapters[0].id, chapters[1].id]);
+    assert_eq!(
+        accepted_import_rows(&pool, previous.id).await,
+        [1, 1, 1, 1, 2, 4]
+    );
+}
+
+#[tokio::test]
+async fn late_duplicate_chapter_id_fails_with_unique_violation() {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&db_url())
+        .await
+        .unwrap();
+    let user_id = insert_test_user(&pool, "writer-duplicate").await;
+    let novel = Novel::create(user_id, "Duplicate chapter id".into(), None);
+    let mut chapters = (1..=130)
+        .map(|number| Chapter::new(novel.id, number, None, format!("Chapter {number} text.")))
+        .collect::<Vec<_>>();
+    // Chapter 130 is in the second chapter batch.
+    chapters[129].id = chapters[0].id;
+    let error = NovelPgRepository::new(pool.clone())
+        .create_import_batch(&[(novel.clone(), chapters)])
+        .await
+        .unwrap_err();
+    assert_eq!(database_error_code(&error).as_deref(), Some("23505"));
+    assert_eq!(accepted_import_rows(&pool, novel.id).await, [0; 6]);
+}
+
+/// Waits until PostgreSQL reports that `waiting` is blocked by `blocking`.
+async fn wait_for_blocker(probe: &PgPool, waiting: i32, blocking: i32) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: bool =
+                sqlx::query_scalar("SELECT $2 = ANY(pg_catalog.pg_blocking_pids($1))")
+                    .bind(waiting)
+                    .bind(blocking)
+                    .fetch_one(probe)
+                    .await
+                    .unwrap();
+            if blocked {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("expected PostgreSQL blocking edge was not observed");
+}
+
+#[tokio::test]
+async fn import_renewal_queues_behind_chapter_replacement_and_renews_after_commit() {
+    use std::{pin::pin, time::Instant};
+
+    let url = db_url();
+    let single = || PgPoolOptions::new().max_connections(1).connect(&url);
+    let (stage, waiter, gate, probe) = (
+        single().await.unwrap(),
+        single().await.unwrap(),
+        single().await.unwrap(),
+        single().await.unwrap(),
+    );
+    let backend_pid = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let stage_pid = backend_pid(stage.clone()).await;
+    let waiter_pid = backend_pid(waiter.clone()).await;
+    let user_id = insert_test_user(&probe, "writer-lease").await;
+    let novel = Novel::create(user_id, "Queued renewal".into(), None);
+    let chapters = (1..=40)
+        .map(|number| Chapter::new(novel.id, number, None, "Harbor lantern. ".repeat(300)))
+        .collect::<Vec<_>>();
+    let stage_repo = NovelPgRepository::new(stage);
+    stage_repo.create_import(&novel, &chapters).await.unwrap();
+    let claim = stage_repo
+        .claim_import(novel.id, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let lease = "SELECT lease_expires_at FROM novel_import_jobs \
+                 WHERE novel_id = $1 AND attempt = $2 AND status = 'in_progress'";
+    let lease_before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(lease)
+        .bind(novel.id)
+        .bind(claim.attempt)
+        .fetch_one(&probe)
+        .await
+        .unwrap();
+
+    let mut holder = gate.begin().await.unwrap();
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM novel_import_jobs WHERE novel_id = $1 FOR UPDATE")
+        .bind(novel.id)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let waiter_repo = NovelPgRepository::new(waiter);
+    let mut replacement = pin!(async {
+        let replaced = stage_repo
+            .replace_import_chapters(novel.id, claim.attempt, &chapters)
+            .await;
+        (replaced, Instant::now())
+    });
+    let mut renewal = pin!(async {
+        let renewed = waiter_repo.renew_import(novel.id, claim.attempt).await;
+        (renewed, Instant::now())
+    });
+    // Start the replacement first so it owns the row's wait queue ahead of the renewal.
+    tokio::select! {
+        _ = &mut replacement => panic!("replacement finished before reaching the holder"),
+        () = wait_for_blocker(&probe, stage_pid, gate_pid) => {}
+    }
+    tokio::select! {
+        _ = &mut replacement => panic!("replacement finished while the holder kept the lock"),
+        _ = &mut renewal => panic!("renewal finished before queueing behind the replacement"),
+        () = wait_for_blocker(&probe, waiter_pid, stage_pid) => {}
+    }
+    let released = Instant::now();
+    holder.commit().await.unwrap();
+    let ((replaced, replaced_at), (renewed, renewed_at)) = tokio::join!(replacement, renewal);
+    assert!(replaced.unwrap());
+    assert!(renewed.unwrap());
+    println!(
+        "replacement_after_release_ms={:.3} renewal_after_release_ms={:.3}",
+        (replaced_at - released).as_secs_f64() * 1000.0,
+        (renewed_at - released).as_secs_f64() * 1000.0
+    );
+    let lease_after: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(lease)
+        .bind(novel.id)
+        .bind(claim.attempt)
+        .fetch_one(&probe)
+        .await
+        .unwrap();
+    assert!(lease_after > lease_before);
+    assert_eq!(accepted_import_rows(&probe, novel.id).await[4], 40);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn durable_import_claim_is_recoverable_and_attempt_fenced() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
