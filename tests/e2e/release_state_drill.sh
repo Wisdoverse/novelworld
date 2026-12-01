@@ -653,6 +653,38 @@ printf '%s\n' \
 cat >"$roll_bin/docker" <<'EOF'
 #!/usr/bin/env bash
 [ -z "${MOCK_DOCKER_LOG:-}" ] || printf '%s\n' "$*" >>"$MOCK_DOCKER_LOG"
+if [[ -n "${MOCK_COLD_RESTORE_RUN:-}" ]]; then
+  [[ "$1 $2 $3" == "compose --project-name nwq-0123456789" \
+    && " $* " != *" --profile "* && -z "${COMPOSE_PROFILES+x}" ]] || exit 73
+  case " $* " in
+    *" stop "*)
+      if [[ "${MOCK_COLD_RESTORE_FAILURE:-}" == stop ]]; then
+        printf 'mock cold restore stop failed\n' >&2
+        exit 74
+      fi
+      while [[ "$1" != stop ]]; do shift; done
+      [[ "$2 $3" == "--timeout 120" ]] || exit 75
+      shift 3
+      for service; do
+        sed -i "/^$service\$/d" "$MOCK_COLD_RESTORE_RUNNING"
+      done
+      ;;
+    *" up "*" postgres "|*" run --rm --no-deps postgres-migrate ")
+      cmp -s "$RELEASE_STATE_DIR/schema-transition.pending" "$MOCK_COLD_RESTORE_RUN/synced" \
+        || { printf 'mock cold restore marker is unsynced\n' >&2; exit 76; }
+      if [[ "${*: -1}" == postgres-migrate ]]; then
+        [[ ! -s "$MOCK_COLD_RESTORE_RUNNING" ]] \
+          || { printf 'mock cold restore migrated with running applications\n' >&2; exit 77; }
+        printf '%s\n' postgres-migrate >>"$MOCK_COLD_RESTORE_RUN/migrations"
+      fi
+      ;;
+    *" up "*" --no-deps "*)
+      while [[ "$1" != --no-deps ]]; do shift; done
+      shift
+      printf '%s\n' "$@" >>"$MOCK_COLD_RESTORE_RUNNING"
+      ;;
+  esac
+fi
 if [[ -n "${MOCK_NETWORK_SPY:-}" ]]; then
   python3 "$MOCK_NETWORK_SPY" "$@"
   status=$?
@@ -716,7 +748,11 @@ elif [ "${1:-}" = inspect ]; then
   fi
 elif [ "${1:-}" = exec ]; then
   case " $* " in
-    *" novel-redis "*) [ "${MOCK_REDIS_AUTH:-ok}" = ok ] || exit 1 ;;
+    *" "*-redis" "*)
+      # Match the real probe's stdin read so pipe timing cannot reject the credential.
+      IFS= read -r _ || exit 1
+      [ "${MOCK_REDIS_AUTH:-ok}" = ok ] || exit 1
+      ;;
     *" novel-user-service "*) [ "${MOCK_LLM_CONFIGURED:-false}" = true ] || exit 1 ;;
   esac
 fi
@@ -729,6 +765,13 @@ exit 0
 EOF
 cat >"$roll_bin/sync" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${MOCK_COLD_RESTORE_RUN:-}" && -f "$RELEASE_STATE_DIR/schema-transition.pending" ]]; then
+  if [[ "${MOCK_COLD_RESTORE_FAILURE:-}" == sync ]]; then
+    printf 'mock cold restore sync failed\n' >&2
+    exit 78
+  fi
+  cp "$RELEASE_STATE_DIR/schema-transition.pending" "$MOCK_COLD_RESTORE_RUN/synced" || exit $?
+fi
 exit 0
 EOF
 chmod +x "$roll_bin/docker" "$roll_bin/curl" "$roll_bin/sync"
@@ -837,6 +880,59 @@ cmp -s "$roll_marker" "$cold_state/current.env" \
 test ! -e "$cold_state/schema-transition.pending" \
   || { printf 'drill: FAIL qualification cold adopt left a schema marker\n' >&2; exit 1; }
 printf 'drill: ok   qualification cold adopt starts a fresh isolated release without a legacy gate\n'
+
+# Seed a visible marker without a recorded sync. All managed cold applications
+# are running as they can be after an interruption before first promotion.
+marked_cold_apps="$work/marked-cold-apps"
+printf '%s\n' agent-service frontend gateway narrative-service nginx novel-service user-service \
+  >"$marked_cold_apps"
+
+marked_cold_restore() (
+  cd "$roll_repo"
+  PATH="$roll_bin:$PATH" RELEASE_STATE_DIR="$marked_state" \
+    RELEASE_COMPOSE_PROJECT=nwq-0123456789 \
+    RELEASE_CONTAINER_PREFIX=nwq-0123456789 \
+    RELEASE_HTTP_BIND=127.0.0.1 RELEASE_HTTP_PORT=18080 \
+    MOCK_COLD_RESTORE_RUN="$attempt" MOCK_COLD_RESTORE_RUNNING="$running" \
+    COMPOSE_PROFILES=redis,local-embedding \
+    MOCK_COLD_RESTORE_FAILURE="$1" MOCK_DOCKER_LOG="$attempt/docker" \
+    MOCK_CURL_LOG="$attempt/curl" "$release" restore
+)
+
+for failure in stop sync; do
+  marked_state=$(new_state)
+  cp "$roll_marker" "$marked_state/schema-transition.pending"
+  cp "$roll_marker" "$marked_state/candidate.env"
+  running="$marked_state/mock-running"
+  cp "$marked_cold_apps" "$running"
+  attempt=$(mktemp -d "$work/marked-cold-attempt.XXXXXX")
+  expect_fail "marked cold restore refuses a failed $failure" "mock cold restore $failure failed" \
+    marked_cold_restore "$failure"
+  cmp "$roll_marker" "$marked_state/schema-transition.pending"
+  cmp "$roll_marker" "$marked_state/candidate.env"
+  test ! -e "$marked_state/current.env"
+  test ! -e "$marked_state/previous.env"
+  test ! -e "$attempt/synced"
+  test ! -e "$attempt/migrations"
+  test ! -e "$attempt/curl"
+  if grep -Eq '(^| )(up|run)( |$)' "$attempt/docker"; then
+    printf 'drill: FAIL marked cold restore reached database startup or migration after %s failed\n' "$failure" >&2
+    exit 1
+  fi
+
+  attempt=$(mktemp -d "$work/marked-cold-attempt.XXXXXX")
+  expect_ok "marked cold restore retries after a failed $failure" 'qualification-phase readiness end' \
+    marked_cold_restore ''
+  cmp "$roll_marker" "$marked_state/current.env"
+  cmp "$roll_marker" "$attempt/synced"
+  test ! -e "$marked_state/previous.env"
+  test ! -e "$marked_state/candidate.env"
+  test ! -e "$marked_state/schema-transition.pending"
+  test "$(cat "$attempt/migrations")" = postgres-migrate
+  diff -u "$marked_cold_apps" <(sort "$running")
+  grep -Fxq -- '--fail --silent --show-error http://127.0.0.1:18080/health' "$attempt/curl"
+  grep -Fxq -- '--fail --silent --show-error http://127.0.0.1:18080/ready' "$attempt/curl"
+done
 
 # Fixed IPAM overlay survives original base/candidate checkouts. Only Docker/IP
 # reads and Compose commands are spies; Git, release adapter and state are real.
