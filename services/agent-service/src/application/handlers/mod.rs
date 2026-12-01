@@ -2545,34 +2545,10 @@ mod tests {
         World,
     }
 
-    async fn serve_prompt_context(
-        current: Arc<Mutex<Option<CharacterContextEnvelope>>>,
-    ) -> (Arc<dyn WorldContextPort>, tokio::task::JoinHandle<()>) {
-        use crate::infrastructure::http::narrative_client::NarrativeServiceClient;
-        use axum::{routing::get, Json, Router};
-
-        let router = Router::new().route(
-            "/internal/narrative/{novel}/characters/{character}/context",
-            get(move || {
-                let envelope = current.lock().unwrap().clone().unwrap();
-                async move { Json(envelope) }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = NarrativeServiceClient::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            "test-token".into(),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        (Arc::new(client), server)
-    }
-
     #[tokio::test]
     async fn generated_chat_turns_project_exact_visibility_markers() {
-        use PromptSource::{Branch, RevisionOnly, World};
+        use self::PromptSource::{Branch, RevisionOnly, World};
 
-        let current = Arc::new(Mutex::new(None));
-        let (world_context, gateway) = serve_prompt_context(current.clone()).await;
         let cases = [
             (false, false, Branch),
             (false, false, World),
@@ -2738,7 +2714,10 @@ mod tests {
                     })
                 }
             }
-            *current.lock().unwrap() = Some(context);
+            let world_context = Arc::new(RecordingWorldContext {
+                calls: AtomicUsize::new(0),
+                context,
+            });
             handler.world_context = world_context.clone();
             let reading = Some(ExpectedReadingContext {
                 chapter,
@@ -2779,12 +2758,14 @@ mod tests {
                     );
                     assert!(repo.begun_claims.lock().unwrap().is_empty(), "{case}");
                     assert!(llm.prompts.lock().unwrap().is_empty(), "{case}");
+                    assert_eq!(world_context.calls.load(Ordering::SeqCst), 0, "{case}");
                     continue;
                 }
                 assert_eq!(result.unwrap().message, "Trusted response", "{case}");
             }
             assert_eq!(repo.saved.lock().unwrap().len(), 2, "{case}");
             assert_eq!(*llm.user_ids.lock().unwrap(), [user], "{case}");
+            assert_eq!(world_context.calls.load(Ordering::SeqCst), 2, "{case}");
             assert_eq!(
                 *repo.recent_reader_characters.lock().unwrap(),
                 [reader_character_id],
@@ -2851,12 +2832,26 @@ mod tests {
                 ],
                 "{case}"
             );
-            if !partial && source == World && ahead == 0 {
-                let text = &system
-                    .iter()
-                    .find(|(_, text)| text.contains("TAG[world]"))
-                    .unwrap()
-                    .1;
+            let visible = !partial && !adopted && ahead == 0;
+            let branch_blocks = system
+                .iter()
+                .filter(|(_, text)| text.starts_with("## 已提交分支上下文\n"))
+                .count();
+            assert_eq!(
+                branch_blocks,
+                usize::from(visible && source == Branch),
+                "{case}"
+            );
+            let mut world_blocks = system
+                .iter()
+                .filter(|(_, text)| text.starts_with("## 已提交开放世界上下文\n"));
+            let world_block = world_blocks.next();
+            assert_eq!(world_block.is_some(), visible && source == World, "{case}");
+            assert!(
+                world_blocks.next().is_none(),
+                "duplicate world block: {case}"
+            );
+            if let Some((_, text)) = world_block {
                 let payload: serde_json::Value =
                     serde_json::from_str(text.rsplit_once('\n').unwrap().1).unwrap();
                 assert_eq!(
@@ -2871,8 +2866,6 @@ mod tests {
                 );
             }
         }
-        gateway.abort();
-        let _ = gateway.await;
     }
 
     #[test]
