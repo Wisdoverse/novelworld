@@ -441,7 +441,7 @@ class Lifecycle:
         self.driver_binary = driver.resolve() if driver else None
         self.project = "nwq-" + uuid.uuid4().hex[:10]
         self.containers = set()
-        self.image_refs = set()
+        self.image_refs = {}
         self.images = {}
         self.source_images = {}
         self.network_created = False
@@ -537,8 +537,11 @@ class Lifecycle:
                     and all(isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9._/:@-]*", value)
                             for value in sources.values()), "invalid_service_image_map")
             # Resolve mutable local names before creating/pushing our own refs.
-            self.source_images = {value: self.docker("image", "inspect", "--format", "{{.Id}}", value).stdout.decode().strip()
-                                  for value in sources.values()}
+            for value in set(sources.values()):
+                image = self.inspect_image(value)
+                # Retagging a dangling ID would make our tag its last reference.
+                require(image and (image["RepoTags"] or image["RepoDigests"]), "source_image_reference_missing")
+                self.source_images[value] = image["Id"]
             sources = {name: self.source_images[value] for name, value in sources.items()}
         registry = self.project + "-registry"
         self.containers.add(registry)
@@ -553,7 +556,7 @@ class Lifecycle:
         self.wait_http("http://" + registry_host, "/v2/")
         for service in services:
             tag = f"{registry_host}/{self.project}/{service}:fixture"
-            self.image_refs.add(tag)
+            self.image_refs[tag] = None if sources is None else sources[service]
             if sources is None:
                 context = self.files / ("build-" + service)
                 context.mkdir()
@@ -565,10 +568,19 @@ class Lifecycle:
                 self.docker("build", "--network", "none", "--pull=false", "--tag", tag, str(context), timeout=120)
             else:
                 self.docker("image", "tag", sources[service], tag)
+            image = self.inspect_image(tag)
+            require(image and tag in image["RepoTags"], "fixture_image_tag_missing")
+            if sources is None:
+                labels = image["Config"]["Labels"] or {}
+                require(labels.get("novelworld.fixture") == self.project, "fixture_image_identity_changed")
+            else:
+                require(image["Id"] == sources[service], "fixture_image_identity_changed")
+            self.image_refs[tag] = image["Id"]
             self.docker("push", tag, timeout=180)
-            digests = json.loads(self.docker("image", "inspect", "--format", "{{json .RepoDigests}}", tag).stdout)
-            digest, = [item for item in digests if item.startswith(tag.rsplit(":", 1)[0] + "@sha256:")]
-            self.image_refs.add(digest)
+            image = self.inspect_image(tag)
+            require(image and image["Id"] == self.image_refs[tag], "published_image_identity_changed")
+            digest, = [item for item in image["RepoDigests"] if item.startswith(tag.rsplit(":", 1)[0] + "@sha256:")]
+            self.image_refs[digest] = image["Id"]
             self.images[service] = digest
         if sources is not None:
             for service in services:
@@ -1189,6 +1201,55 @@ class Lifecycle:
                     "release_reentry_changed_authority")
             print(f"diagnostic lifecycle: real release {scenario} rejection and safe preflight reentry passed", flush=True)
 
+    def inspect_image(self, reference):
+        result = self.docker("image", "inspect", "--format", "{{json .}}", reference, check=False)
+        return json.loads(result.stdout) if result.returncode == 0 else None
+
+    def cleanup_images(self):
+        if not self.image_refs:
+            return []
+        repositories = {ref.rsplit(":", 1)[0] for ref in self.image_refs if "@" not in ref}
+        source_ids = set(self.source_images.values())
+        # Docker has no atomic check-and-remove. Each random fixture repository
+        # has one writer. Exact reads still catch an already retargeted name.
+        for reference, expected_id in sorted(self.image_refs.items(), key=lambda item: ("@" in item[0], item[0])):
+            if expected_id is None:
+                continue
+            try:
+                image = self.inspect_image(reference)
+                if image is None or image["Id"] != expected_id:
+                    continue
+                tags, digests = image["RepoTags"] or [], image["RepoDigests"] or []
+                if "@" in reference:
+                    repository = reference.split("@", 1)[0]
+                    if reference not in digests or any(tag.rsplit(":", 1)[0] == repository for tag in tags):
+                        continue
+                else:
+                    repository = reference.rsplit(":", 1)[0]
+                    if reference not in tags or any(
+                        digest.startswith(repository + "@") and self.image_refs.get(digest) != expected_id
+                        for digest in digests
+                    ):
+                        continue
+                if expected_id in source_ids and not (
+                    any(tag != reference for tag in tags)
+                    or any(digest != reference and not digest.startswith(repository + "@") for digest in digests)
+                ):
+                    continue
+                self.docker("image", "rm", "--no-prune", reference, check=False)
+            except (Failure, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                # The final inventory distinguishes an applied removal from a
+                # surviving reference after an ambiguous command failure.
+                continue
+        try:
+            references = self.docker("image", "ls", "--all", "--digests", "--format",
+                                     "{{.Repository}}:{{.Tag}} {{.Repository}}@{{.Digest}}").stdout.decode().split()
+            # A push may have published a digest before returning its acknowledgement.
+            return [ref for ref in set(references) if ref in self.image_refs
+                    or ("@sha256:" in ref and ref.split("@", 1)[0] in repositories)]
+        except (Failure, OSError, ValueError, subprocess.SubprocessError):
+            return ["image_cleanup_unproven"]
+
     def cleanup(self):
         self.cleanup_deadline = time.monotonic() + 60
         failures = []
@@ -1238,15 +1299,7 @@ class Lifecycle:
         except (Failure, OSError, subprocess.SubprocessError):
             failures.append(self.project)
         finally:
-            for reference in sorted(self.image_refs):
-                try:
-                    references = self.docker("image", "ls", "--digests", "--format",
-                                             "{{.Repository}}:{{.Tag}} {{.Repository}}@{{.Digest}}").stdout.decode().split()
-                    if reference in references:
-                        require(self.docker("image", "rm", reference, check=False).returncode == 0,
-                                "image_cleanup_failed")
-                except (Failure, OSError, subprocess.SubprocessError):
-                    failures.append(reference)
+            failures.extend(self.cleanup_images())
             for reference, original_id in self.source_images.items():
                 try:
                     require(self.docker("image", "inspect", "--format", "{{.Id}}", reference).stdout.decode().strip()
