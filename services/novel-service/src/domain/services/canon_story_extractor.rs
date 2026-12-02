@@ -235,28 +235,44 @@ impl CanonExtractionError {
     }
 }
 
+pub fn count_scan_chunks(chapters: &[Chapter]) -> Result<usize, CanonExtractionError> {
+    let mut count = 0;
+    visit_scan_chunks(chapters, |_, _, _| count += 1)?;
+    Ok(count)
+}
+
 pub fn build_scan_plan(
     chapters: &[Chapter],
 ) -> Result<Vec<CanonSourceChunk>, CanonExtractionError> {
+    let mut chunks = Vec::new();
+    visit_scan_chunks(chapters, |chapter_number, chunk_index, content| {
+        chunks.push(CanonSourceChunk {
+            chapter_number,
+            chunk_index,
+            is_final: false,
+            content: content.to_owned(),
+        });
+    })?;
+    chunks.last_mut().expect("chapters produce chunks").is_final = true;
+    Ok(chunks)
+}
+
+fn visit_scan_chunks(
+    chapters: &[Chapter],
+    mut visit: impl FnMut(i32, usize, &str),
+) -> Result<(), CanonExtractionError> {
     if chapters.is_empty() {
         return invalid("source novel has no chapters");
     }
-    let mut chunks = Vec::new();
     for (expected_chapter, chapter) in (1..).zip(chapters) {
         if chapter.chapter_number != expected_chapter || chapter.content.is_empty() {
             return invalid("source chapters must be non-empty and contiguous from chapter 1");
         }
         for (chunk_index, content) in split_source(&chapter.content).into_iter().enumerate() {
-            chunks.push(CanonSourceChunk {
-                chapter_number: chapter.chapter_number,
-                chunk_index,
-                is_final: false,
-                content: content.to_owned(),
-            });
+            visit(chapter.chapter_number, chunk_index, content);
         }
     }
-    chunks.last_mut().expect("chapters produce chunks").is_final = true;
-    Ok(chunks)
+    Ok(())
 }
 
 fn split_source(source: &str) -> Vec<&str> {
@@ -1706,6 +1722,66 @@ mod tests {
                 .reason_code(),
             "shape_invalid"
         );
+    }
+
+    #[test]
+    fn scan_count_and_owned_chunks_match_the_punctuation_cutoff() {
+        for punctuation in ['.', '\n', '。', '！'] {
+            for punctuation_end in [11_999, 12_000, 12_001] {
+                for symbol in ['a', 'é', '界', '🙂'] {
+                    let width = symbol.len_utf8();
+                    let before_limit = 16_000 - punctuation_end;
+                    let prefix = "x".repeat(punctuation_end - punctuation.len_utf8());
+                    let filler = symbol.to_string().repeat(before_limit / width);
+                    let padding = "x".repeat(before_limit % width);
+                    let source = format!("{prefix}{punctuation}{filler}{padding}尾🙂");
+                    let split = if punctuation_end < 12_000 {
+                        16_000
+                    } else {
+                        punctuation_end
+                    };
+                    let chapters = [
+                        Chapter::new(Uuid::nil(), 1, None, source.clone()),
+                        Chapter::new(Uuid::nil(), 2, None, "下一章".into()),
+                    ];
+                    let expected = [
+                        (1, 0, false, &source[..split]),
+                        (1, 1, false, &source[split..]),
+                        (2, 0, true, "下一章"),
+                    ];
+                    assert_eq!(count_scan_chunks(&chapters).unwrap(), expected.len());
+                    let plan = build_scan_plan(&chapters).unwrap();
+                    let observed = plan
+                        .iter()
+                        .map(|chunk| {
+                            (
+                                chunk.chapter_number,
+                                chunk.chunk_index,
+                                chunk.is_final,
+                                chunk.content.as_str(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(observed, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_count_reports_the_same_invalid_chapters_as_the_owned_plan() {
+        let chapter = |number, text: &str| Chapter::new(Uuid::nil(), number, None, text.into());
+        for chapters in [
+            vec![],
+            vec![chapter(1, "")],
+            vec![chapter(2, "wrong first chapter")],
+            vec![chapter(1, "前"), chapter(3, "gap")],
+            vec![chapter(1, "前"), chapter(1, "duplicate")],
+        ] {
+            let error = count_scan_chunks(&chapters).unwrap_err();
+            assert_eq!(error.reason_code(), "shape_invalid");
+            assert_eq!(error, build_scan_plan(&chapters).unwrap_err());
+        }
     }
 
     #[test]

@@ -49,8 +49,8 @@ use crate::domain::services::{
     character_extractor::{
         build_chunk_extraction_prompt, build_extraction_prompt,
         build_representative_sample_with_limit, build_scan_plan, chunk_response_schema,
-        find_first_appearance, json_object_payload, merge_extractions, needs_chunk_scan,
-        source_name_offset, summary_response_schema, validate_chunk_extraction,
+        count_scan_chunks, find_first_appearance, json_object_payload, merge_extractions,
+        needs_chunk_scan, source_name_offset, summary_response_schema, validate_chunk_extraction,
         validate_extraction, ChunkExtractionResult, ExtractionResult, ScanChunk,
         CHARACTER_CHUNK_SCHEMA_VERSION, CHARACTER_SUMMARY_SCHEMA_VERSION, MAX_WORLD_SUMMARY_CHARS,
     },
@@ -1589,13 +1589,12 @@ fn ensure_import_budget(chapters: &[Chapter]) -> std::result::Result<(), ImportB
         return Err(ImportBudgetExceeded);
     }
     let character_scans = if needs_chunk_scan(chapters) {
-        build_scan_plan(chapters).len()
+        count_scan_chunks(chapters)
     } else {
         0
     };
-    let canon_scans = canon_story_extractor::build_scan_plan(chapters)
-        .map_err(|_| ImportBudgetExceeded)?
-        .len();
+    let canon_scans =
+        canon_story_extractor::count_scan_chunks(chapters).map_err(|_| ImportBudgetExceeded)?;
     let planned_dispatches = 4usize
         .saturating_add(character_scans)
         .saturating_add(canon_scans)
@@ -2281,28 +2280,26 @@ impl NovelCommandHandler {
     ) -> Result<Vec<Chapter>> {
         let mut repaired_segments = 0usize;
         for round in 1..=MAX_BOUNDARY_REPAIR_ROUNDS {
-            let indexes = chapter_boundary_detector::suspicious_chapter_indexes(&chapters);
-            if indexes.is_empty() {
+            let plan = chapter_boundary_detector::plan_repairs(&chapters);
+            if plan.is_empty() {
                 return Ok(chapters);
             }
-            repaired_segments = repaired_segments.saturating_add(indexes.len());
+            repaired_segments = repaired_segments.saturating_add(plan.len());
             if repaired_segments > MAX_BOUNDARY_REPAIR_SEGMENTS {
                 return Err(ImportBudgetExceeded.into());
             }
             info!(
                 novel_id = %claim.novel_id,
                 round,
-                segments = indexes.len(),
+                segments = plan.len(),
                 "repairing suspicious chapter boundaries"
             );
             let user_id = claim.user_id;
-            let results = stream::iter(indexes)
-                .map(|index| {
+            let results = stream::iter(plan)
+                .map(|(index, expected_boundaries)| {
                     let llm = self.llm.clone();
                     let llm_budget = llm_budget.clone();
                     let chapter = chapters[index].clone();
-                    let expected_boundaries =
-                        chapter_boundary_detector::expected_boundary_count(&chapters, index);
                     async move {
                         let prompt =
                             chapter_boundary_detector::build_prompt(&chapter, expected_boundaries)?;
@@ -2365,7 +2362,7 @@ impl NovelCommandHandler {
             );
             chapters = repaired;
         }
-        if chapter_boundary_detector::suspicious_chapter_indexes(&chapters).is_empty() {
+        if chapter_boundary_detector::plan_repairs(&chapters).is_empty() {
             Ok(chapters)
         } else {
             anyhow::bail!("suspicious chapter boundaries remain after repair limit")
@@ -3084,6 +3081,27 @@ mod import_budget_tests {
         assert_eq!(MAX_IMPORT_LLM_DISPATCHES, 610);
         assert!(ensure_import_budget(&at_paste_limit).is_ok());
         assert!(ensure_import_budget(&above_budget).is_err());
+    }
+
+    #[test]
+    fn import_budget_includes_the_640th_dispatch() {
+        // With this ASCII length one more byte starts a new character scan.
+        let mut chapters = vec![Chapter::new(Uuid::nil(), 1, None, "a".repeat(5_791_108))];
+        assert_eq!(count_scan_chunks(&chapters), 244);
+        assert_eq!(
+            canon_story_extractor::count_scan_chunks(&chapters).unwrap(),
+            362
+        );
+        assert_eq!(4 + 244 + 362 + MAX_AVATARS_PER_NOVEL, 640);
+        assert!(ensure_import_budget(&chapters).is_ok());
+
+        chapters[0].content.push('a');
+        assert_eq!(count_scan_chunks(&chapters), 245);
+        assert_eq!(
+            canon_story_extractor::count_scan_chunks(&chapters).unwrap(),
+            362
+        );
+        assert!(ensure_import_budget(&chapters).is_err());
     }
 
     #[test]
@@ -4545,6 +4563,7 @@ mod reading_progress_handler_tests {
 
     struct TestNovelRepository {
         novel: Novel,
+        expected_completion_attempt: Option<i64>,
         readers: HashSet<Uuid>,
         calls: CallLog,
     }
@@ -4614,8 +4633,15 @@ mod reading_progress_handler_tests {
             unreachable!("unused test repository method")
         }
 
-        async fn complete_import(&self, _novel_id: Uuid, _attempt: i64) -> Result<bool> {
-            unreachable!("unused test repository method")
+        async fn complete_import(&self, novel_id: Uuid, attempt: i64) -> Result<bool> {
+            assert_eq!(
+                self.expected_completion_attempt,
+                Some(attempt),
+                "unexpected import completion"
+            );
+            assert_eq!(self.novel.id, novel_id);
+            self.calls.push("complete");
+            Ok(true)
         }
 
         async fn fail_import(
@@ -4780,6 +4806,7 @@ mod reading_progress_handler_tests {
     }
 
     struct TestCanonStoryModelRepository {
+        expect_latest: bool,
         model: Mutex<Option<crate::domain::entities::canon_story_model::CanonStoryModel>>,
         calls: CallLog,
     }
@@ -4828,9 +4855,17 @@ mod reading_progress_handler_tests {
         }
         async fn find_latest(
             &self,
-            _: Uuid,
+            novel_id: Uuid,
         ) -> Result<Option<crate::domain::entities::canon_story_model::CanonStoryModel>> {
-            unreachable!("unused test repository method")
+            assert!(self.expect_latest, "unexpected latest Canon lookup");
+            self.calls.push("canon");
+            Ok(self
+                .model
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|model| model.novel_id == novel_id)
+                .cloned())
         }
         async fn begin_game_rule_generation(
             &self,
@@ -5005,6 +5040,7 @@ mod reading_progress_handler_tests {
     ) {
         let calls = CallLog::default();
         let novel_repo = Arc::new(TestNovelRepository {
+            expected_completion_attempt: None,
             novel: novel.clone(),
             readers: readers.iter().copied().collect(),
             calls: calls.clone(),
@@ -5034,6 +5070,7 @@ mod reading_progress_handler_tests {
             calls: calls.clone(),
         });
         let canon_repo = Arc::new(TestCanonStoryModelRepository {
+            expect_latest: false,
             model: Mutex::new(None),
             calls: calls.clone(),
         });
@@ -5771,6 +5808,7 @@ mod reading_progress_handler_tests {
             let calls = CallLog::default();
             let handler = NovelCommandHandler {
                 novel_repo: Arc::new(TestNovelRepository {
+                    expected_completion_attempt: None,
                     novel: novel.clone(),
                     readers: HashSet::new(),
                     calls: calls.clone(),
@@ -5790,6 +5828,7 @@ mod reading_progress_handler_tests {
                     calls: calls.clone(),
                 }),
                 canon_repo: Arc::new(TestCanonStoryModelRepository {
+                    expect_latest: false,
                     model: Mutex::new(None),
                     calls: calls.clone(),
                 }),
@@ -5860,6 +5899,111 @@ mod reading_progress_handler_tests {
 
             assert_eq!(ids.len(), 1);
             calls.assert_eq(&["create"]);
+        }
+
+        #[tokio::test]
+        async fn over_budget_upload_and_retry_fail_before_durable_writes() {
+            let mut novel = pending_novel();
+            novel.mark_error("provider failed".into());
+            let chapter = "a".repeat(3 * 1024 * 1024);
+            // Two explicit headers avoid the parser's 3,000-character fallback and chapter cap.
+            let source = format!("Chapter 1\n{chapter}\nChapter 2\n{chapter}");
+            let chapters = vec![
+                Chapter::new(novel.id, 1, None, chapter.clone()),
+                Chapter::new(novel.id, 2, None, chapter),
+            ];
+            let (handler, calls) = command_handler(novel.clone(), chapters);
+            let upload = handler
+                .handle_import_batch(vec![ImportNovelCommand {
+                    user_id: novel.user_id,
+                    title: "Test import".into(),
+                    author: None,
+                    raw_content: Some(source),
+                    source_bytes: None,
+                    deviation_mode: None,
+                }])
+                .await
+                .unwrap_err();
+            assert!(upload.downcast_ref::<ImportBudgetExceeded>().is_some());
+            calls.assert_eq(&[]);
+
+            let retry = handler
+                .retry_import(novel.user_id, novel.id)
+                .await
+                .unwrap_err();
+            assert!(retry.downcast_ref::<ImportBudgetExceeded>().is_some());
+            calls.assert_eq(&["novel", "chapters"]);
+
+            calls.clear();
+            let resumed = handler
+                .process_import(&ImportClaim {
+                    novel_id: novel.id,
+                    user_id: novel.user_id,
+                    stage: ImportStage::Enriched,
+                    attempt: 2,
+                })
+                .await
+                .unwrap_err();
+            assert!(resumed.downcast_ref::<ImportBudgetExceeded>().is_some());
+            calls.assert_eq(&["novel", "chapters"]);
+        }
+
+        #[tokio::test]
+        async fn enriched_resume_reuses_persisted_characters_and_canon() {
+            let novel = pending_novel();
+            let characters = vec![persona_character(novel.id)];
+            let chapters = vec![Chapter::new(novel.id, 1, None, "沈知微走进庭院。".into())];
+            let (mut handler, calls) = command_handler(novel.clone(), chapters);
+            let resume = Arc::get_mut(&mut handler).unwrap();
+            resume.novel_repo = Arc::new(TestNovelRepository {
+                novel: novel.clone(),
+                expected_completion_attempt: Some(2),
+                readers: HashSet::new(),
+                calls: calls.clone(),
+            });
+            resume.canon_repo = Arc::new(TestCanonStoryModelRepository {
+                expect_latest: true,
+                model: Mutex::new(Some(canon_model(novel.id, characters[0].id, Uuid::nil()))),
+                calls: calls.clone(),
+            });
+            resume.character_repo = Arc::new(TestCharacterRepository {
+                novel_id: novel.id,
+                characters: characters.clone(),
+                relationships: Mutex::new(Vec::new()),
+                relationship_error: Mutex::new(false),
+                calls: calls.clone(),
+            });
+
+            let resumed = handler
+                .process_import(&ImportClaim {
+                    novel_id: novel.id,
+                    user_id: novel.user_id,
+                    stage: ImportStage::Enriched,
+                    attempt: 2,
+                })
+                .await
+                .unwrap();
+            assert_eq!(resumed.len(), 1);
+            assert_eq!(resumed[0].id, characters[0].id);
+            calls.assert_eq(&["novel", "chapters", "characters", "canon", "complete"]);
+        }
+
+        #[tokio::test]
+        async fn enriched_resume_preserves_the_unusable_chapters_error() {
+            let novel = pending_novel();
+            let chapters = vec![Chapter::new(novel.id, 2, None, "gapped chapters".into())];
+            let (handler, calls) = command_handler(novel.clone(), chapters);
+            let error = handler
+                .process_import(&ImportClaim {
+                    novel_id: novel.id,
+                    user_id: novel.user_id,
+                    stage: ImportStage::Enriched,
+                    attempt: 2,
+                })
+                .await
+                .unwrap_err();
+            assert!(error.downcast_ref::<ImportChaptersUnusable>().is_some());
+            calls.assert_eq(&["novel", "chapters"]);
         }
 
         #[tokio::test]
