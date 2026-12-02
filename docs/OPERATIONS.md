@@ -319,6 +319,34 @@ These values describe current retained owner state, not a registered cohort,
 readiness latency, completion rate, or SLO. Use the existing
 [failed-import guidance](#log-levels-and-incident-lookup) for triage.
 
+## First world turn timing
+
+The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
+used release services from `9ef74fb` and an observing proxy between Narrative
+and Novel. Each batch opened eight fresh timelines. The run excluded one
+warm-up batch and measured 25 batches at concurrency eight. Each of the 200
+measured turns reached source chapter 2 and made one provider call and seven
+Novel progress reads. Two reads preceded generation. The first two after
+generation were the precommit source and identity checks.
+
+| Measurement | Nearest-rank p95 |
+|---|---:|
+| Request time minus its measured stub handler interval | 190.309 ms |
+| Target for a 30% reduction of that residual | 133.216 ms |
+| Residual minus the larger measured precommit proxy span per request | 179.578 ms |
+| Separate stock capacity control with a one-second stub hold | 1.127 s |
+
+The subtraction changed pooled p95 by 5.64%. The median batch p95 ratio was
+0.951. The proxy changed the Novel HTTP transport. The subtracted spans
+exclude the caller-to-proxy path and cannot account for changes in queueing
+under concurrency. This sensitivity calculation did not establish a causal
+speedup or demonstrate the target. Production retains both reads.
+
+All 208 turns, including warm-up, committed once and advanced one step.
+Eight replay and conflicting-key checks passed with zero additional dispatch.
+A rewind during held generation prevented commit.
+[Measurement issue](https://github.com/Wisdoverse/novelworld/issues/758).
+
 ## Single-node-v1 SLO and capacity contract
 
 This contract decides whether NovelWorld's current single-node production
