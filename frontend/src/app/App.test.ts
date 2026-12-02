@@ -20,7 +20,12 @@ import { runtimeConfigKeys } from '@/entities/runtime-config';
 // graph (covered by ShelfPage.test.tsx). Keeping this boundary local avoids
 // transform contention making session restoration look permanently pending.
 vi.mock('@/pages/shelf', () => ({ default: () => '我的书架' }));
-const readerImport = vi.hoisted(() => Promise.withResolvers<{ default: () => string }>());
+const readerImport = vi.hoisted(() => {
+  type ReaderModule = { default: () => string };
+  let resolve!: (module: ReaderModule) => void;
+  const promise = new Promise<ReaderModule>(complete => { resolve = complete; });
+  return { promise, resolve };
+});
 const requestReaderImport = vi.hoisted(() => vi.fn());
 vi.mock('@/pages/reader', () => {
   requestReaderImport();
