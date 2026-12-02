@@ -272,9 +272,34 @@ The latency comparison used 200 measured calls per revision and caller, in
 alternating blocks. Candidate p95 was 2.028 seconds for acceptance and 2.134
 seconds for replacement. Baseline p95 was 20.443 and 22.893 seconds. The shared
 host had a median load average near 80 on 12 CPUs, and CPU pressure near 90%.
-Host load dominated these times, so the latency result is inconclusive. The
-statement count is the gate.
+Host load dominated these times. That run established the statement count
+and left the latency target open.
 [Batched writer measurements](https://github.com/Wisdoverse/novelworld/pull/738).
+
+A follow-up compared the per-row writer at `1329d1bc` with the merged writer
+at `9af52194`. Both ran on the same hosted Linux runner with four effective
+CPUs and the same fully migrated, durable PostgreSQL 18.6 database.
+Both builds used the same lockfile, Rust 1.100.0, and test profile.
+The control confirmed 4,801 writer statements per old call and 13 per new call.
+The new writer's statement cap rejected the old writer in the negative control.
+
+The 120-second quiet check measured 99.33% CPU idle, zero guest steal, and
+0.0053% full I/O pressure. Ten paired blocks alternated which revision ran
+first. Each revision and caller contributed 200 measured calls after warm-up.
+All 800 measured calls and 80 warm-ups succeeded.
+
+| Repository call | Per-row p95 | Batched p95 | Batched / per-row | Speedup |
+|---|---:|---:|---:|---:|
+| Import acceptance | 1,442.493 ms | 224.997 ms | 15.60% | 6.41× |
+| Populated fenced replacement | 1,467.959 ms | 243.313 ms | 16.57% | 6.03× |
+
+Both nearest-rank p95 ratios met the 20% target. The paired block ratios
+ranged from 12.71% to 16.57% for acceptance and from 15.67% to 19.50% for
+replacement. Active blocks recorded zero guest steal. This comparison covers
+only the registered repository calls and synthetic fixture. It supplies no
+import-to-Ready, provider, or production latency evidence.
+[Measurement registration](https://github.com/Wisdoverse/novelworld/issues/768).
+[Hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46791989859/job/143161111235).
 
 A renewal waiting behind a stage writer succeeded for the same active import
 attempt after commit. After import completion, renewal returned `false`.
