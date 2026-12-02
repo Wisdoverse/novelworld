@@ -201,6 +201,18 @@ provably fire (promtool unit tests), every target scrapes, the
 instance-down alert fires and resolves against a live service stop/start,
 and Grafana serves the dashboard.
 
+### Gateway request accounting
+
+`http_requests_in_flight` counts active Gateway metrics middleware calls. It
+rises when the middleware starts and falls when the response returns or the
+call is dropped. A future dropped before polling never enters the middleware.
+
+`http_requests_total` and the sample count of
+`http_request_duration_seconds` advance when the middleware returns a response,
+including error responses. Cancellation before that point contributes to
+neither metric. The accounting ends at response return, even if a response
+body is still streaming.
+
 ### Optional operator notifications
 
 Add [`docker-compose.alerting.yml`](../docker-compose.alerting.yml) after the base
@@ -319,6 +331,93 @@ These values describe current retained owner state, not a registered cohort,
 readiness latency, completion rate, or SLO. Use the existing
 [failed-import guidance](#log-levels-and-incident-lookup) for triage.
 
+## Agent chat history query measurement
+
+The first-page SQL query used a synthetic authenticated scope on PostgreSQL
+18.6 at `1329d1bc`. The target scope contained 100,000 messages in 50,000
+completed turns. Each turn had two messages with the same timestamp.
+Two adjacent scopes contributed 45,000 interleaved messages.
+
+The prepared production query returned 50 rows over a local Unix socket.
+The primary path used the expected reading context at chapter 50.
+The unguarded path also checked the plain-message digest. A separate oracle
+matched every projected value and its order on both paths and their next pages.
+It also matched a page boundary inside a turn pair, a rewind, and a sparse
+reader identity. The fixture covered a future chapter and missing persona
+watermarks.
+
+After warm-up, the default guarded plan used the existing character and user
+index, two parallel workers, and an incremental sort. It emitted 318 message
+rows across three index scan loops and recorded 1,306 shared buffer hits.
+The unguarded plan emitted 67 message rows from the same index and recorded
+266 shared buffer hits. Both returned 50 rows with zero shared-block reads.
+The rewind and sparse reader controls used broader scans.
+
+The trial retained all existing indexes and added the complete history order
+for each character, user, and novel. The guarded query kept its original plan.
+The unguarded query used the trial index and eliminated the incremental sort.
+Its sampled plan emitted 66 message rows and recorded 258 shared buffer hits.
+The trial index occupied 18,006,016 bytes. The existing leading index occupied
+10,018,816 bytes.
+
+Each first-page path and variant in the table has 400 samples. The baseline
+and trial sessions alternated in balanced blocks after ten warm-up calls per
+session. Times are milliseconds. Pooled p95 uses the nearest rank.
+
+| Path | Run | Median | Pooled p95 | Maximum | Median session p95 | Session p95 range |
+|---|---|---:|---:|---:|---:|---:|
+| Guarded | Initial baseline | 63.575 | 109.947 | 171.727 | 101.339 | 55.112–163.381 |
+| Unguarded | Initial baseline | 3.439 | 11.614 | 30.099 | 9.787 | 3.377–18.741 |
+| Guarded | Paired baseline | 60.129 | 111.735 | 186.552 | 101.022 | 75.197–129.878 |
+| Guarded | Paired trial | 62.508 | 115.512 | 287.618 | 100.453 | 77.540–135.071 |
+| Unguarded | Paired baseline | 2.218 | 9.196 | 26.038 | 6.307 | 1.771–15.246 |
+| Unguarded | Paired trial | 2.887 | 10.152 | 42.962 | 7.805 | 2.931–15.118 |
+
+The median trial-to-baseline ratio of adjacent session p95 values was 1.051
+for guarded history and 1.112 for unguarded history. The guarded ratios ranged
+from 0.748 to 1.454. The shared 12-CPU host had a load average of 153 to 195 during the read runs.
+CPU pressure stayed above 94%.
+The trial did not demonstrate the 30% p95 improvement target.
+
+The paired write sample timed two message inserts and commit for an existing
+turn. With 400 samples per variant, p95 was 33.440 ms on the baseline and
+45.960 ms with the trial index. The sampled inserts had different full-page
+image counts. Among seven matched pairs without full-page images, median WAL
+was 1,262 bytes on the baseline and 1,566 bytes with the trial index.
+
+Keep the existing schema. This study measures PostgreSQL first-page work
+and latency under a synthetic load. HTTP authorization, application latency,
+production capacity, and long-term write throughput remain outside this
+measurement. [Measurement issue](https://github.com/Wisdoverse/novelworld/issues/756).
+
+## First world turn timing
+
+The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
+used release services from `9ef74fb` and an observing proxy between Narrative
+and Novel. Each batch opened eight fresh timelines. The run excluded one
+warm-up batch and measured 25 batches at concurrency eight. Each of the 200
+measured turns reached source chapter 2 and made one provider call and seven
+Novel progress reads. Two reads preceded generation. The first two after
+generation were the precommit source and identity checks.
+
+| Measurement | Nearest-rank p95 |
+|---|---:|
+| Request time minus its measured stub handler interval | 190.309 ms |
+| Target for a 30% reduction of that residual | 133.216 ms |
+| Residual minus the larger measured precommit proxy span per request | 179.578 ms |
+| Separate stock capacity control with a one-second stub hold | 1.127 s |
+
+The subtraction changed pooled p95 by 5.64%. The median batch p95 ratio was
+0.951. The proxy changed the Novel HTTP transport. The subtracted spans
+exclude the caller-to-proxy path and cannot account for changes in queueing
+under concurrency. This sensitivity calculation did not establish a causal
+speedup or demonstrate the target. Production retains both reads.
+
+All 208 turns, including warm-up, committed once and advanced one step.
+Eight replay and conflicting-key checks passed with zero additional dispatch.
+A rewind during held generation prevented commit.
+[Measurement issue](https://github.com/Wisdoverse/novelworld/issues/758).
+
 ## Single-node-v1 SLO and capacity contract
 
 This contract decides whether NovelWorld's current single-node production
@@ -411,6 +510,34 @@ threshold merely to restore green CI; change the policy version when a product
 requirement genuinely changes. Compare reports only on comparable recorded
 hardware; a faster machine is not evidence that a slower deployment meets the
 same contract.
+
+### Branch event selection measurement
+
+The Narrative selector considers all scoped choices before keeping the four
+latest events witnessed by the requested character at the current chapter.
+The events are returned in ascending chapter, choice ID, and event ordinal
+order. A row limit before the witness and chapter filters would lose older
+witnesses. V3 and V4 still read and validate the full choice history. V4 also
+compares the durable choices with the projection and hashes the full world state.
+
+The [#755 comparison](https://github.com/Wisdoverse/novelworld/issues/755)
+at `1329d1bc` used 24 choices with two events each and a bounded dense
+fixture of 1,536 choices with 16 events each. The current transition validators
+accepted each record. The dense fixture measures selector work within those
+bounds. Aggregate writer replay and typical history sizes require separate
+evidence.
+
+| Fixture | Median thread CPU, current / bounded prototype | Selector bytes requested from allocator, current / prototype |
+| --- | ---: | ---: |
+| Sparse | 2.287 / 2.048 µs | 532 / 532 bytes |
+| Dense | 1,000.738 / 1,318.610 µs | 4,221,416 / 872 bytes |
+
+The prototype retained at most four candidate events and produced the same V3 and V4
+branch-only responses and Agent-visible prompt. Its dense CPU cost increased
+32%, so the production selector stays in place. Wall times varied under host
+contention. The timed blocks covered selection and V4 serialization, with full
+response byte consumption. Choice row fetching, validation, world-state
+fingerprinting, and HTTP latency were outside the timed blocks.
 
 ### Run locally
 

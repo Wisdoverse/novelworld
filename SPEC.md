@@ -2058,22 +2058,31 @@ Adoption, upgrade, restore, and rollback tooling MUST fail closed rather than
 activate a writer or reader whose manifest lacks any required semantic barrier
 after that contract is present. Crossing any barrier requires a separately
 approved database compatibility procedure.
+Deployment MUST establish that the Git worktree is clean before and after the
+target checkout. Each check MUST require a successful `git status` with
+empty output before continuing.
 The release state MUST persist the exact target manifest immediately before
 starting the migration phase and MUST clear that transition marker only after
 the deployed manifest is durably promoted. A successful storage sync of the
-marker MUST precede migration. Promotion and staged-candidate removal MUST be
-synced before marker deletion, and that deletion MUST be synced again; a sync
-failure MUST leave the marker recoverable. Restore/rollback schema barriers
-MUST use this marker, not the mere presence of a downloaded candidate: a
-failure before the marker is written may restore the current release, while an
-interrupted marked transition MUST NOT activate an incompatible older writer.
-Restore MUST roll every marked transition forward to its exact manifest. With
-Diagnostic mode in effect, `restore` refuses before it takes the release lock
-and reaches neither recovery branch, so the restore requirements in this
-paragraph apply only without Diagnostic mode. When
-that manifest is not yet `current`, it MUST preserve the former `current` as
-`previous` and promote only after migration replay and service health succeed;
-when it is already `current`, recovery MUST retain the existing `previous`.
+marker MUST precede migration. Finalization MUST sync promotion and staged
+candidate removal before unlinking the marker. If this sync fails, the
+operation MUST report failure and leave the marker in place. Finalization MUST
+then sync the unlink. If that sync fails, the operation MUST report failure.
+The marker is already absent from the live namespace at that point, and the
+promoted `current` and any `previous` are already durable. After a crash the
+same exact marker may reappear, or the promoted state may stand without it.
+Recovery uses the marker if present and `current` otherwise.
+
+Restore and rollback MUST use this marker for schema barriers when it exists.
+A downloaded candidate alone does not establish that migration may have
+started. A failure before the marker is written may restore the current
+release. An interrupted marked transition MUST NOT activate an incompatible
+older writer. With Diagnostic mode in effect, `restore` refuses before it
+takes the release lock. Otherwise, a marked restore MUST roll forward to the
+exact manifest. When that manifest is not yet `current`, restore MUST
+preserve any former `current` as `previous` and promote only after migration
+replay and service health succeed. When the marked target is already
+`current`, restore MUST retain the existing `previous`.
 Whenever an upgrade has a former `current`, its rename to `previous` MUST be
 successfully storage-synced before the target manifest replaces `current`, so
 no crash can make the target durable while losing its rollback authority.
