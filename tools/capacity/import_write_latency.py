@@ -196,6 +196,16 @@ def summary(blocks):
     return result
 
 
+def active_pressure_problem(stats):
+    if stats is None:
+        return "timed_block_pressure_readings_missing"
+    # The writer and PostgreSQL can generate I/O stalls during their own work.
+    # Guest steal instead measures time the hypervisor withheld from the guest.
+    if stats["steal"] > .01:
+        return "timed_block_guest_steal_threshold_failed"
+    return None
+
+
 def score_cohort(report, save, measure, end_wal):
     quiet_state = report["quiet"]
     if not quiet_state["passed"]:
@@ -218,10 +228,8 @@ def score_cohort(report, save, measure, end_wal):
                 report["stop_reason"] = "timed_block_ineligible"
             elif block["wal_end"] is None:
                 report["stop_reason"] = "timed_block_wal_unavailable"
-            elif block["interval"] is None:
-                report["stop_reason"] = "timed_block_pressure_readings_missing"
-            elif block["interval"]["steal"] > .01 or block["interval"]["full_io"] > .01:
-                report["stop_reason"] = "timed_block_pressure_threshold_failed"
+            elif problem := active_pressure_problem(block["interval"]):
+                report["stop_reason"] = problem
             save()
             print(f"pair={pair} arm={arm} exit={block['exit']} samples={len(block['samples'])}", flush=True)
             if "stop_reason" in report:
@@ -267,6 +275,23 @@ def self_test():
     assert report["stop_reason"] == "timed_block_ineligible"
     assert json.loads(writes[-2])["blocks"][0]["samples"] == failed["samples"]
     assert json.loads(writes[-1])["blocks"][0]["wal_end"] == "0/123"
+    visits.clear()
+    high_io = edge | {"full_io": .25, "steal": 0}
+    assert not quiet(high_io, 1)
+    assert active_pressure_problem(high_io) is None
+    assert active_pressure_problem(None) == "timed_block_pressure_readings_missing"
+
+    def measure_active(arm, pair):
+        visits.append((arm, pair))
+        interval = high_io if arm == "before" else high_io | {"steal": .01001}
+        return {"arm": arm, "pair": pair, "exit": 0, "interval": interval,
+                "samples": [row | {"arm": arm, "pair": pair} for row in block["samples"]]}
+
+    report = {"quiet": {"passed": True}, "blocks": []}
+    score_cohort(report, lambda: writes.append(json.dumps(report)), measure_active, end_wal)
+    assert visits == [("before", 0), "wal", ("after", 0), "wal"]
+    assert report["stop_reason"] == "timed_block_guest_steal_threshold_failed"
+    assert report["blocks"][0]["interval"]["full_io"] == .25
     raw = output(["git", "show", f"{AFTER}:{HARNESS}"])
     adapted = common_harness(raw).decode()
     assert "(400, 400, 4_001)" in adapted and "<= MAX_WRITER_STATEMENTS" in adapted
@@ -465,10 +490,9 @@ def main():
     finally:
         report["wall_seconds"] = time.monotonic() - started
         report["summary"] = summary(report["blocks"])
-        # Steal or full I/O pressure above the quiet thresholds during a scored
-        # block makes attribution inconclusive. CPU busy need not be external.
-        report["interference"] = any(not b["interval"] or b["interval"]["steal"] > .01
-                                     or b["interval"]["full_io"] > .01 for b in report["blocks"])
+        report["interference"] = any(
+            active_pressure_problem(b["interval"]) is not None for b in report["blocks"]
+        )
         if (len(report["blocks"]) == 2 * ROUNDS and all(b["eligible"] for b in report["blocks"])
                 and report.get("quiet", {}).get("passed") and not report["interference"]
                 and report.get("cleanup_exit") == 0 and "error" not in report
