@@ -370,7 +370,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.runtime == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.world_turn_timing && 110 || 75 }}
+    timeout-minutes: 75
     env:
       CACHE_MODE: postgres
       REDIS_URL: memory://
@@ -706,11 +706,10 @@ jobs:
           retention-days: 14
       - name: Measure the synthetic first world turn
         if: github.event_name == 'workflow_dispatch' && inputs.world_turn_timing
-        timeout-minutes: 40
+        timeout-minutes: 30
         env:
           RATE_LIMIT_RPS: 500
         run: |
-          git fetch --no-tags --depth=1 origin 9ef74fbabfab7221cec908ac2655cb87fc6ec99e
           git diff --exit-code 9ef74fbabfab7221cec908ac2655cb87fc6ec99e -- Cargo.toml Cargo.lock crates gateway services
           docker compose -f docker-compose.yml -f docker-compose.e2e.yml --profile redis down -v
           docker compose -f docker-compose.yml -f docker-compose.e2e.yml -f docker-compose.world-timing.yml --profile redis up -d --no-build --wait --wait-timeout 180

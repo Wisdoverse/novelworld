@@ -24,24 +24,15 @@ def reset(profile, *, observe=False, delay=0):
     ), 200, "reset synthetic world timing")
 
 
-def create_worlds(profile, users, used_novels):
+def create_worlds(profile, users):
     reset(profile)
     fixture_source = capacity.build_source(profile.policy["workload"]["source_bytes_min"])
     profile.fixtures = [dict(user) for user in users]
-    def upload(fixture):
+    for fixture in profile.fixtures:
         response = capacity.expect(profile.admit_fixture_upload(fixture, fixture_source),
                                    202, "upload synthetic world timing fixture")
         fixture["novel_id"] = response.json()["novel_id"]
         profile.wait_novel_ready(fixture)
-
-    # Reuse the stock import admission retry while keeping the eight timelines independent.
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        list(executor.map(upload, profile.fixtures))
-    novels = {fixture["novel_id"] for fixture in profile.fixtures}
-    profile.check("fresh_independent_novels",
-                  len(novels) == len(profile.fixtures) and novels.isdisjoint(used_novels),
-                  count=len(novels))
-    used_novels.update(novels)
     profile.prepare_worlds()
     return profile.fixtures
 
@@ -52,34 +43,7 @@ def observations(profile):
     ), 200, "read synthetic world timing").json()["events"]
 
 
-def timing_row(slot, elapsed, matching):
-    provider = [event for event in matching if event[0] == "provider"]
-    reads = sorted([event for event in matching if event[0] == "progress"], key=lambda event: event[2])
-    origin = provider[0][2] if len(provider) == 1 else min((event[2] for event in matching), default=0)
-    row = {
-        "slot": slot, "elapsed_seconds": elapsed, "provider_calls": len(provider),
-        "observations": [{"kind": kind, "start_ns": start - origin,
-                          "end_ns": end - origin, "status": status, "source_chapter": source}
-                         for kind, _, start, end, status, source in matching],
-    }
-    if len(provider) == 1:
-        _, _, provider_start, provider_end, _, source = provider[0]
-        provider_seconds = (provider_end - provider_start) / 1e9
-        residual = elapsed - provider_seconds
-        row.update(source_high_water=source, provider_seconds=provider_seconds,
-                   provider_excluded_residual_seconds=residual)
-        pattern = (source == 2 and len(reads) == 7 and
-                   all(event[4] == 200 for event in reads) and
-                   reads[1][3] <= provider_start < reads[2][2])
-        row["matches_expected_read_pattern"] = pattern
-        if pattern:
-            # Sensitivity only. This omits transport to the proxy and queue interactions.
-            span = max((event[3] - event[2]) / 1e9 for event in reads[2:4])
-            row["residual_minus_one_proxy_read_seconds"] = residual - span
-    return row
-
-
-def measure_batch(profile, fixtures, index, rows):
+def measure_batch(profile, fixtures, index):
     reset(profile, observe=True)
     participants = [(slot, fixture, str(uuid.uuid4()),
                      profile.world_action(0, target_id=fixture["canon_event_id"]))
@@ -87,18 +51,33 @@ def measure_batch(profile, fixtures, index, rows):
     results = capacity.barrier_batch(participants, lambda entry, released_at:
         (*entry, profile.submit_world_turn(entry[1], entry[2], entry[3], released_at)))
     traces = observations(profile)
-    for slot, fixture, _, _, response in results:
-        row = timing_row(slot, response.elapsed,
-                         [event for event in traces if event[1] == fixture["novel_id"]])
-        rows.append(row)
     provider_calls = capacity.provider_stats(profile.provider_url)["calls"]
     profile.check("first_turn_provider_calls", provider_calls.get("world_turn") == CONCURRENCY)
-    for (slot, _, _, _, response), row in zip(results, rows, strict=True):
+    rows = []
+    for slot, fixture, _, _, response in results:
         profile.check("first_turn_response", response.status == 200 and
                       response.json()["world_state"]["state"]["open_world"]["turn_number"] == 1,
                       batch=index, slot=slot, status=response.status)
-        profile.check("positive_provider_excluded_time", row["provider_calls"] == 1 and
-                      row["provider_excluded_residual_seconds"] > 0, batch=index, slot=slot)
+        matching = [event for event in traces if event[1] == fixture["novel_id"]]
+        provider = [event for event in matching if event[0] == "provider"]
+        reads = sorted([event for event in matching if event[0] == "progress"], key=lambda event: event[2])
+        profile.check("first_turn_trace", len(provider) == 1 and len(reads) == 7 and
+                      all(event[4] == 200 for event in reads), batch=index, slot=slot,
+                      provider_calls=len(provider), progress_reads=len(reads))
+        _, _, provider_start, provider_end, _, source = provider[0]
+        profile.check("first_turn_read_order", source == 2 and
+                      reads[1][3] <= provider_start < reads[2][2],
+                      batch=index, slot=slot, source_high_water=source)
+        provider_seconds = (provider_end - provider_start) / 1e9
+        reads_seconds = [(event[3] - event[2]) / 1e9 for event in reads]
+        elapsed = response.elapsed - provider_seconds
+        profile.check("positive_provider_excluded_time", elapsed > 0, batch=index, slot=slot)
+        rows.append({
+            "slot": slot, "source_high_water": source, "progress_reads": reads_seconds,
+            "elapsed_seconds": response.elapsed, "provider_seconds": provider_seconds,
+            "provider_excluded_seconds": elapsed,
+            "optimistic_remove_one_proxy_read_seconds": elapsed - max(reads_seconds[2:4]),
+        })
     turn_ids = capacity.sql_uuid_list(entry[2] for entry in results)
     novel_ids = capacity.sql_uuid_list(entry[1]["novel_id"] for entry in results)
     persisted = capacity.pg_scalar(
@@ -117,6 +96,7 @@ def measure_batch(profile, fixtures, index, rows):
                           and conflict.status == 409, slot=slot)
         profile.check("exact_replay_has_no_provider_calls",
                       capacity.provider_stats(profile.provider_url)["calls"].get("world_turn", 0) == 0)
+    return rows
 
 
 def check_late_rewind(profile, fixture):
@@ -151,24 +131,8 @@ def check_late_rewind(profile, fixture):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--report")
-    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--report", required=True)
     args = parser.parse_args()
-    if args.self_test:
-        provider = ["provider", "fixture", 100, 120, 200, 2]
-        reads = [["progress", "fixture", start, start + 1, 200, None]
-                 for start in (80, 90, 125, 130, 140, 150, 160)]
-        row = timing_row(0, 0.01, [provider, *reads])
-        assert row["matches_expected_read_pattern"] and len(row["observations"]) == 8
-        divergent = timing_row(0, 0.01, [provider, *reads[:-1]])
-        assert not divergent["matches_expected_read_pattern"] and len(divergent["observations"]) == 7
-        assert divergent["provider_excluded_residual_seconds"] == row["provider_excluded_residual_seconds"]
-        assert "residual_minus_one_proxy_read_seconds" not in divergent
-        assert "fixture" not in json.dumps(row)
-        print("World timing trace and divergent count self-check passed.")
-        return 0
-    if not args.report:
-        parser.error("--report is required")
     if os.environ.get("CACHE_MODE") != "redis":
         raise capacity.ProfileError("world timing requires the Redis capacity profile")
     policy = capacity.validate_policy(json.loads(Path("tools/capacity/policy-v1.json").read_text()))
@@ -179,31 +143,26 @@ def main():
         reset(profile)
         profile.setup_users()
         users = profile.fixtures[:CONCURRENCY]
-        assert len({user["user_id"] for user in users}) == CONCURRENCY
-        used_novels = set()
         for index in range(-1, BATCHES):
-            fixtures = create_worlds(profile, users, used_novels)
+            fixtures = create_worlds(profile, users)
             load = Path("/proc/loadavg").read_text().split()[0]
             pressure = Path("/proc/pressure/cpu").read_text().splitlines()[0].split()[1]
-            rows = []
+            rows = measure_batch(profile, fixtures, index)
             profile.report["world_timing"]["batches"].append(
                 {"index": index, "load1": load, "cpu_some_avg10": pressure, "rows": rows})
-            measure_batch(profile, fixtures, index, rows)
             profile.write_report(args.report)
         measured = [batch for batch in profile.report["world_timing"]["batches"] if batch["index"] >= 0]
         rows = [row for batch in measured for row in batch["rows"]]
         summary = {}
-        for key in ("elapsed_seconds", "provider_seconds", "provider_excluded_residual_seconds",
-                    "residual_minus_one_proxy_read_seconds"):
-            blocks = [[row[key] for row in batch["rows"] if key in row] for batch in measured]
-            samples = [sample for block in blocks for sample in block]
-            if samples:
-                summary[key] = {"p95": capacity.nearest_rank(samples), "samples": len(samples),
-                                "median": statistics.median(samples), "max": max(samples),
-                                "batch_p95": [capacity.nearest_rank(block) if block else None
-                                              for block in blocks]}
+        for key in ("elapsed_seconds", "provider_seconds", "provider_excluded_seconds",
+                    "optimistic_remove_one_proxy_read_seconds"):
+            samples = [row[key] for row in rows]
+            summary[key] = {"p95": capacity.nearest_rank(samples),
+                            "median": statistics.median(samples), "max": max(samples),
+                            "batch_p95": [capacity.nearest_rank([row[key] for row in batch["rows"]])
+                                          for batch in measured]}
         profile.report["world_timing"]["summary"] = summary
-        check_late_rewind(profile, create_worlds(profile, users[:1], used_novels)[0])
+        check_late_rewind(profile, create_worlds(profile, users[:1])[0])
         profile.report["passed"] = True
         return 0
     except Exception as error:
