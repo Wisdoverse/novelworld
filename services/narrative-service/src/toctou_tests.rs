@@ -46,6 +46,33 @@ use crate::domain::services::narrative_transition::{
 
 const ANCHOR: &str = "城门在暮色中缓缓关闭，守卫举起火把照亮石阶。";
 
+struct ScriptedConsequence {
+    replies: Mutex<VecDeque<Result<String>>>,
+    prompts: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl LlmPort for ScriptedConsequence {
+    async fn chat_longform(&self, _user_id: Uuid, _system: &str, _prompt: &str) -> Result<String> {
+        panic!("ordinary choice must use the structured transition task");
+    }
+
+    async fn chat_json(
+        &self,
+        _user_id: Uuid,
+        task: NarrativeLlmTask,
+        prompt: &str,
+    ) -> Result<String> {
+        assert!(matches!(task, NarrativeLlmTask::NarrativeTransition));
+        self.prompts.lock().unwrap().push(prompt.into());
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("choice exceeded its scripted responses")
+    }
+}
+
 struct CountingSuggester(AtomicUsize);
 
 struct TestAdjudicator {
@@ -985,6 +1012,7 @@ struct ToctouFixture {
     world_state_read_sequence: Mutex<VecDeque<Option<WorldState>>>,
     nodes: Mutex<Vec<NarrativeNode>>,
     choice: Mutex<Option<UserChoiceRecord>>,
+    choice_writes: AtomicUsize,
     player_chapter: Mutex<Option<PlayerChapter>>,
     block_next_player_chapter_read: AtomicBool,
     player_chapter_read_entered: Notify,
@@ -1123,6 +1151,7 @@ impl ToctouFixture {
             world_state_read_sequence: Mutex::new(VecDeque::new()),
             nodes: Mutex::new(node.into_iter().collect()),
             choice: Mutex::new(None),
+            choice_writes: AtomicUsize::new(0),
             player_chapter: Mutex::new(None),
             block_next_player_chapter_read: AtomicBool::new(false),
             player_chapter_read_entered: Notify::new(),
@@ -1506,6 +1535,7 @@ impl UserChoiceRepository for ToctouFixture {
         };
         *self.player_chapter.lock().unwrap() = Some(player_chapter.clone());
         *choice = Some(record.clone());
+        self.choice_writes.fetch_add(1, Ordering::SeqCst);
         Ok(ChoiceCommitResult {
             choice: record,
             world_state: world_state.clone(),
@@ -3128,6 +3158,153 @@ async fn committed_legacy_shared_node_replays_exactly_without_provider() {
     assert_eq!(replay.consequence, transition.rendered_narrative);
     assert_eq!(replay.transition, transition);
     assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn ordinary_choice_retries_only_rejected_transitions() {
+    const ACCEPTED: &str = "你沿着城墙寻找失落的信物，终于在石阶边发现了新的线索。";
+    fn transition(narrative: &str, actors: &[Uuid]) -> String {
+        serde_json::json!({
+            "schema_version": 1,
+            "rendered_narrative": narrative,
+            "events": [{
+                "summary": narrative,
+                "actor_character_ids": actors,
+                "location_id": null
+            }],
+            "relationship_changes": [],
+            "location_changes": [],
+            "thread_changes": []
+        })
+        .to_string()
+    }
+    let invalid = [
+        "not JSON".to_owned(),
+        transition(
+            "虚构的角色擅自改变了城门守卫的决定。",
+            &[Uuid::from_u128(1)],
+        ),
+    ];
+    let valid = transition(ACCEPTED, &[]);
+    let mut cases = Vec::new();
+    for prefix in 0..=3 {
+        for mask in 0..1 << prefix {
+            let mut replies = (0..prefix)
+                .map(|index| Ok(invalid[(mask >> index) & 1].clone()))
+                .collect::<VecDeque<_>>();
+            replies.push_back(Ok(valid.clone()));
+            cases.push((
+                format!("prefix={prefix} mask={mask}"),
+                replies,
+                (prefix + 1).min(3),
+                prefix < 3,
+            ));
+        }
+    }
+    for (index, reject) in invalid.into_iter().enumerate() {
+        for (terminal, reply) in [
+            (
+                "transport",
+                Err(anyhow::anyhow!("synthetic terminal transport error")),
+            ),
+            ("oversize", Ok("x".repeat(128 * 1024 + 1))),
+        ] {
+            cases.push((
+                format!("reject={index} terminal={terminal}"),
+                VecDeque::from([Ok(reject.clone()), reply, Ok(valid.clone())]),
+                2,
+                false,
+            ));
+        }
+    }
+
+    for (label, replies, expected_calls, succeeds) in cases {
+        let expected_unused = replies.len() - expected_calls;
+        let script = Arc::new(ScriptedConsequence {
+            replies: Mutex::new(replies),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let fixture = Arc::new(ToctouFixture::new(true));
+        let before = fixture.world_state.lock().unwrap().clone();
+        let node_id = fixture.nodes.lock().unwrap()[0].id;
+        let mut handler = fixture.handler();
+        handler.llm = script.clone();
+        let result = handler
+            .submit_choice(fixture.user_id, fixture.novel_id, node_id, 0)
+            .await;
+        {
+            let prompts = script.prompts.lock().unwrap();
+            assert_eq!(prompts.len(), expected_calls, "{label}");
+            assert!(prompts.windows(2).all(|pair| pair[0] == pair[1]), "{label}");
+        }
+        assert_eq!(
+            script.replies.lock().unwrap().len(),
+            expected_unused,
+            "{label}"
+        );
+
+        if succeeds {
+            let result = result.unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(result.consequence, ACCEPTED, "{label}");
+            let choice = fixture.choice.lock().unwrap().clone().unwrap();
+            let player = fixture.player_chapter.lock().unwrap().clone().unwrap();
+            assert_eq!(choice.consequence, ACCEPTED, "{label}");
+            assert_eq!(choice.transition, result.transition, "{label}");
+            assert_eq!(player.origin, PlayerChapterOrigin::Choice, "{label}");
+            assert_eq!(player.content, result.chapter_content, "{label}");
+            assert!(player.content.ends_with(ACCEPTED), "{label}");
+            assert_eq!(
+                result.world_state.state["choices"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1,
+                "{label}"
+            );
+            assert_eq!(
+                *fixture.world_state.lock().unwrap(),
+                result.world_state,
+                "{label}"
+            );
+            assert_eq!(fixture.choice_writes.load(Ordering::SeqCst), 1, "{label}");
+
+            let replay = handler
+                .submit_choice(fixture.user_id, fixture.novel_id, node_id, 0)
+                .await
+                .unwrap_or_else(|error| panic!("{label} replay: {error}"));
+            assert_eq!(replay.transition, result.transition, "{label}");
+            assert_eq!(replay.chapter_content, player.content, "{label}");
+            assert_eq!(replay.world_state, result.world_state, "{label}");
+            assert_eq!(
+                fixture.choice.lock().unwrap().as_ref().unwrap().id,
+                choice.id,
+                "{label}"
+            );
+            assert_eq!(
+                fixture
+                    .player_chapter
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .created_at,
+                player.created_at,
+                "{label}"
+            );
+            assert_eq!(fixture.choice_writes.load(Ordering::SeqCst), 1, "{label}");
+            assert_eq!(
+                script.prompts.lock().unwrap().len(),
+                expected_calls,
+                "{label}"
+            );
+        } else {
+            assert!(matches!(result, Err(NarrativeError::Llm(_))), "{label}");
+            assert!(fixture.choice.lock().unwrap().is_none(), "{label}");
+            assert!(fixture.player_chapter.lock().unwrap().is_none(), "{label}");
+            assert_eq!(*fixture.world_state.lock().unwrap(), before, "{label}");
+            assert_eq!(fixture.choice_writes.load(Ordering::SeqCst), 0, "{label}");
+        }
+    }
 }
 
 #[tokio::test]
