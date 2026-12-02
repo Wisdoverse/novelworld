@@ -194,47 +194,127 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn in_flight_gauge_recovers_after_cancellation_and_only_completed_requests_are_counted() {
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let handle = recorder.handle();
-        let _guard = metrics::set_default_local_recorder(&recorder);
-        let app = Router::new()
-            .route("/done", get(|| async { StatusCode::NO_CONTENT }))
-            .route("/hang", get(std::future::pending::<StatusCode>))
-            .layer(middleware::from_fn(metrics_middleware));
-        let request = |uri| Request::builder().uri(uri).body(Body::empty()).unwrap();
-        let in_flight = || {
-            handle
-                .render()
-                .lines()
-                .find_map(|line| line.strip_prefix("http_requests_in_flight "))
-                .map_or(0.0, |value| value.parse::<f64>().unwrap())
-        };
-        let start = in_flight();
+    async fn request_metrics_match_overlapping_request_histories() {
+        use axum::Extension;
+        use std::{sync::Arc, task::Poll};
+        use tokio::sync::Notify;
 
-        let response = app.clone().oneshot(request("/done")).await.unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(in_flight(), start);
-
-        let mut cancelled = Box::pin(app.oneshot(request("/hang")));
-        assert!(futures::poll!(&mut cancelled).is_pending());
-        assert_eq!(in_flight(), start + 1.0);
-        drop(cancelled);
-        assert_eq!(in_flight(), start);
-
-        let rendered = handle.render();
-        for series in [
-            "http_requests_total{",
-            "http_request_duration_seconds_count{",
-        ] {
-            let lines = rendered
-                .lines()
-                .filter(|line| line.starts_with(series))
-                .collect::<Vec<_>>();
-            assert_eq!(lines.len(), 1, "{rendered}");
-            assert!(lines[0].contains(r#"path="/done""#), "{rendered}");
-            assert!(lines[0].ends_with(" 1"), "{rendered}");
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum RequestState {
+            Unpolled,
+            Active,
+            Returned,
+            Dropped,
         }
-        assert!(!rendered.contains("/hang"), "{rendered}");
+
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Start(usize),
+            Return(usize),
+            Drop(usize),
+        }
+
+        async fn respond_when_released(Extension(release): Extension<Arc<Notify>>) -> StatusCode {
+            release.notified().await;
+            StatusCode::NO_CONTENT
+        }
+
+        use RequestState::*;
+        use Step::*;
+
+        let mut observed_overlap = false;
+        for starts in [[Start(0), Start(1)], [Start(1), Start(0)]] {
+            for exits in [[Drop(1), Return(0)], [Return(0), Drop(1)]] {
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let handle = recorder.handle();
+                let _guard = metrics::set_default_local_recorder(&recorder);
+                let app = Router::new()
+                    .route("/done", get(respond_when_released))
+                    .route("/hang", get(respond_when_released))
+                    .route("/unpolled", get(respond_when_released))
+                    .layer(middleware::from_fn(metrics_middleware));
+                let releases: [_; 4] = std::array::from_fn(|_| Arc::new(Notify::new()));
+                let mut requests = ["/done", "/hang", "/unpolled", "/done"]
+                    .into_iter()
+                    .zip(&releases)
+                    .map(|(uri, release)| {
+                        let request = Request::builder()
+                            .uri(uri)
+                            .extension(Arc::clone(release))
+                            .body(Body::empty())
+                            .unwrap();
+                        Some(Box::pin(app.clone().oneshot(request)))
+                    })
+                    .collect::<Vec<_>>();
+                let mut model = [Unpolled; 4];
+                let mut responses = Vec::new();
+
+                let history = [
+                    starts[0],
+                    starts[1],
+                    Drop(2),
+                    exits[0],
+                    exits[1],
+                    Start(3),
+                    Return(3),
+                ];
+                for step in history {
+                    match step {
+                        Start(index) => {
+                            assert_eq!(model[index], Unpolled);
+                            let future = requests[index].as_mut().unwrap();
+                            assert!(futures::poll!(future).is_pending());
+                            model[index] = Active;
+                        }
+                        Return(index) => {
+                            assert_eq!(model[index], Active);
+                            releases[index].notify_one();
+                            let mut future = requests[index].take().unwrap();
+                            let Poll::Ready(response) = futures::poll!(&mut future) else {
+                                panic!("released request remained pending at {step:?}");
+                            };
+                            let response = response.unwrap();
+                            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                            responses.push(response);
+                            model[index] = Returned;
+                        }
+                        Drop(index) => {
+                            assert!(matches!(model[index], Unpolled | Active));
+                            drop(requests[index].take().unwrap());
+                            model[index] = Dropped;
+                        }
+                    }
+
+                    let active = model.iter().filter(|&&state| state == Active).count();
+                    let returned = model.iter().filter(|&&state| state == Returned).count();
+                    let rendered = handle.render();
+                    let gauge = rendered
+                        .lines()
+                        .find_map(|line| line.strip_prefix("http_requests_in_flight "))
+                        .map_or(0.0, |value| value.parse::<f64>().unwrap());
+                    let context = format!("{history:?} after {step:?}: {rendered}");
+                    assert_eq!(gauge, active as f64, "{context}");
+                    observed_overlap |= gauge == 2.0;
+
+                    for metric in [
+                        "http_requests_total{",
+                        "http_request_duration_seconds_count{",
+                    ] {
+                        let lines = rendered
+                            .lines()
+                            .filter(|line| line.starts_with(metric))
+                            .collect::<Vec<_>>();
+                        assert_eq!(lines.len(), usize::from(returned > 0), "{context}");
+                        if let Some(line) = lines.first() {
+                            assert!(line.contains(r#"path="/done""#), "{context}");
+                            let count = line.rsplit_once(' ').unwrap().1.parse::<usize>().unwrap();
+                            assert_eq!(count, returned, "{context}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(observed_overlap);
     }
 }
