@@ -104,3 +104,29 @@ block. The summary keeps the measured phases, API request signatures,
 per-block and pooled p95 comparisons. `measure.cjs controls` checks both
 arms and adds the unrelated public home route. The workflow also runs the
 existing browser fences and native app route tests for both builds.
+
+## Unscored settled follow-up
+
+The same two marked production builds run `measure.cjs settled` for ten
+fresh contexts per arm and ordinary route, plus one distinct generated
+chapter control per arm. `settled-smoke` uses one context per cell locally.
+The hosted follow-up runs these controls only and preserves the earlier
+registered timing evidence.
+
+The observation closes after at least 1,000 ms since first visible text
+and the last observed fixture API activity, with no pending requests and
+the required canonical and effective chapter reads complete. It times out
+10 seconds after the first visible paragraph. Explicit links require
+one progress PUT for chapter 3 and a subsequent browser GET confirming
+it. Neutral links require a read of chapter 2 with no mutation. The fixture
+advances its seeded timestamp by one second per progress PUT. Its independent
+server snapshot and the browser readback must agree. These checks cover
+modeled fixture progress and timestamp, without a database or Gateway.
+
+The trace retains each owned request, including repeats, failures, statuses,
+known synthetic query parameters and validated mutation bodies. The generated
+control compares distinct canonical and generated canaries and records which
+paragraph was visible first as well as which eventually settled. The original
+timings use the canonical fixture. Run `summarize-settled.py settled.jsonl`
+to compare complete request signatures and occurrence counts. The finite
+quiet interval places a bound on the traffic claim.

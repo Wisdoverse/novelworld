@@ -67,12 +67,12 @@ jobs:
           mkdir -p "$NW_OUTPUT"
           python3 -c 'import json, sys; print(json.dumps({"distribution": "Google Chrome for Testing", "version": sys.argv[1], "archive_sha256": sys.argv[2]}))' \
             "$actual_version" "$archive_sha256" > "$NW_OUTPUT/browser-manifest.json"
-      - name: Measure registered cold paths
+      - name: Verify settled reader traffic without timing scores
         run: |
           test "$(git -C "$NW_SOURCE" rev-parse HEAD)" = 9ef74fbabfab7221cec908ac2655cb87fc6ec99e
-          node tools/capacity/reader-first-paragraph/measure.cjs registered
-          python3 tools/capacity/reader-first-paragraph/summarize.py "$NW_OUTPUT/registered.jsonl" \
-            | tee "$NW_OUTPUT/summary.jsonl"
+          node tools/capacity/reader-first-paragraph/measure.cjs settled
+          python3 tools/capacity/reader-first-paragraph/summarize-settled.py "$NW_OUTPUT/settled.jsonl" \
+            | tee "$NW_OUTPUT/settled-summary.jsonl"
       - name: Verify visibility and auth controls
         if: ${{ always() && steps.build.outcome == 'success' && steps.browser.outcome == 'success' }}
         run: |

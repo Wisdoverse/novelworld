@@ -6,15 +6,19 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { gzipSync } = require('node:zlib');
+const { setTimeout: delay } = require('node:timers/promises');
 
 const frontend = path.resolve(process.env.NW_FRONTEND ?? process.cwd());
 const output = path.resolve(process.env.NW_OUTPUT ?? '.');
 const executablePath = process.env.NW_CHROMIUM;
 const mode = process.argv[2] ?? 'registered';
+const settled = mode === 'settled' || mode === 'settled-smoke';
+const quietMs = 1000;
+const settleTimeoutMs = 10000;
 const sanitized = message => message.split('\nBrowser logs:')[0]
   .replace(/http:\/\/127\.0\.0\.1:\d+/g, '<loopback>')
   .replace(/\/(?:tmp|var\/tmp|home|workspace)\/[^\s]+/g, '<local-file>');
-assert(['smoke', 'registered', 'controls'].includes(mode));
+assert(['smoke', 'registered', 'controls', 'settled', 'settled-smoke'].includes(mode));
 assert(executablePath, 'pin NW_CHROMIUM to the registered browser executable');
 const dependencies = createRequire(path.join(frontend, 'package.json'));
 const ts = dependencies('typescript');
@@ -103,6 +107,7 @@ const plans = {
 };
 const firstParagraph = (book, chapter) => `测量用正文：${book} 第${chapter}章。北塔的灯光照过海面，读者看见了这段文字。`;
 const text = (book, chapter) => firstParagraph(book, chapter) + '\n\n旅人缓缓走下石阶，船在夜里等候。';
+const generatedParagraph = chapter => `测量用生成正文：novel-1 第${chapter}章。旅人沿着不同的航线抵达了南港。`;
 const states = new Map();
 const send = (res, status, value) => {
   const raw = JSON.stringify(value);
@@ -153,15 +158,20 @@ const server = http.createServer(async (req, res) => {
         let body = '';
         for await (const chunk of req) body += chunk;
         const update = JSON.parse(body);
-        if ('current_chapter' in update) state.progress = update.current_chapter;
+        if ('current_chapter' in update) {
+          state.progress = update.current_chapter;
+          if (settled) state.lastRead = new Date(Date.parse(state.lastRead) + 1000).toISOString();
+        }
       }
-      return send(res, 200, { ...PROGRESS, novel_id: book, current_chapter: state.progress });
+      return send(res, 200, { ...PROGRESS, novel_id: book, current_chapter: state.progress, last_read_at: state.lastRead });
     }
     if (!chapter) return send(res, 200, { ...NOVEL, id: book });
     const chapterNumber = Number(chapter);
     const renderedBook = state.wrongFixture ? 'novel-2' : book;
     if (resource === 'narrative') {
-      return send(res, 200, { chapter_number: chapterNumber, content: text(renderedBook, chapterNumber), generated: false });
+      return send(res, 200, { chapter_number: chapterNumber,
+        content: state.generated ? generatedParagraph(chapterNumber) : text(renderedBook, chapterNumber),
+        generated: state.generated });
     }
     return send(res, 200, { ...CHAPTER, id: `ch-${book}-${chapter}`, novel_id: book,
                             chapter_number: chapterNumber, content: text(renderedBook, chapterNumber),
@@ -255,6 +265,159 @@ function analyze(raw, readerAssets) {
   return { ...result, moduleStart, moduleEnd, maxOverlap, optimisticVisible: painted.t - maxOverlap };
 }
 
+
+function recordApi(page, origin) {
+  const calls = new Map();
+  let lastActivity = Date.now();
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.origin !== origin || !url.pathname.startsWith('/api/')) return;
+    const method = request.method();
+    const query = [];
+    let unexpectedQuery = false;
+    for (const [key, value] of url.searchParams) {
+      if ((key === 'checkpoint_chapter' && /^\d+$/.test(value)) || (key === 'chapter_chat' && value === 'true')) {
+        query.push([key, value]);
+      } else {
+        unexpectedQuery = true;
+      }
+    }
+    const call = { method, path: url.pathname, query: query.sort(), startedAt: Date.now() };
+    if (unexpectedQuery) call.unexpectedQuery = true;
+    if (request.postData() !== null) {
+      const expected = method === 'PUT' && url.pathname === '/api/progress/novel-1';
+      try {
+        const body = expected ? request.postDataJSON() : null;
+        if (body && Object.keys(body).length === 1 && Number.isInteger(body.current_chapter)) {
+          call.body = { current_chapter: body.current_chapter };
+        } else {
+          call.unexpectedBody = true;
+        }
+      } catch {
+        call.unexpectedBody = true;
+      }
+    }
+    calls.set(request, call);
+    lastActivity = call.startedAt;
+  });
+  page.on('response', response => {
+    const call = calls.get(response.request());
+    if (!call) return;
+    call.status = response.status();
+    call.respondedAt = lastActivity = Date.now();
+  });
+  page.on('requestfinished', async request => {
+    const call = calls.get(request);
+    if (!call) return;
+    if (call.method === 'GET' && call.status === 200 && call.path === '/api/progress/novel-1') {
+      try {
+        const response = await request.response();
+        const value = await response.json();
+        call.progress = {
+          current_chapter: Number.isInteger(value.current_chapter) ? value.current_chapter : null,
+          last_read_at: /^2025-01-01T00:00:\d\d(?:\.000)?Z$/.test(value.last_read_at) ? value.last_read_at : null,
+          user_id: value.user_id === USER.id ? USER.id : null,
+          novel_id: value.novel_id === 'novel-1' ? 'novel-1' : null,
+        };
+      } catch {
+        call.outcome = 'invalid_progress_response';
+      }
+    }
+    call.outcome ??= 'finished';
+    call.endedAt = lastActivity = Date.now();
+  });
+  page.on('requestfailed', request => {
+    const call = calls.get(request);
+    if (!call) return;
+    call.outcome = 'failed';
+    call.endedAt = lastActivity = Date.now();
+  });
+  return { calls, lastActivity: () => lastActivity };
+}
+
+async function settleReader(page, traffic, state, plan) {
+  const first = await page.evaluate(() => ({
+    ...window.__nw760.raf, at: performance.timeOrigin + window.__nw760.raf.t,
+  }));
+  const canonical = firstParagraph('novel-1', plan.chapter);
+  const generated = generatedParagraph(plan.chapter);
+  const label = text => text === canonical ? 'canonical' : text === generated ? 'generated' : 'unexpected';
+  const firstLabel = label(first.text);
+  const deadline = first.at + settleTimeoutMs;
+  const progressPath = '/api/progress/novel-1';
+  const expectedLastRead = plan.chapter === 3 ? '2025-01-01T00:00:01.000Z' : PROGRESS.last_read_at;
+  const expectedProgress = { current_chapter: plan.chapter, last_read_at: expectedLastRead,
+    user_id: USER.id, novel_id: 'novel-1' };
+  const successful = call => call.outcome === 'finished' && call.status >= 200 && call.status < 300;
+  const path = (resource, chapter) => `/api/${resource}/novel-1/chapters/${chapter}`;
+  function snapshot() {
+    return {
+      firstLabel, firstVisibleMs: first.t,
+      api: [...traffic.calls.values()].map(({ startedAt, respondedAt, endedAt, ...record }) => ({
+        ...record, startFromParagraphMs: startedAt - first.at,
+        ...(respondedAt === undefined ? {} : { responseFromParagraphMs: respondedAt - first.at }),
+        ...(endedAt === undefined ? {} : { endFromParagraphMs: endedAt - first.at }),
+      })),
+      persisted: { current_chapter: state.progress, last_read_at: state.lastRead, user_id: USER.id, novel_id: 'novel-1' },
+    };
+  }
+  try {
+    assert(firstLabel === 'canonical' || (state.generated && firstLabel === 'generated'), 'first paragraph has wrong scope');
+    while (Date.now() <= deadline) {
+      const calls = [...traffic.calls.values()];
+      const changes = calls.filter(call => call.method !== 'GET');
+      const write = changes[0];
+      const reads = calls.filter(call => call.path === progressPath && call.method === 'GET' && successful(call));
+      const readback = reads.at(-1);
+      const routeComplete = plan.chapter === 3
+        ? changes.length === 1 && write.method === 'PUT' && write.path === progressPath
+          && write.body?.current_chapter === 3 && successful(write) && readback?.startedAt >= write.respondedAt
+        : changes.length === 0;
+      const chaptersComplete = ['novels', 'narrative'].every(resource => calls.some(call =>
+        call.path === path(resource, plan.chapter) && call.method === 'GET' && successful(call)));
+      const quiet = Date.now() - Math.max(first.at, traffic.lastActivity());
+      if (routeComplete && chaptersComplete && readback && quiet >= quietMs
+        && calls.every(call => call.outcome)) {
+        assert.deepEqual(readback.progress, expectedProgress);
+        assert.equal(new URL(page.url()).pathname, `/reader/novel-1/${plan.chapter}`);
+        const visible = await Promise.race([
+          page.evaluate(() => {
+            const paragraph = document.querySelector('.reader-content p');
+            if (!paragraph) return null;
+            const bounds = paragraph.getBoundingClientRect();
+            return bounds.height > 0 && bounds.width > 0 && bounds.y <= innerHeight && bounds.bottom >= 0
+              && paragraph.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+              ? { text: paragraph.textContent.trim(), checked: performance.now(), transitions: window.__nw760.candidates }
+              : null;
+          }),
+          delay(Math.max(0, deadline - Date.now()), null, { ref: false }),
+        ]);
+        if (!visible || visible.text !== (state.generated ? generated : canonical)) {
+          await delay(25);
+          continue;
+        }
+        if (traffic.lastActivity() > Date.now() - quietMs || Date.now() > deadline) continue;
+        assert(calls.every(call => !call.unexpectedQuery && !call.unexpectedBody), 'unrecognized synthetic API payload');
+        assert(calls.every(call => !/^\/api\/(novels|narrative|progress)\//.test(call.path)
+          || call.path.split('/')[3] === 'novel-1'), 'reader API request escaped the fixture book');
+        const auth = calls.find(call => call.path === '/api/auth/me' && successful(call));
+        assert(auth && calls.every(call => ['/api/setup/status', '/api/auth/me'].includes(call.path)
+          || call.startedAt >= auth.respondedAt), 'reader API request preceded the authorized response');
+        const result = snapshot();
+        assert.deepEqual(result.persisted, expectedProgress);
+        return { ...result, finalLabel: label(visible.text), finalVisibleCheckMs: visible.checked, quietMs: quiet,
+          paragraphTransitions: visible.transitions.map(({ t, text }) => ({ t, label: label(text) })),
+          settledAfterParagraphMs: Date.now() - first.at, readback: readback.progress };
+      }
+      await delay(25);
+    }
+    throw new Error('owned reader API or paragraph did not settle by the registered cutoff');
+  } catch (error) {
+    error.raw = snapshot();
+    throw error;
+  }
+}
+
 async function main() {
   fs.mkdirSync(output, { recursive: true });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -264,17 +427,20 @@ async function main() {
     vite: dependencies('vite/package.json').version, node: process.version, mode, plans,
     viewport: '1280x800 DPR1', network: 'unthrottled loopback', stage: 'synthetic HTTP fixture, server-side existing stub table',
     compression: 'gzip level 6 (HTML, JS, CSS)', endpoint: 'first viewport-visible paragraph after two animation frames',
+    ...(settled ? { settledCutoff: { quietMs, settleTimeoutMs } } : {}),
     builds: Object.fromEntries(Object.entries(builds).map(([variant, { files, ...build }]) => [variant, build])),
   };
   fs.writeFileSync(path.join(output, mode + '-metadata.json'), JSON.stringify(metadata, null, 2) + '\n');
   let serial = 0;
-  async function visit({ route, block, warmup, variant }, control) {
+  async function visit({ route, block, warmup, variant, generated = false }, control) {
     const { readerAssets, privateReaderAssets, unrelatedReaderAssets } = builds[variant];
     const plan = control === 'unrelated' ? { pathname: '/' } : plans[route];
     const id = 'nav-' + ++serial;
-    const state = { variant, progress: 2, authenticated: false, unauthorizedData: [], wrongFixture: control === 'wrong' };
+    const state = { variant, progress: 2, lastRead: PROGRESS.last_read_at, generated,
+      authenticated: false, unauthorizedData: [], wrongFixture: control === 'wrong' };
     states.set(id, state);
     let context;
+    let traffic;
     let attempted = false;
     try {
       const invalidAccess = 'e2e-invalid-token';
@@ -286,6 +452,7 @@ async function main() {
         serviceWorkers: 'block', locale: 'zh-CN', reducedMotion: 'no-preference', extraHTTPHeaders: { 'x-nw-fixture-navigation': id } });
       await context.addInitScript(observer);
       const page = await context.newPage();
+      if (settled) traffic = recordApi(page, origin);
       await installStubs({
         route: async (pattern, handler) => { if (pattern === '**/api/**') state.stub = handler; },
         addInitScript: async () => {},
@@ -337,7 +504,7 @@ async function main() {
         }
       });
       attempted = true;
-      await page.goto(origin + plan.pathname, { waitUntil: 'domcontentloaded', timeout: 180000 });
+      await page.goto(origin + plan.pathname, { waitUntil: 'domcontentloaded', timeout: settled ? 30000 : 180000 });
       if (control === 'unrelated') {
         await page.locator('main h1').first().waitFor({ timeout: 30000 });
         assert.equal(new URL(page.url()).pathname, '/');
@@ -383,7 +550,7 @@ async function main() {
         }
       }
       try {
-        await page.waitForFunction(() => window.__nw760.raf, undefined, { timeout: 180000 });
+        await page.waitForFunction(() => window.__nw760.raf, undefined, { timeout: settled ? 30000 : 180000 });
       } catch (error) {
         const state = await page.evaluate(() => ({
            timing: window.__nw760, body: document.body.innerText.slice(0, 900),
@@ -399,6 +566,18 @@ async function main() {
       assert.deepEqual(state.unauthorizedData, []);
       assert.deepEqual(errors, []);
       assert(!state.error, state.error);
+      if (settled) {
+        const result = await settleReader(page, traffic, state, plan);
+        try {
+          assert.deepEqual(state.unauthorizedData, []);
+          assert.deepEqual(errors, []);
+          assert(!state.error, state.error);
+        } catch (error) {
+          error.raw = result;
+          throw error;
+        }
+        return { route, block, warmup, variant, attempted, generated, chapter: plan.chapter, ...result };
+      }
       const evidence = await page.evaluate(() => ({
         observed: window.__nw760, timeOrigin: performance.timeOrigin,
         resources: performance.getEntriesByType('resource').filter(entry => new URL(entry.name).origin === location.origin)
@@ -426,6 +605,10 @@ async function main() {
       }
     } catch (error) {
       error.attempted = attempted;
+      if (settled && traffic && !error.raw?.api) {
+        error.raw = { ...error.raw, api: [...traffic.calls.values()]
+          .map(({ startedAt, respondedAt, endedAt, ...record }) => record) };
+      }
       throw error;
     } finally {
       if (context) await context.close().catch(error => {
@@ -454,7 +637,18 @@ async function main() {
     const warmups = mode === 'smoke' ? 1 : 2;
     const schedule = [];
     const variants = Object.keys(builds);
-    for (let count = 0; count < warmups; count++) {
+    if (settled) {
+      assert(comparing, 'settled follow-up requires both builds');
+      const repetitions = mode === 'settled' ? 10 : 1;
+      for (let block = 1; block <= repetitions; block++) {
+        const arms = block % 2 ? variants : [...variants].reverse();
+        const routes = block % 2 ? ['explicit', 'neutral'] : ['neutral', 'explicit'];
+        for (const variant of arms) {
+          for (const route of routes) schedule.push({ variant, route, block, warmup: false, generated: false });
+        }
+      }
+      for (const variant of variants) schedule.push({ variant, route: 'neutral', block: 0, warmup: false, generated: true });
+    } else for (let count = 0; count < warmups; count++) {
       for (const variant of variants) {
         for (const route of ['explicit', 'neutral']) schedule.push({ variant, route, block: 0, warmup: true });
       }
@@ -474,7 +668,8 @@ async function main() {
     assert(!existing.length || process.env.NW_RESUME === '1', 'use a fresh output directory or explicitly resume');
     assert(existing.length <= schedule.length, 'too many existing rows');
     for (const [index, row] of existing.entries()) {
-      assert.deepEqual({ variant: row.variant, route: row.route, block: row.block, warmup: row.warmup }, schedule[index]);
+      const { variant, route, block, warmup, generated } = row;
+      assert.deepEqual({ variant, route, block, warmup, ...(settled ? { generated } : {}) }, schedule[index]);
     }
     for (const [suffix, row] of schedule.slice(existing.length).entries()) {
       if (!browser.isConnected()) {
@@ -494,6 +689,10 @@ async function main() {
       }
       const index = suffix + existing.length;
       if (!warmup && schedule[index + 1]?.block !== block) console.log('Finished balanced block ' + block);
+    }
+    if (mode === 'settled-smoke') {
+      const observed = fs.readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+      assert(observed.length === schedule.length && observed.every(row => !row.error), 'incomplete settled smoke');
     }
   } finally {
     await browser.close();
