@@ -7,11 +7,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      import_write_latency:
-        description: Run the registered before/after PostgreSQL import writer study
-        type: boolean
-        default: false
   workflow_call:
     inputs:
       full:
@@ -710,33 +705,6 @@ jobs:
       - name: Stop production topology
         if: always() && steps.production_topology.outcome != '' && steps.production_topology.outcome != 'skipped'
         run: docker compose -f docker-compose.yml -f docker-compose.e2e.yml --profile redis down -v
-
-  import-write-latency:
-    name: Synthetic import writer latency study
-    if: github.event_name == 'workflow_dispatch' && inputs.import_write_latency
-    runs-on: ubuntu-latest
-    timeout-minutes: 320
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.100.0
-      - name: Fetch the registered writer revisions
-        run: |
-          git fetch --no-tags --depth=1 origin 1329d1bc7799e71d56acbbf13180010474d4b77b
-          git fetch --no-tags --depth=1 origin 9af5219448d20ee382c609421cdde64db6cd6850
-          python3 tools/capacity/import_write_latency.py --self-test
-      - name: Measure both import writers on one runner
-        timeout-minutes: 315
-        run: python3 tools/capacity/import_write_latency.py --report import-write-latency.json
-      - name: Upload the synthetic comparison report
-        if: always()
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: synthetic-import-write-latency-${{ github.sha }}
-          path: import-write-latency.json
-          if-no-files-found: warn
-          retention-days: 14
 
   required:
     # Preserve the existing required-check name; never turn detector/policy
