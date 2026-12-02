@@ -47,7 +47,8 @@ const { installStubs } = fixture('stubs');
 const manifest = JSON.parse(fs.readFileSync(path.join(dist, '.vite/manifest.json'), 'utf8'));
 const entry = Object.keys(manifest).find(key => manifest[key].isEntry);
 const reader = Object.keys(manifest).find(key => key.includes('pages/reader') && manifest[key].isDynamicEntry);
-assert(entry && reader, Object.keys(manifest));
+const login = Object.keys(manifest).find(key => key.includes('pages/login') && manifest[key].isDynamicEntry);
+assert(entry && reader && login, Object.keys(manifest));
 function assets(key, result = new Set()) {
   const chunk = manifest[key];
   if (result.has('/' + chunk.file)) return result;
@@ -58,6 +59,9 @@ function assets(key, result = new Set()) {
 }
 const shared = assets(entry);
 const readerAssets = [...assets(reader)].filter(asset => !shared.has(asset));
+const loginAssets = assets(login);
+const privateReaderAssets = readerAssets.filter(asset => !loginAssets.has(asset));
+assert(privateReaderAssets.includes('/' + manifest[reader].file), 'reader entry must be private');
 const files = new Map();
 for (const dirent of fs.readdirSync(dist, { recursive: true, withFileTypes: true })) {
   if (!dirent.isFile()) continue;
@@ -88,7 +92,7 @@ const server = http.createServer(async (req, res) => {
   try {
     const pathname = new URL(req.url, 'http://fixture.invalid').pathname;
     if (!pathname.startsWith('/api/')) {
-      const file = files.get(pathname) ?? (pathname === '/' || pathname.startsWith('/reader/') ? files.get('/index.html') : null);
+      const file = files.get(pathname) ?? (pathname === '/' || pathname === '/login' || pathname.startsWith('/reader/') ? files.get('/index.html') : null);
       if (!file) return send(res, 404, {});
       res.writeHead(200, {
         'Content-Type': file.type, 'Content-Length': file.encoded.length,
@@ -105,6 +109,7 @@ const server = http.createServer(async (req, res) => {
       state.authenticated = true;
       return send(res, 200, USER);
     }
+    if (route === '/auth/refresh') return send(res, 401, {});
     if (!state.authenticated || req.headers.authorization !== 'Bearer e2e-access-token') {
       state.unauthorizedData.push({ route, method: req.method });
       return send(res, 401, {});
@@ -250,7 +255,11 @@ async function main() {
     let context;
     let attempted = false;
     try {
-      context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1,
+      const storageState = control === 'denied' ? { cookies: [], origins: [{ origin, localStorage: [
+        { name: 'auth_token', value: 'e2e-invalid-token' },
+        { name: 'refresh_token', value: 'e2e-invalid-refresh-token' },
+      ] }] } : undefined;
+      context = await browser.newContext({ storageState, viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1,
         serviceWorkers: 'block', locale: 'zh-CN', reducedMotion: 'no-preference', extraHTTPHeaders: { 'x-nw-fixture-navigation': id } });
       await context.addInitScript(observer);
       const page = await context.newPage();
@@ -263,7 +272,6 @@ async function main() {
         localStorage.setItem('auth_token', 'e2e-access-token');
         localStorage.setItem('refresh_token', 'e2e-refresh-token');
       });
-      if (control === 'denied') await page.addInitScript(() => localStorage.setItem('auth_token', 'e2e-invalid-token'));
       const cdp = await context.newCDPSession(page);
       await cdp.send('Network.enable');
       await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
@@ -297,19 +305,40 @@ async function main() {
       page.on('request', request => recorded.push(request));
       page.on('pageerror', error => errors.push(error.message));
       let authResponse;
+      const authStatuses = [];
       page.on('response', response => {
-        if (new URL(response.url()).pathname === '/api/auth/me') authResponse = response;
+        const pathname = new URL(response.url()).pathname;
+        if (pathname === '/api/auth/me') authResponse = response;
+        if (pathname === '/api/auth/me' || pathname === '/api/auth/refresh') {
+          authStatuses.push({ path: pathname, status: response.status() });
+        }
       });
       attempted = true;
       await page.goto(origin + plan.pathname, { waitUntil: 'domcontentloaded', timeout: 180000 });
       if (control === 'anonymous' || control === 'denied') {
-        await page.waitForURL(/\/login$/, { timeout: 180000 });
-        assert(!recorded.some(request => /^\/api\/(novels|progress|narrative)\//.test(new URL(request.url()).pathname)));
-        assert(!recorded.some(request => readerAssets.includes(new URL(request.url()).pathname)));
-        assert.equal(await page.locator('.reader-content p').count(), 0);
-        if (control === 'denied') assert.equal(authResponse?.status(), 401);
-        else assert(!authResponse);
-        return { control, passed: true };
+        const trace = () => ({
+          pathname: new URL(page.url()).pathname,
+          auth: authStatuses.slice(0, 8),
+          requests: [...networkLog.values()].filter(request => request.path.startsWith('/api/')
+            || request.path === '/login' || readerAssets.includes(request.path))
+            .slice(0, 24).map(({ path, status, canceled }) => ({ path, status, canceled })),
+        });
+        try {
+          await page.waitForURL(/\/login$/, { timeout: 30000 });
+          await page.locator('form input[autocomplete="current-password"]').waitFor({ timeout: 30000 });
+          assert(!recorded.some(request => /^\/api\/(novels|progress|narrative)\//.test(new URL(request.url()).pathname)));
+          assert(!recorded.some(request => privateReaderAssets.includes(new URL(request.url()).pathname)));
+          assert.equal(await page.locator('.reader-content p').count(), 0);
+          assert.deepEqual(state.unauthorizedData, []);
+          assert.deepEqual(await page.evaluate(() => ['auth_token', 'refresh_token'].map(
+            key => localStorage.getItem(key) !== null)), [false, false]);
+          assert.deepEqual(authStatuses, control === 'denied'
+            ? [{ path: '/api/auth/me', status: 401 }, { path: '/api/auth/refresh', status: 401 }] : []);
+          return { control, passed: true, ...trace() };
+        } catch (error) {
+          throw new Error('auth control failed: ' + JSON.stringify({ control, ...trace(),
+            error: sanitized(error.message).slice(0, 300) }), { cause: error });
+        }
       }
       try {
         await page.waitForFunction(() => window.__nw760.raf, undefined, { timeout: 180000 });
