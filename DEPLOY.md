@@ -281,6 +281,23 @@ unchanged: its `CREATE TABLE IF NOT EXISTS` never reinstalls the template check.
   `init.sql` and gets the new checks from 0039. A new desktop database gets them
   from `init.sql`.
 
+## World-turn journal index migration 0040
+
+The managed migration adds a partial B-tree for completed turns keyed by reader,
+novel, and descending turn number. Narrative readiness requires the exact valid
+index. Existing Desktop databases apply 0040 from the embedded migration list.
+New databases create the index through `init.sql` before replaying the migration.
+
+The build allows reads and holds a lock that blocks writes. The migration has a
+five-second lock timeout and a 30-second statement timeout. If either expires,
+the transaction rolls back. Retry the managed migration during a quiet write
+window and verify Narrative readiness after it completes. Replay rejects a
+same-named index with the wrong definition or invalid catalog state.
+
+The existing completion-time index and active-turn uniqueness remain in place.
+Previous binaries can run with the additional index. Application rollback keeps
+it in PostgreSQL.
+
 ---
 
 ## Jenkins 服务端部署（可选）

@@ -218,6 +218,35 @@ bound each Docker preflight command to 30 seconds, with no automatic retry.
 Existing migration calls retain their current unbounded duration; a successful
 preflight does not establish the RTO target or replace its scale rehearsal.
 
+## Bounded account visibility check
+
+The [restore model](../tools/model-check/ErasureRestore.tla) checks two
+synthetic accounts and up to two attempts in the [backend model gate](../CONTRIBUTING.md#verification).
+It follows [`restore.sh`](../infra/backup/restore.sh) from the stopped-writer
+preflight through source collection, the disaster decision gate, atomic dump
+and lineage installation, and import of collected and decision-written records.
+It then applies user replay from [migration 0016](../infra/postgres/migrations/0016_erasure_records.sql)
+before starting services. An independent calculation from the inputs of each
+attempt determines which restored accounts may be visible.
+
+The check requires traces for matching, sibling and absent lineage tokens,
+valid and refused decisions, and repeated replay. Even when collected records
+cover every restored account, disaster restore requires a decision file.
+Crashes before and after the dump transaction both require disaster review on
+retry. After a post-commit crash, a surviving sidecar can still carry a
+deletion that the retry would otherwise have to resolve with a decision.
+A synthetic retry shows that falsely attesting to retain that account lets it
+be served when the sidecar is missing. A negative control lets a writer
+commit a deletion after export and shows that replacement can lose it.
+Keeping all writers stopped through replay and providing truthful disaster
+attestations remain operator duties.
+
+The model assumes verified artifacts and compatible erasure facts. Its evidence
+covers account visibility in the modeled interleavings. The drills below
+supply procedure evidence for the actual shell and SQL, canonical novels, and
+source deletion. Artifact integrity, recovery timing, release-marker recovery,
+and live deployment have separate evidence.
+
 ## Lineage identity
 
 Every database carries exactly one lineage token: a version-4 UUID created
