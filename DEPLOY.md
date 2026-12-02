@@ -281,6 +281,23 @@ unchanged: its `CREATE TABLE IF NOT EXISTS` never reinstalls the template check.
   `init.sql` and gets the new checks from 0039. A new desktop database gets them
   from `init.sql`.
 
+## World-turn journal index migration 0040
+
+The managed migration adds a partial B-tree for completed turns keyed by reader,
+novel, and descending turn number. Narrative readiness requires the exact valid
+index. Existing Desktop databases apply 0040 from the embedded migration list.
+New databases create the index through `init.sql` before replaying the migration.
+
+The build allows reads and holds a lock that blocks writes. The migration has a
+five-second lock timeout and a 30-second statement timeout. If either expires,
+the transaction rolls back. Retry the managed migration during a quiet write
+window and verify Narrative readiness after it completes. Replay rejects a
+same-named index with the wrong definition or invalid catalog state.
+
+The existing completion-time index and active-turn uniqueness remain in place.
+Previous binaries can run with the additional index. Application rollback keeps
+it in PostgreSQL.
+
 ---
 
 ## Jenkins 服务端部署（可选）
@@ -520,6 +537,9 @@ Diagnostic 模式生效时，`restore` 在获得发布锁之前退出，不进�
   和 `/ready` 检查后才提升。存在 current 且标记中的 release 尚未成为 current 时，
   恢复把该 current 保存为 previous；标记中的 release 已经是 current 时，恢复保留
   现有的 previous；没有 current 时（中断的初次采用），提升不创建 previous。
+- 隔离 qualification 项目中，标记存在且没有 current 时，`restore` 先停止所选
+  Compose 项目的七个托管应用，再同步标记，两步都成功后才启动 PostgreSQL 并重放迁移。
+  任一步失败会保留标记以供重试。外部写入者仍由运维人员负责停止。
 
 `upgrade` 写入标记后，只有 `sync` 成功返回才开始迁移。如果中断发生在标记 rename
 之后、`sync` 返回之前，标记可能已经在当前发布状态目录中可见；此时迁移尚未开始，但

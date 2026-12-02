@@ -23,47 +23,36 @@ pub struct ChapterBoundary {
 #[error("{0}")]
 pub struct ChapterBoundaryError(String);
 
-pub fn suspicious_chapter_indexes(chapters: &[Chapter]) -> Vec<usize> {
+pub fn plan_repairs(chapters: &[Chapter]) -> Vec<(usize, usize)> {
     if chapters.len() < 4 {
         return Vec::new();
     }
-    let mut sizes = chapters
-        .iter()
-        .map(|chapter| chapter.content.chars().count())
-        .collect::<Vec<_>>();
-    sizes.sort_unstable();
-    let median = sizes[sizes.len() / 2];
+    let sizes = chapters.iter().map(Chapter::word_count).collect::<Vec<_>>();
+    let mut sorted = sizes.clone();
+    sorted.sort_unstable();
+    let median = sorted[sorted.len() / 2];
     let threshold = MIN_REPAIR_CHARS.max(median.saturating_mul(2));
-    chapters
-        .iter()
-        .enumerate()
-        .filter_map(|(index, chapter)| {
-            (chapter.content.chars().count() > threshold).then_some(index)
-        })
-        .collect()
-}
-
-pub fn expected_boundary_count(chapters: &[Chapter], suspicious_index: usize) -> usize {
-    let suspicious = suspicious_chapter_indexes(chapters);
-    let typical_sizes = chapters
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !suspicious.contains(index))
-        .map(|(_, chapter)| chapter.content.chars().count())
-        .collect::<Vec<_>>();
+    let typical_sizes = &sorted[..sorted.partition_point(|&size| size <= threshold)];
     let typical_size = typical_sizes
         .iter()
         .copied()
         .sum::<usize>()
         .checked_div(typical_sizes.len())
         .unwrap_or(MIN_REPAIR_CHARS);
-    let source_size = chapters[suspicious_index].content.chars().count();
-    let expected_parts = source_size
-        .saturating_add(typical_size / 2)
-        .checked_div(typical_size.max(1))
-        .unwrap_or(2)
-        .clamp(2, MAX_BOUNDARIES + 1);
-    expected_parts - 1
+
+    sizes
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, size)| size > threshold)
+        .map(|(index, size)| {
+            let expected_parts = size
+                .saturating_add(typical_size / 2)
+                .checked_div(typical_size.max(1))
+                .unwrap_or(2)
+                .clamp(2, MAX_BOUNDARIES + 1);
+            (index, expected_parts - 1)
+        })
+        .collect()
 }
 
 pub fn build_prompt(
@@ -220,9 +209,91 @@ mod tests {
             chapter("d".repeat(79_000)),
             chapter("e".repeat(199_000)),
         ];
-        assert_eq!(suspicious_chapter_indexes(&chapters), vec![3, 4]);
-        assert_eq!(expected_boundary_count(&chapters, 3), 2);
-        assert_eq!(expected_boundary_count(&chapters, 4), 6);
+        assert_eq!(plan_repairs(&chapters), [(3, 2), (4, 6)]);
+    }
+
+    fn legacy_repairs(chapters: &[Chapter], inclusive_threshold: bool) -> Vec<(usize, usize)> {
+        if chapters.len() < 4 {
+            return Vec::new();
+        }
+        let lengths = chapters
+            .iter()
+            .map(|chapter| chapter.content.chars().count())
+            .collect::<Vec<_>>();
+        let mut sorted = lengths.clone();
+        sorted.sort_unstable();
+        let threshold = 60_000.max(sorted[sorted.len() / 2] * 2);
+        let suspects = lengths
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &length)| {
+                (length > threshold || (inclusive_threshold && length == threshold))
+                    .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        suspects
+            .iter()
+            .map(|&index| {
+                let typical = lengths
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !suspects.contains(index))
+                    .map(|(_, length)| length)
+                    .collect::<Vec<_>>();
+                let mean = typical.iter().copied().sum::<usize>() / typical.len();
+                let parts = (lengths[index] + mean / 2) / mean.max(1);
+                (index, parts.clamp(2, 33) - 1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn repair_plan_matches_original_threshold_and_rounding() {
+        let cases = [
+            vec![],
+            vec![70_000, 1, 200_000],
+            vec![0, 0, 0, 80_000],
+            vec![1_000, 2_000, 40_000, 80_000],
+            vec![20_000, 20_000, 20_001, 70_000],
+            vec![20_000, 20_000, 20_000, 60_000, 60_001],
+            vec![30_000, 30_000, 31_000, 79_000, 199_000],
+        ];
+        let generated = (0..24).map(|book| {
+            (0..(4 + book % 9))
+                .map(|index| (17_003 * (book + 1) * (index + 3)) % 105_011)
+                .collect::<Vec<_>>()
+        });
+        let mut detects_inclusive_threshold = false;
+        for lengths in cases.into_iter().chain(generated) {
+            let chapters = lengths
+                .into_iter()
+                .enumerate()
+                .map(|(i, length)| chapter(["界", "é", "a", "🌙"][i % 4].repeat(length)))
+                .collect::<Vec<_>>();
+            let expected = legacy_repairs(&chapters, false);
+            assert_eq!(plan_repairs(&chapters), expected);
+            detects_inclusive_threshold |= expected != legacy_repairs(&chapters, true);
+        }
+        assert!(detects_inclusive_threshold);
+    }
+
+    #[test]
+    fn repair_plan_is_recomputed_after_a_split() {
+        let mut chapters = [10_000, 10_000, 40_000, 40_000, 70_000]
+            .map(|length| chapter("界".repeat(length)))
+            .to_vec();
+        chapters.push(chapter(
+            [6_001, 6_001, 6_001, 81_001, 80_996]
+                .map(|length| "界".repeat(length))
+                .join("\n"),
+        ));
+        assert_eq!(plan_repairs(&chapters), [(5, 4)]);
+        let detection = ChapterBoundaryDetection {
+            boundaries: (2..=5).map(|line| ChapterBoundary { line }).collect(),
+        };
+        let source = chapters.pop().unwrap();
+        chapters.extend(split_chapter(&source, &detection, 4).unwrap());
+        assert_eq!(plan_repairs(&chapters), [(8, 2), (9, 2)]);
     }
 
     #[test]

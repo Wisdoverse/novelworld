@@ -121,11 +121,12 @@ impl ReadinessProbe for PgReadinessProbe {
                              AND NOT attribute.attisdropped
                        )
                        AND (
-                           SELECT pg_catalog.count(*) = 2
+                           SELECT pg_catalog.count(*) = 3
                            FROM pg_catalog.pg_index AS index_definition
                            JOIN (VALUES
                                ('idx_world_turns_one_in_progress', TRUE, 'CREATE UNIQUE INDEX idx_world_turns_one_in_progress ON public.world_turns USING btree (user_id, novel_id) WHERE (((status)::text = ''in_progress''::text) OR (((status)::text = ''completed''::text) AND ((memory_projection_status)::text = ''pending''::text)))'),
-                               ('idx_world_turns_journal', FALSE, 'CREATE INDEX idx_world_turns_journal ON public.world_turns USING btree (user_id, novel_id, completed_at DESC) WHERE ((status)::text = ''completed''::text)')
+                               ('idx_world_turns_journal', FALSE, 'CREATE INDEX idx_world_turns_journal ON public.world_turns USING btree (user_id, novel_id, completed_at DESC) WHERE ((status)::text = ''completed''::text)'),
+                               ('idx_world_turns_journal_turn_number', FALSE, 'CREATE INDEX idx_world_turns_journal_turn_number ON public.world_turns USING btree (user_id, novel_id, expected_turn_number DESC) WHERE ((status)::text = ''completed''::text)')
                            ) AS expected_index(name, is_unique, definition)
                              ON pg_catalog.pg_get_indexdef(index_definition.indexrelid) = expected_index.definition
                             AND index_definition.indisunique = expected_index.is_unique
