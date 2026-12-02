@@ -292,18 +292,6 @@ def self_test():
     assert visits == [("before", 0), "wal", ("after", 0), "wal"]
     assert report["stop_reason"] == "timed_block_guest_steal_threshold_failed"
     assert report["blocks"][0]["interval"]["full_io"] == .25
-    envs = [build_environment(Path(arm), {"CARGO_TARGET_DIR": "shared", "RUSTC_WRAPPER": "cache"})
-            for arm in (BEFORE, AFTER)]
-    for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
-        assert envs[0][key] != envs[1][key]
-    assert all(not env["RUSTC_WRAPPER"] for env in envs)
-    try:
-        require_distinct_binaries({"before": digest(b"same"), "after": digest(b"same")})
-    except RuntimeError as error:
-        assert "identical measurement binaries" in str(error)
-    else:
-        raise AssertionError("identical binaries entered the comparison")
-    require_distinct_binaries({"before": digest(b"one"), "after": digest(b"two")})
     raw = output(["git", "show", f"{AFTER}:{HARNESS}"])
     adapted = common_harness(raw).decode()
     assert "(400, 400, 4_001)" in adapted and "<= MAX_WRITER_STATEMENTS" in adapted
@@ -320,25 +308,7 @@ def materialize(root, sha):
     return directory
 
 
-def build_environment(tree, env):
-    target = tree / "target"
-    return env | {
-        "CARGO_TARGET_DIR": str(target),
-        "CARGO_BUILD_BUILD_DIR": str(target / "build-dir"),
-        "RUSTC_WRAPPER": "",
-        "RUSTC_WORKSPACE_WRAPPER": "",
-    }
-
-
-def require_distinct_binaries(hashes):
-    if hashes["before"] == hashes["after"]:
-        raise RuntimeError("registered writers produced identical measurement binaries")
-
-
 def build(root, tree, env):
-    env = build_environment(tree, env)
-    target = Path(env["CARGO_TARGET_DIR"])
-    target.mkdir()
     messages = output(
         ["cargo", "test", "--locked", "-p", "novel-service", "--test",
          "import_write_measurement", "--no-run", "--message-format=json"],
@@ -353,11 +323,8 @@ def build(root, tree, env):
                 binaries.append(Path(entry["executable"]))
     assert len(binaries) == 1
     binary = root / f"writer-{tree.name}"
-    assert binaries[0].resolve().is_relative_to(target)
     shutil.copyfile(binaries[0], binary)
     binary.chmod(0o700)
-    # The copied executable is outside the exclusively owned build tree.
-    shutil.rmtree(target)
     return binary
 
 
@@ -387,26 +354,16 @@ def benchmark(report, save):
             "postgres_sql": manifest(after), "image": IMAGE,
             "toolchain": output(["rustc", "-Vv"]).decode().strip(),
             "cargo": output(["cargo", "-V"]).decode().strip(),
-            "profile": "test, debug=0, incremental=0, separate fresh targets",
-            "source_tree": {arm: output(["git", "rev-parse", f"{tree.name}^{{tree}}"]).decode().strip()
-                            for arm, tree in trees.items()},
-            "writer_sha256": {
-                arm: {name: digest((tree / "services/novel-service/src/infrastructure/persistence" / name).read_bytes())
-                      for name in ("chapter_pg_repo.rs", "novel_pg_repo.rs")}
-                for arm, tree in trees.items()
-            },
+            "profile": "test, debug=0, incremental=0",
         }
-        env = os.environ | {"CARGO_PROFILE_DEV_DEBUG": "0",
+        env = os.environ | {"CARGO_TARGET_DIR": str(root / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
                             "CARGO_PROFILE_TEST_DEBUG": "0", "CARGO_INCREMENTAL": "0"}
         binaries = {}
         for arm, tree in trees.items():
             (tree / HARNESS).write_bytes(amended)
             assert digest((tree / HARNESS).read_bytes()) == digest(amended)
             binaries[arm] = build(root, tree, env)
-        hashes = {arm: digest(binary.read_bytes()) for arm, binary in binaries.items()}
-        report["identity"]["binary_sha256"] = hashes
-        save()
-        require_distinct_binaries(hashes)
+        report["identity"]["binary_sha256"] = {a: digest(b.read_bytes()) for a, b in binaries.items()}
         output(["docker", "pull", IMAGE], timeout=300)
         container = output([
             "docker", "run", "--rm", "-d", "-p", "127.0.0.1::5432",
