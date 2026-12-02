@@ -2254,6 +2254,9 @@ mod tests {
         );
         player.faction_standing.insert("guard".into(), 5);
         checkpoint.state["player_entity"] = serde_json::to_value(&player).unwrap();
+        checkpoint.state["locations"] = serde_json::json!({
+            "market": {"state": "开放", "origin": "canonical"}
+        });
         checkpoint.state["open_world"]["world_time"] = 7.into();
 
         let kinds = [
