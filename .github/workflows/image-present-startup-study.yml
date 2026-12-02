@@ -1,0 +1,37 @@
+name: Image-present startup study
+
+on:
+  push:
+    branches:
+      - perf/measure-image-present-startup
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-present-startup-study
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the offline measurement self-check
+        run: python3 tools/capacity/image_present_startup.py --self-test
+      - name: Measure 40 fresh image-present starts
+        run: |
+          empty_env=$(mktemp "$RUNNER_TEMP/nwstartup-empty.XXXXXX")
+          python3 tools/capacity/image_present_startup.py \
+            --empty-env "$empty_env" --report "$RUNNER_TEMP/image-present-startup.json"
+      - name: Retain sanitized startup observations
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: image-present-startup-${{ github.sha }}
+          path: ${{ runner.temp }}/image-present-startup.json
+          if-no-files-found: warn
+          retention-days: 14
