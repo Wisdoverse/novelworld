@@ -391,6 +391,18 @@ state in two places.
   The receipt endpoint and reader recovery in [#694](https://github.com/Wisdoverse/novelworld/issues/694)
   confirm a committed admission by its original key after response loss.
   Automatic confirmation uses scoped reads and preserves deliberate rewinds.
+  [Issue #753](https://github.com/Wisdoverse/novelworld/issues/753) adds 20
+  deterministic handoffs across receipt, world, saved progress, and query
+  cancellation waits. The real hook and QueryClient are exercised with
+  deferred reads that can complete after abort. The tests cover route, reader
+  identity, principal, novel, and operation replacement on remount. They
+  alternate which confirmation completes first across overlapping schedules.
+  Three controls cover active-scope success, saved progress rewind, and a
+  retried receipt read.
+  An independent owner and operation model checks cache, navigation, and
+  pending keys after each resolution, with zero source or progress writes.
+  Removing the check after query cancellation makes the property fail.
+  This evidence covers frontend ordering with mocked responses.
   World/turn/source writes
   share world-row-first locking; historical memory source coordinates remain
   attached to committed snapshots. Migration 0036 is a release barrier.
