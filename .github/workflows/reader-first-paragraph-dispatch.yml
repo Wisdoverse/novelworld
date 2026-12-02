@@ -1,0 +1,81 @@
+name: Reader first paragraph experiment
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [measure/reader-first-paragraph-760]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      NW_SOURCE: ${{ runner.temp }}/nw760-source
+      NW_OUTPUT: ${{ runner.temp }}/nw760-evidence
+      NW_CHROMIUM: ${{ runner.temp }}/nw760-browser/chrome-linux64/chrome
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          version: 11.24.0
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24.18.0'
+      - name: Build exact baseline frontend
+        id: build
+        run: |
+          git worktree add --detach "$NW_SOURCE" 9ef74fbabfab7221cec908ac2655cb87fc6ec99e
+          cd "$NW_SOURCE/frontend"
+          pnpm install --frozen-lockfile
+          VITE_API_URL=/api pnpm build --manifest
+      - name: Install pinned Chromium for Testing
+        id: browser
+        run: |
+          version=156.0.8078.4
+          mkdir -p "$RUNNER_TEMP/nw760-browser"
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/nw760-chromium.zip" \
+            "https://storage.googleapis.com/chrome-for-testing-public/$version/linux64/chrome-linux64.zip"
+          unzip -q "$RUNNER_TEMP/nw760-chromium.zip" -d "$RUNNER_TEMP/nw760-browser"
+          "$NW_CHROMIUM" --version | grep -F "$version"
+      - name: Measure registered cold paths
+        env:
+          NW_FRONTEND: ${{ runner.temp }}/nw760-source/frontend
+        run: |
+          test "$(git -C "$NW_SOURCE" rev-parse HEAD)" = 9ef74fbabfab7221cec908ac2655cb87fc6ec99e
+          node tools/capacity/reader-first-paragraph/measure.cjs registered
+          python3 tools/capacity/reader-first-paragraph/summarize.py "$NW_OUTPUT/registered.jsonl" \
+            | tee "$NW_OUTPUT/summary.jsonl"
+      - name: Verify visibility and auth controls
+        if: ${{ always() && steps.build.outcome == 'success' && steps.browser.outcome == 'success' }}
+        env:
+          NW_FRONTEND: ${{ runner.temp }}/nw760-source/frontend
+        run: |
+          node tools/capacity/reader-first-paragraph/measure.cjs controls | tee "$NW_OUTPUT/controls.jsonl"
+      - name: Verify existing reader fences
+        if: ${{ always() && steps.build.outcome == 'success' && steps.browser.outcome == 'success' }}
+        run: |
+          cd "$NW_SOURCE/frontend"
+          pnpm lint:fsd
+          cat > playwright.nw760.config.ts <<'CONFIG'
+          import config from './playwright.config';
+          export default { ...config, use: { ...config.use, launchOptions: { executablePath: process.env.NW_CHROMIUM } } };
+          CONFIG
+          pnpm exec playwright test --config playwright.nw760.config.ts e2e/world-source-progression.spec.ts \
+            --grep 'a cold reader with a pending source key|a fresh character identity and rewind|deliberate rewind hides'
+      - name: Upload synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: reader-first-paragraph-evidence
+          path: ${{ runner.temp }}/nw760-evidence
+          if-no-files-found: warn

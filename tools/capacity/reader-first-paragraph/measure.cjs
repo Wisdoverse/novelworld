@@ -1,0 +1,415 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const { createRequire } = require('node:module');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+const { gzipSync } = require('node:zlib');
+
+const frontend = path.resolve(process.env.NW_FRONTEND ?? process.cwd());
+const output = path.resolve(process.env.NW_OUTPUT ?? '.');
+const executablePath = process.env.NW_CHROMIUM;
+const mode = process.argv[2] ?? 'registered';
+const sanitized = message => message.split('\nBrowser logs:')[0]
+  .replace(/http:\/\/127\.0\.0\.1:\d+/g, '<loopback>')
+  .replace(/\/(?:tmp|var\/tmp|home|workspace)\/[^\s]+/g, '<local-file>');
+assert(['smoke', 'registered', 'controls'].includes(mode));
+assert(executablePath, 'pin NW_CHROMIUM to the registered browser executable');
+const dependencies = createRequire(path.join(frontend, 'package.json'));
+const ts = dependencies('typescript');
+const { chromium } = dependencies('@playwright/test');
+const dist = path.join(frontend, 'dist');
+const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+const fingerprint = name => digest(fs.readFileSync(path.join(frontend, name)));
+const fixtureSources = new Map();
+for (const name of ['fixtures', 'stubs']) {
+  const filename = path.join(frontend, 'e2e', name + '.ts');
+  const src = fs.readFileSync(filename, 'utf8');
+  fixtureSources.set(name, { sha256: digest(src), cjs: ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+  }).outputText });
+}
+const modules = {};
+function fixture(name) {
+  if (modules[name]) return modules[name].exports;
+  const module = { exports: {} };
+  modules[name] = module;
+  new Function('require', 'module', 'exports', fixtureSources.get(name).cjs)(
+    specifier => specifier === './fixtures' ? fixture('fixtures') : dependencies(specifier),
+    module, module.exports
+  );
+  return module.exports;
+}
+const { CHAPTER, NOVEL, PROGRESS, SETUP_STATUS, USER } = fixture('fixtures');
+const { installStubs } = fixture('stubs');
+
+const manifest = JSON.parse(fs.readFileSync(path.join(dist, '.vite/manifest.json'), 'utf8'));
+const entry = Object.keys(manifest).find(key => manifest[key].isEntry);
+const reader = Object.keys(manifest).find(key => key.includes('pages/reader') && manifest[key].isDynamicEntry);
+assert(entry && reader, Object.keys(manifest));
+function assets(key, result = new Set()) {
+  const chunk = manifest[key];
+  if (result.has('/' + chunk.file)) return result;
+  result.add('/' + chunk.file);
+  for (const css of chunk.css ?? []) result.add('/' + css);
+  for (const imported of chunk.imports ?? []) assets(imported, result);
+  return result;
+}
+const shared = assets(entry);
+const readerAssets = [...assets(reader)].filter(asset => !shared.has(asset));
+const files = new Map();
+for (const dirent of fs.readdirSync(dist, { recursive: true, withFileTypes: true })) {
+  if (!dirent.isFile()) continue;
+  const abs = path.join(dirent.parentPath, dirent.name);
+  const rel = '/' + path.relative(dist, abs);
+  const extension = path.extname(abs);
+  const type = { '.js': 'application/javascript', '.css': 'text/css', '.html': 'text/html',
+                 '.svg': 'image/svg+xml', '.png': 'image/png' }[extension] ?? 'application/octet-stream';
+  const raw = fs.readFileSync(abs);
+  const zipped = ['.js', '.css', '.html'].includes(extension);
+  files.set(rel, { type, raw, encoded: zipped ? gzipSync(raw, { level: 6 }) : raw, zipped });
+}
+const plans = {
+  explicit: { pathname: '/reader/novel-1/3', chapter: 3 },
+  neutral: { pathname: '/reader/novel-1', chapter: 2 },
+};
+const firstParagraph = (book, chapter) => `测量用正文：${book} 第${chapter}章。北塔的灯光照过海面，读者看见了这段文字。`;
+const text = (book, chapter) => firstParagraph(book, chapter) + '\n\n旅人缓缓走下石阶，船在夜里等候。';
+const states = new Map();
+const send = (res, status, value) => {
+  const raw = JSON.stringify(value);
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+                         'Content-Length': Buffer.byteLength(raw) });
+  res.end(raw);
+};
+const server = http.createServer(async (req, res) => {
+  let state;
+  try {
+    const pathname = new URL(req.url, 'http://fixture.invalid').pathname;
+    if (!pathname.startsWith('/api/')) {
+      const file = files.get(pathname) ?? (pathname === '/' || pathname.startsWith('/reader/') ? files.get('/index.html') : null);
+      if (!file) return send(res, 404, {});
+      res.writeHead(200, {
+        'Content-Type': file.type, 'Content-Length': file.encoded.length,
+        'Cache-Control': 'no-store', ...(file.zipped ? { 'Content-Encoding': 'gzip' } : {}),
+      });
+      return res.end(file.encoded);
+    }
+    state = states.get(req.headers['x-nw-fixture-navigation']);
+    if (!state) return send(res, 410, { code: 'expired_fixture_navigation' });
+    const route = pathname.slice(4);
+    if (route === '/setup/status') return send(res, 200, SETUP_STATUS);
+    if (route === '/auth/me') {
+      if (req.headers.authorization !== 'Bearer e2e-access-token') return send(res, 401, {});
+      state.authenticated = true;
+      return send(res, 200, USER);
+    }
+    if (!state.authenticated || req.headers.authorization !== 'Bearer e2e-access-token') {
+      state.unauthorizedData.push({ route, method: req.method });
+      return send(res, 401, {});
+    }
+    const match = route.match(/^\/(progress|novels|narrative)\/(novel-[12])(?:\/chapters\/(\d+))?$/);
+    if (!match) return await state.stub({
+      request: () => ({ method: () => req.method, headers: () => req.headers, url: () => 'http://fixture.invalid' + req.url }),
+      fulfill: async response => {
+        res.writeHead(response.status, { 'Content-Type': response.contentType, 'Cache-Control': 'no-store' });
+        res.end(response.body ?? '');
+      },
+    });
+    const [, resource, book, chapter] = match;
+    assert.equal(book, 'novel-1', 'unexpected requested book');
+    if (resource === 'progress') {
+      if (req.method === 'PUT') {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        const update = JSON.parse(body);
+        if ('current_chapter' in update) state.progress = update.current_chapter;
+      }
+      return send(res, 200, { ...PROGRESS, novel_id: book, current_chapter: state.progress });
+    }
+    if (!chapter) return send(res, 200, { ...NOVEL, id: book });
+    const chapterNumber = Number(chapter);
+    const renderedBook = state.wrongFixture ? 'novel-2' : book;
+    if (resource === 'narrative') {
+      return send(res, 200, { chapter_number: chapterNumber, content: text(renderedBook, chapterNumber), generated: false });
+    }
+    return send(res, 200, { ...CHAPTER, id: `ch-${book}-${chapter}`, novel_id: renderedBook,
+                            chapter_number: chapterNumber, content: text(renderedBook, chapterNumber),
+                            is_key_node: false });
+  } catch (error) {
+    if (state) state.error = error;
+    if (!res.headersSent) send(res, 500, {});
+    else res.end();
+  }
+});
+server.keepAliveTimeout = 120000;
+server.headersTimeout = 180000;
+function observer() {
+  const data = { element: null, raf: null, candidates: [], supported: PerformanceObserver.supportedEntryTypes.includes('element') };
+  window.__nw760 = data;
+  if (data.supported) {
+    new PerformanceObserver(list => {
+      for (const entry of list.getEntries()) {
+        if (entry.identifier !== 'nw-reader-first' || entry.renderTime <= 0
+            || entry.intersectionRect.width <= 0 || entry.intersectionRect.height <= 0) continue;
+        data.element ??= { t: entry.renderTime, text: entry.element?.textContent?.trim() };
+      }
+    }).observe({ type: 'element', buffered: true });
+  }
+  let marked;
+  let previous;
+  const inspect = () => {
+    const el = document.querySelector('.reader-content p');
+    const actual = el?.textContent?.trim();
+    if (!actual) return;
+    if (previous !== actual) {
+      previous = actual;
+      data.candidates.push({ t: performance.now(), text: actual });
+    }
+    if (marked === el) return;
+    marked = el;
+    el.setAttribute('elementtiming', 'nw-reader-first');
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const bounds = el.getBoundingClientRect();
+      if (el.isConnected && bounds.height > 0 && bounds.width > 0 && bounds.y <= innerHeight && bounds.bottom >= 0
+          && el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+        data.raf ??= { t: performance.now(), text: el.textContent?.trim() };
+      }
+    }));
+  };
+  new MutationObserver(inspect).observe(document, { childList: true, subtree: true, characterData: true });
+}
+
+function analyze(raw) {
+  const { route, observed, resources, requests, chapter } = raw;
+  const painted = observed.raf;
+  assert(painted, `missing Chromium paragraph visibility for ${route} (${JSON.stringify(observed)})`);
+  assert.equal(painted.text, firstParagraph('novel-1', chapter), 'wrong-scope first visible paragraph');
+  const result = { visible: painted.t };
+  const find = pathname => resources.filter(resource => resource.path === pathname);
+  const successful = pathname => find(pathname).filter(resource => resource.status === 200 && resource.end > resource.start);
+  const setup = successful('/api/setup/status');
+  const auth = successful('/api/auth/me');
+  if (setup.length !== 1 || auth.length !== 1) return { ...result, attributionError: 'missing auth gate resource timing' };
+  const gateStart = setup[0].start;
+  const gateEnd = Math.max(setup[0].end, auth[0].end);
+  assert(auth[0].start >= setup[0].end - 1, 'auth unexpectedly preceded setup response');
+  assert(requests.every(request => !request.path.startsWith('/api/') || request.start === null || request.start >= gateEnd - 2
+      || ['/api/setup/status', '/api/auth/me'].includes(request.path)), 'premature API data request');
+  const canonical = successful('/api/novels/novel-1/chapters/' + chapter);
+  const effective = successful('/api/narrative/novel-1/chapters/' + chapter);
+  if (!canonical.length) return { ...result, gateStart, gateEnd, attributionError: 'missing canonical chapter resource timing' };
+  assert(canonical[0].start >= gateEnd - 1, 'chapter requested before authorization');
+  assert(canonical[0].end <= painted.t + 1, 'canonical response arrived after paragraph');
+  if (route === 'neutral' && !effective.length) return { ...result, gateStart, gateEnd, attributionError: 'missing effective chapter resource timing' };
+  const firstReaderData = Math.min(...resources
+    .filter(resource => /^\/api\/(novels|narrative|progress)\//.test(resource.path))
+    .map(resource => resource.start));
+  const allGateToReaderData = Math.max(0, firstReaderData - gateEnd);
+  Object.assign(result, { gateStart, gateEnd, firstReaderData, chapterStart: canonical[0].start,
+                          chapterEnd: canonical[0].end, generousVisible: painted.t - allGateToReaderData });
+
+  const completedAssets = readerAssets.flatMap(asset => {
+    const first = successful(asset).filter(resource => resource.encoded > 0)
+      .sort((a,b) => a.end - b.end)[0];
+    return first ? [first] : [];
+  });
+  const missingAssets = readerAssets.filter(asset => !completedAssets.some(resource => resource.path === asset));
+  if (missingAssets.length) return { ...result, attributionError: 'missing completed exclusive asset', missingAssets };
+  const moduleStart = Math.min(...completedAssets.map(resource => resource.start));
+  const moduleEnd = Math.max(...completedAssets.map(resource => resource.end));
+  if (moduleStart < gateEnd - 1 || moduleEnd > painted.t + 1) {
+    return { ...result, attributionError: 'unexpected exclusive asset timing', moduleStart, moduleEnd };
+  }
+  const maxOverlap = Math.min(gateEnd - gateStart, moduleEnd - moduleStart);
+  return { ...result, moduleStart, moduleEnd, maxOverlap, optimisticVisible: painted.t - maxOverlap };
+}
+
+async function main() {
+  fs.mkdirSync(output, { recursive: true });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const browser = await chromium.launch({ executablePath, headless: true, args: ['--disable-background-networking'] });
+  const metadata = { git: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: frontend, encoding: 'utf8' }).trim(),
+    chromium: browser.version(), playwright: dependencies('@playwright/test/package.json').version,
+    vite: dependencies('vite/package.json').version, node: process.version, mode, plans,
+    viewport: '1280x800 DPR1', network: 'unthrottled loopback', stage: 'synthetic HTTP fixture, server-side existing stub table',
+    compression: 'gzip level 6 (HTML, JS, CSS)', endpoint: 'first viewport-visible paragraph after two animation frames',
+    entry, reader, readerAssets, lock_sha256: fingerprint('pnpm-lock.yaml'),
+    assetProof: Object.fromEntries([...files].filter(([key]) => key.startsWith('/assets/') || key === '/index.html')
+        .map(([key, file]) => [key, { sha256: digest(file.raw), bytes: file.raw.length, encoded: file.encoded.length }])),
+    fixtures: Object.fromEntries([...fixtureSources].map(([key, spec]) => [key, spec.sha256])) };
+  fs.writeFileSync(path.join(output, mode + '-metadata.json'), JSON.stringify(metadata, null, 2) + '\n');
+  let serial = 0;
+  async function visit(route, block, warmup, control) {
+    const plan = plans[route];
+    const id = 'nav-' + ++serial;
+    const state = { progress: 2, authenticated: false, unauthorizedData: [], wrongFixture: control === 'wrong' };
+    states.set(id, state);
+    let context;
+    let attempted = false;
+    try {
+      context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1,
+        serviceWorkers: 'block', locale: 'zh-CN', reducedMotion: 'no-preference', extraHTTPHeaders: { 'x-nw-fixture-navigation': id } });
+      await context.addInitScript(observer);
+      const page = await context.newPage();
+      await installStubs({
+        route: async (pattern, handler) => { if (pattern === '**/api/**') state.stub = handler; },
+        addInitScript: async () => {},
+      }, { authenticated: false });
+      assert(state.stub);
+      if (!control || control === 'wrong') await page.addInitScript(() => {
+        localStorage.setItem('auth_token', 'e2e-access-token');
+        localStorage.setItem('refresh_token', 'e2e-refresh-token');
+      });
+      if (control === 'denied') await page.addInitScript(() => localStorage.setItem('auth_token', 'e2e-invalid-token'));
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('Network.enable');
+      await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+      await cdp.send('Network.setBlockedURLs', { urls: ['https://fonts.googleapis.com/*', 'https://fonts.gstatic.com/*'] });
+      const networkFailures = [];
+      const networkLog = new Map();
+      cdp.on('Network.requestWillBeSent', event => {
+        if (event.request.url.startsWith(origin + '/')) networkLog.set(event.requestId, {
+          path: new URL(event.request.url).pathname, method: event.request.method, start: event.timestamp, encodedBodyBytes: 0,
+        });
+      });
+      cdp.on('Network.responseReceived', event => {
+        const record = networkLog.get(event.requestId);
+        if (record) Object.assign(record, { status: event.response.status });
+      });
+      cdp.on('Network.dataReceived', event => {
+        const record = networkLog.get(event.requestId);
+        if (record) record.encodedBodyBytes += event.encodedDataLength;
+      });
+      cdp.on('Network.loadingFinished', event => {
+        const record = networkLog.get(event.requestId);
+        if (record) Object.assign(record, { end: event.timestamp, wireBytes: event.encodedDataLength, completed: true });
+      });
+      cdp.on('Network.loadingFailed', event => {
+        if (!event.blockedReason) networkFailures.push(event.errorText);
+        const record = networkLog.get(event.requestId);
+        if (record) Object.assign(record, { end: event.timestamp, canceled: !!event.canceled, error: event.errorText });
+      });
+      const recorded = [];
+      const errors = [];
+      page.on('request', request => recorded.push(request));
+      page.on('pageerror', error => errors.push(error.message));
+      let authResponse;
+      page.on('response', response => {
+        if (new URL(response.url()).pathname === '/api/auth/me') authResponse = response;
+      });
+      attempted = true;
+      await page.goto(origin + plan.pathname, { waitUntil: 'domcontentloaded', timeout: 180000 });
+      if (control === 'anonymous' || control === 'denied') {
+        await page.waitForURL(/\/login$/, { timeout: 180000 });
+        assert(!recorded.some(request => /^\/api\/(novels|progress|narrative)\//.test(new URL(request.url()).pathname)));
+        assert(!recorded.some(request => readerAssets.includes(new URL(request.url()).pathname)));
+        assert.equal(await page.locator('.reader-content p').count(), 0);
+        if (control === 'denied') assert.equal(authResponse?.status(), 401);
+        else assert(!authResponse);
+        return { control, passed: true };
+      }
+      try {
+        await page.waitForFunction(() => window.__nw760.raf, undefined, { timeout: 180000 });
+      } catch (error) {
+        const state = await page.evaluate(() => ({
+           timing: window.__nw760, body: document.body.innerText.slice(0, 900),
+           assets: performance.getEntriesByType('resource').map(e => new URL(e.name).pathname),
+        }));
+        const failure = new Error('paragraph visibility timed out: '+JSON.stringify(state)+' pageerror='+JSON.stringify(errors)+' network='+JSON.stringify(networkFailures),{cause:error});
+        failure.raw = { network: [...networkLog.values()] };
+        throw failure;
+      }
+      assert.equal(authResponse?.status(), 200);
+      assert.equal((await authResponse.json()).id, USER.id);
+      assert(state.authenticated);
+      assert.deepEqual(state.unauthorizedData, []);
+      assert.deepEqual(errors, []);
+      assert(!state.error, state.error);
+      const evidence = await page.evaluate(() => ({
+        observed: window.__nw760, timeOrigin: performance.timeOrigin,
+        resources: performance.getEntriesByType('resource').filter(entry => new URL(entry.name).origin === location.origin)
+          .map(entry => ({ path: new URL(entry.name).pathname, start: entry.startTime, end: entry.responseEnd,
+                           encoded: entry.encodedBodySize, transferred: entry.transferSize, status: entry.responseStatus })),
+        pathname: location.pathname
+      }));
+      const requests = recorded.filter(request => request.url().startsWith(origin)).map(request => ({
+        path: new URL(request.url()).pathname, method: request.method(),
+        start: request.timing().startTime > 0 ? request.timing().startTime - evidence.timeOrigin : null,
+      }));
+      const raw = { ...evidence, route, block, warmup, attempted, chapter: plan.chapter, requests,
+        network: [...networkLog.values()], user: USER.id, book: 'novel-1' };
+      if (control === 'wrong') {
+        assert.throws(() => analyze(raw), /wrong-scope first visible paragraph/);
+        return { control, passed: true };
+      }
+      try {
+        return { ...raw, ...analyze(raw) };
+      } catch (error) {
+        error.raw = raw;
+        throw error;
+      }
+    } catch (error) {
+      error.attempted = attempted;
+      throw error;
+    } finally {
+      if (context) await context.close().catch(error => {
+        if (browser.isConnected()) throw error;
+      });
+      states.delete(id);
+    }
+  }
+  try {
+    if (mode === 'controls') {
+      for (const control of ['anonymous', 'denied', 'wrong']) console.log(JSON.stringify(await visit('explicit', 0, true, control)));
+      return;
+    }
+    const file = path.join(output, mode + '.jsonl');
+    const warmups = mode === 'smoke' ? 1 : 2;
+    const schedule = [];
+    for (let count = 0; count < warmups; count++) {
+      for (const route of ['explicit', 'neutral']) schedule.push({ route, block: 0, warmup: true });
+    }
+    if (mode === 'registered') {
+      for (let block = 1; block <= 10; block++) {
+        const order = block % 2 ? ['explicit', 'neutral'] : ['neutral', 'explicit'];
+        for (const route of order) for (let n = 0; n < 10; n++) schedule.push({ route, block, warmup: false });
+      }
+    }
+    const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+    assert(!existing.length || process.env.NW_RESUME === '1', 'use a fresh output directory or explicitly resume');
+    assert(existing.length <= schedule.length, 'too many existing rows');
+    for (const [index, row] of existing.entries()) {
+      assert.deepEqual({ route: row.route, block: row.block, warmup: row.warmup }, schedule[index]);
+    }
+    for (const [suffix, row] of schedule.slice(existing.length).entries()) {
+      if (!browser.isConnected()) {
+        fs.writeFileSync(path.join(output, mode + '-stopped.json'), JSON.stringify({
+          reason: 'browser disconnected', logged: suffix + existing.length, scheduled: schedule.length,
+        }) + '\n');
+        break;
+      }
+      const { route, block, warmup } = row;
+      try {
+        fs.appendFileSync(file, JSON.stringify(await visit(route, block, warmup)) + '\n');
+      } catch (error) {
+        if (mode === 'smoke') throw error;
+        const failure = { ...(error.raw ?? {}), ...row, attempted: error.attempted ?? false, error: sanitized(error.message) };
+        fs.appendFileSync(file, JSON.stringify(failure) + '\n');
+        console.error('Navigation failed: ' + JSON.stringify({ ...row, attempted: failure.attempted, error: failure.error }));
+      }
+      const index = suffix + existing.length;
+      if (!warmup && schedule[index + 1]?.block !== block) console.log('Finished balanced block ' + block);
+    }
+  } finally {
+    await browser.close();
+    server.close();
+  }
+}
+main().catch(error => {
+  console.error(error);
+  server.close();
+  process.exitCode = 1;
+});

@@ -1,0 +1,75 @@
+# Issue #760 cold reader fixture
+
+## Production UI and fixture
+
+Build the exact frontend at revision
+9ef74fbabfab7221cec908ac2655cb87fc6ec99e using the frozen frontend lockfile.
+
+    cd frontend
+    pnpm install --frozen-lockfile
+    VITE_API_URL=/api pnpm build --manifest
+
+The manifest option adds Vite's output-module map. The registered build used
+Vite 8.3.8, React 19.3.1, and Playwright 1.65.1. Chromium 156.0.8078.4 was
+a pinned executable; this does not depend on obtaining the Playwright
+distribution's default browser. Use that Chromium binary in the commands
+below.
+
+    export NW_CHROMIUM=/path/to/chromium
+    export NW_FRONTEND=$PWD
+    NW_OUTPUT=/path/to/new/output node /path/to/measure.cjs smoke
+    NW_OUTPUT=/path/to/new/output node /path/to/measure.cjs registered
+    python3 /path/to/summarize.py /path/to/new/output/registered.jsonl
+
+The script serves the production output over unthrottled loopback HTTP with
+gzip level 6 for HTML, JavaScript and CSS. It imports the existing synthetic
+browser fixture table and adapts that table to ordinary HTTP responses.
+The setup, authorization, novel, saved/current progress and chapter canaries
+are served by the scoped fixture routes. Font downloads are blocked. The
+fixture server is warm across samples and all narrative content is synthetic.
+
+The two excluded warm-ups per route and the 100 scored runs per route each
+use a fresh browser context with service workers blocked, empty storage
+other than the synthetic session tokens, and the HTTP cache disabled.
+Contexts run serially in one browser, with a 1280×800 DPR1 viewport. Ten
+blocks contain ten explicit and ten neutral navigations. Alternate blocks
+reverse route order. The explicit route requests novel-1 chapter 3. The
+neutral route resolves the saved novel-1 chapter 2. Both verify the
+fixture authorization response's user identity before accepting the record.
+
+The primary endpoint is the first paragraph in the viewport of the correctly
+scoped reader, observed after two animation-frame callbacks with a computed
+visibility and bounding-box check. The DOM observer records the earlier
+matching text appearance. Chromium's Element Timing observer did not report
+the dynamically marked paragraph during preflight. The primary metric is
+the conservative visibility observation, with no compositor timestamp claim.
+
+The resource timing evidence includes setup and completed authentication,
+the lazy reader module and its manifest-reachable exclusive static assets,
+and the actual canonical/effective chapter requests. The optimistic
+bytes-only model moves that asset transfer earlier by at most the smaller
+of the observed setup-through-auth span and the reader-exclusive asset span.
+A separate deliberately generous model erases the entire auth-completion
+to first reader-data request interval. Both reuse all other observed timing.
+Nearest-rank p95 is computed after subtracting the counterfactual amount
+from each run. These bounds describe the chosen fixture and host.
+
+The first exploratory observer attempt used Element Timing, which did not
+produce a paragraph entry for this text. A later attempted scored run using
+Playwright request interception also hit fixture teardown and transport
+failures. It was stopped and retained. The final registered run uses the
+same synthetic stub response table over local HTTP. The production source,
+authorized route/canaries, locked build, browser profile, sample counts, gzip,
+and threshold stay the same.
+
+The local HTTP attempt reached two scored authorized explicit paragraphs
+before instrumentation was stopped to preserve successful-vs-canceled preload
+attribution. Browser shutdown also generated closed-context errors for
+unstarted schedule slots. Those rows are separate from the isolated cohort
+and do not count as visits. The opt-in workflow runs a fresh homogeneous
+cohort and keeps incomplete records and canceled network transfers visible.
+It is triggered by deliberately pushing only the temporary
+`measure/reader-first-paragraph-760` ref. Default workflows remain as configured.
+
+This is synthetic browser evidence, without real Gateway authorization,
+service-backed reader state, production network, or provider traffic.
