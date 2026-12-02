@@ -718,6 +718,9 @@ CREATE UNIQUE INDEX idx_world_turns_one_in_progress
 CREATE INDEX idx_world_turns_journal
     ON world_turns(user_id, novel_id, completed_at DESC)
     WHERE status = 'completed';
+CREATE INDEX idx_world_turns_journal_turn_number
+    ON world_turns(user_id, novel_id, expected_turn_number DESC)
+    WHERE status = 'completed';
 
 -- ─── 不可变原著世界模型 ────────────────────────────────────────────────────
 

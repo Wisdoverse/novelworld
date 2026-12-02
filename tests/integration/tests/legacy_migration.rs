@@ -94,6 +94,8 @@ const WORLD_TURN_COMPLETION_MIGRATION: &str =
     include_str!("../../../infra/postgres/migrations/0038_world_turn_completion_check.sql");
 const REQUIRED_VALUES_MIGRATION: &str =
     include_str!("../../../infra/postgres/migrations/0039_required_choice_and_template_values.sql");
+const WORLD_TURN_JOURNAL_ORDER_MIGRATION: &str =
+    include_str!("../../../infra/postgres/migrations/0040_world_turn_journal_order.sql");
 /// Migration 0028 as released before 0037: it restores a positive lower bound.
 const PRE_ZERO_COST_DIAGNOSTIC_COST_MIGRATION: &str =
     include_str!("../fixtures/pre_0037_diagnostic_cost.sql");
@@ -146,6 +148,7 @@ const ALL_MIGRATIONS: &[&str] = &[
     DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION,
     WORLD_TURN_COMPLETION_MIGRATION,
     REQUIRED_VALUES_MIGRATION,
+    WORLD_TURN_JOURNAL_ORDER_MIGRATION,
 ];
 
 async fn assert_progress_migration_fails_and_rolls_back(pool: &sqlx::PgPool, expected_error: &str) {
@@ -1546,6 +1549,45 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
 
     let narrative_readiness = NarrativePgReadinessProbe::new(fresh.clone());
     assert!(narrative_readiness.is_ready().await);
+
+    // The ordered journal index is a separate readiness requirement. Its
+    // absence or a same-named index with the wrong order must fail closed.
+    sqlx::raw_sql(
+        "DROP INDEX public.idx_world_turns_journal_turn_number; \
+         CREATE INDEX idx_world_turns_journal_turn_number \
+         ON public.world_turns(user_id, novel_id, completed_at DESC) \
+         WHERE status = 'completed';",
+    )
+    .execute(&fresh)
+    .await
+    .unwrap();
+    assert!(!narrative_readiness.is_ready().await);
+    {
+        let mut connection = fresh.acquire().await.unwrap();
+        let error = sqlx::raw_sql(WORLD_TURN_JOURNAL_ORDER_MIGRATION)
+            .execute(&mut *connection)
+            .await
+            .expect_err("migration accepted the wrong index order");
+        assert!(error
+            .to_string()
+            .contains("world turn journal index has the wrong definition"));
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DROP INDEX public.idx_world_turns_journal_turn_number")
+        .execute(&fresh)
+        .await
+        .unwrap();
+    assert!(!narrative_readiness.is_ready().await);
+    for _ in 0..2 {
+        sqlx::raw_sql(WORLD_TURN_JOURNAL_ORDER_MIGRATION)
+            .execute(&fresh)
+            .await
+            .unwrap();
+        assert!(narrative_readiness.is_ready().await);
+    }
     sqlx::raw_sql(
         "ALTER TABLE public.world_turns \
          DROP CONSTRAINT world_turns_resolution_check, \
@@ -2720,6 +2762,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         "0037_diagnostic_zero_cost_reservation.sql",
         "0038_world_turn_completion_check.sql",
         "0039_required_choice_and_template_values.sql",
+        "0040_world_turn_journal_order.sql",
     ] {
         let migration_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../infra/postgres/migrations")
