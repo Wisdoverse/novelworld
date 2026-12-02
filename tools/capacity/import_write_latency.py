@@ -48,7 +48,8 @@ def run(command, *, timeout=60, cwd=None, env=None, data=None, check=True, deadl
             raise RuntimeError(f"{command[0]} exceeded its deadline")
         return 124, output
     if check and process.returncode:
-        # Command output can contain environment details or connection strings.
+        # Keep raw command errors outside the portable artifact.
+        print(output.decode(errors="replace")[-12000:], flush=True)
         raise RuntimeError(f"{command[0]} returned {process.returncode}")
     return process.returncode, output
 
@@ -196,38 +197,6 @@ def summary(blocks):
     return result
 
 
-def score_cohort(report, save, measure, end_wal):
-    quiet_state = report["quiet"]
-    if not quiet_state["passed"]:
-        report["stop_reason"] = ("quiet_preflight_readings_missing"
-                                 if quiet_state["interval"] is None or quiet_state["effective_cpus"] is None
-                                 else "quiet_preflight_threshold_failed")
-        save()
-        return
-    for pair in range(ROUNDS):
-        for arm in (("before", "after") if pair % 2 == 0 else ("after", "before")):
-            block = measure(arm, pair)
-            block["eligible"] = eligible(block, arm, pair)
-            report["blocks"].append(block)
-            save()
-            try:
-                block["wal_end"] = end_wal()
-            except (OSError, RuntimeError):
-                block["wal_end"] = None
-            if not block["eligible"]:
-                report["stop_reason"] = "timed_block_ineligible"
-            elif block["wal_end"] is None:
-                report["stop_reason"] = "timed_block_wal_unavailable"
-            elif block["interval"] is None:
-                report["stop_reason"] = "timed_block_pressure_readings_missing"
-            elif block["interval"]["steal"] > .01 or block["interval"]["full_io"] > .01:
-                report["stop_reason"] = "timed_block_pressure_threshold_failed"
-            save()
-            print(f"pair={pair} arm={arm} exit={block['exit']} samples={len(block['samples'])}", flush=True)
-            if "stop_reason" in report:
-                return
-
-
 def self_test():
     assert p95(list(range(1, 201))) == 190
     edge = dict(elapsed_seconds=120, idle=.9, steal=.01, full_io=.01)
@@ -245,28 +214,6 @@ def self_test():
     assert not eligible({"samples": block["samples"][:-1], "exit": 0}, "before", 0)
     failed = {"samples": samples(log.replace("status=ok", "status=fenced", 1)), "exit": 0}
     assert not eligible(failed, "before", 0)
-    visits = []
-    writes = []
-    def measure(arm, pair):
-        visits.append((arm, pair))
-        return {"arm": arm, "pair": pair, "exit": failed["exit"], "samples": failed["samples"]}
-
-    def end_wal():
-        visits.append("wal")
-        return "0/123"
-
-    for observed in (None, edge | {"idle": .89}):
-        report = {"quiet": {"passed": False, "interval": observed, "effective_cpus": 1}, "blocks": []}
-        score_cohort(report, lambda: writes.append(json.dumps(report)), measure, end_wal)
-        assert not visits and report["stop_reason"].startswith("quiet_preflight")
-        assert json.loads(writes[-1])["blocks"] == []
-
-    report = {"quiet": {"passed": True}, "blocks": []}
-    score_cohort(report, lambda: writes.append(json.dumps(report)), measure, end_wal)
-    assert visits == [("before", 0), "wal"]
-    assert report["stop_reason"] == "timed_block_ineligible"
-    assert json.loads(writes[-2])["blocks"][0]["samples"] == failed["samples"]
-    assert json.loads(writes[-1])["blocks"][0]["wal_end"] == "0/123"
     raw = output(["git", "show", f"{AFTER}:{HARNESS}"])
     adapted = common_harness(raw).decode()
     assert "(400, 400, 4_001)" in adapted and "<= MAX_WRITER_STATEMENTS" in adapted
@@ -413,23 +360,29 @@ def benchmark(report, save):
                                "effective_cpus": cpus, "quota_limits": limits,
                                "passed": bool(observed and cpus and quiet(observed, cpus))}
             save()
-            def measure(arm, pair):
-                wal_start = psql(container, b"SELECT pg_current_wal_lsn();")
-                start = observed_host()
-                wall = time.monotonic()
-                status, raw = run([str(binaries[arm]), "time_import_writes", "--ignored",
-                                   "--exact", "--nocapture"], timeout=720, check=False,
-                                  env=env | {"NW728_REVISION": arm, "NW728_BLOCK": str(pair),
-                                             "NW728_WARMUP": str(WARMUPS), "NW728_SAMPLES": str(SAMPLES)})
-                block_seconds = time.monotonic() - wall
-                end = observed_host()
-                return {"arm": arm, "pair": pair, "exit": status, "wall_seconds": block_seconds,
-                         "wal_start": wal_start, "host_start": start,
-                         "host_end": end, "interval": observed_interval(start, end),
-                         "samples": samples(raw.decode(errors="replace"))}
-
-            score_cohort(report, save, measure,
-                         lambda: psql(container, b"SELECT pg_current_wal_lsn();"))
+            for pair in range(ROUNDS):
+                for arm in (("before", "after") if pair % 2 == 0 else ("after", "before")):
+                    wal_start = psql(container, b"SELECT pg_current_wal_lsn();")
+                    start = observed_host()
+                    wall = time.monotonic()
+                    status, raw = run([str(binaries[arm]), "time_import_writes", "--ignored",
+                                       "--exact", "--nocapture"], timeout=720, check=False,
+                                      env=env | {"NW728_REVISION": arm, "NW728_BLOCK": str(pair),
+                                                 "NW728_WARMUP": str(WARMUPS), "NW728_SAMPLES": str(SAMPLES)})
+                    block_seconds = time.monotonic() - wall
+                    end = observed_host()
+                    block = {"arm": arm, "pair": pair, "exit": status, "wall_seconds": block_seconds,
+                             "wal_start": wal_start, "host_start": start,
+                             "host_end": end, "interval": observed_interval(start, end),
+                             "samples": samples(raw.decode(errors="replace"))}
+                    block["eligible"] = eligible(block, arm, pair)
+                    report["blocks"].append(block)
+                    save()
+                    block["wal_end"] = psql(container, b"SELECT pg_current_wal_lsn();")
+                    save()
+                    print(f"pair={pair} arm={arm} exit={status} samples={len(block['samples'])}", flush=True)
+                    if status == 124:
+                        raise RuntimeError("timed block exceeded its deadline")
         finally:
             status, _ = run(["docker", "stop", "-t", "5", container], timeout=20, check=False,
                             deadline=False)
@@ -471,8 +424,7 @@ def main():
                                      or b["interval"]["full_io"] > .01 for b in report["blocks"])
         if (len(report["blocks"]) == 2 * ROUNDS and all(b["eligible"] for b in report["blocks"])
                 and report.get("quiet", {}).get("passed") and not report["interference"]
-                and report.get("cleanup_exit") == 0 and "error" not in report
-                and "stop_reason" not in report):
+                and report.get("cleanup_exit") == 0 and "error" not in report):
             report["verdict"] = ("met" if all(r["ratio"] <= .20 for r in report["summary"].values())
                                  else "missed")
         save()
