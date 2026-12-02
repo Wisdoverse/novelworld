@@ -491,6 +491,25 @@ client receipt, not rendered text or exact database COMMIT time. They add no
 target or pass verdict. The deterministic provider cannot establish an SLO or
 error budget for a live provider.
 
+### Grounded chat first-content measurement
+
+The [grounded chat study](https://github.com/Wisdoverse/novelworld/issues/763)
+measured the stock Agent path in 25 batches of eight fresh committed streams
+on one hosted Production Compose runner. The client timed the first nonempty
+SSE content delta from the shared release. After excluding one warm-up batch,
+the 200 samples had a nearest-rank p95 of 1.101 s. Batch p95 values ranged from
+1.076 to 1.123 s. Each batch also verified one separate overload rejection,
+eight provider stream calls, and eight completed turns with 16 persisted
+messages. The separate stock capacity gate passed in the
+[same hosted job](https://github.com/Wisdoverse/novelworld/actions/runs/46786588570/job/143142920051).
+
+The synthetic provider holds every fresh stream for 1.000 s before emitting
+content. A 25% reduction from the measured p95 would require 0.826 s, below
+that floor. Even removing all other latency would reduce this p95 by at most
+9.17% with the hold in place. The study retains the current grounding path
+and supplies no before/after prompt comparison. The result applies to this
+fixed-delay fixture and does not establish a live-provider latency bound.
+
 ### Decision rule
 
 A passing report keeps the current architecture. It does not justify a durable
