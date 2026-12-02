@@ -768,3 +768,18 @@ Apply 0036 before enabling matching Novel/Narrative/frontend source admission.
 The managed release drain/marker sequence remains mandatory. Older Narrative
 cannot read extended schema-v2 worlds; recover by forward deployment. Source
 journal rows are included in export and cascade with their owning world.
+
+## Pull request CI verdict time
+
+The [CI retrospective](https://github.com/Wisdoverse/novelworld/issues/761)
+examined 150 completed pull request attempts at the registered cutoff.
+Three successful runs matched both the effective source and the selected job
+signature. Their elapsed times from workflow creation to the last required
+verdict were 6,196 s, 6,996 s, and 8,910 s. The median was 6,996 s.
+
+The median run's last-finisher chain spent 1,813 s waiting for the first job
+to start, 517 s executing jobs, and 4,666 s waiting after dependencies. The
+waiting intervals include runner queuing and GitHub scheduling. The study
+fell short of the 20 comparable green runs it sought and provides no evidence
+of a 25% reduction in CI verdict time. The issue retains the source matches,
+outcomes, and reproduction scripts.
