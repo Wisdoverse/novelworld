@@ -85,3 +85,22 @@ and definitively rejected sessions wait for the real login form. Its public stat
 imports may overlap the reader's, so the controls forbid the reader entry and
 every reader asset absent from the boot and login closures. The registered
 timings still use the original boot-relative asset group.
+
+## Authorized reader mount comparison
+
+The temporary workflow builds the registered baseline and exact candidate
+frontend in separate detached worktrees. It applies `instrument.cjs` to both
+before build. The matching marks record reader import invocation, promise
+fulfillment and the reader's first layout effect. The measurement harness
+records the first reader data request and paragraph with the same fixture.
+Instrumented files exist only in the comparison worktrees.
+
+Set `NW_FRONTEND` and `NW_CANDIDATE_FRONTEND` to the two built frontend
+directories, plus the same `NW_CHROMIUM` and a fresh `NW_OUTPUT`, then run
+`measure.cjs registered` and `summarize.py` as above. Both arms share one
+browser process and HTTP server. Each route per arm has two excluded warm-ups
+and 100 scored navigations. Arms alternate first position in each balanced
+block. The summary keeps the measured phases, API request signatures,
+per-block and pooled p95 comparisons. `measure.cjs controls` checks both
+arms and adds the unrelated public home route. The workflow also runs the
+existing browser fences and native app route tests for both builds.

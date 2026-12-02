@@ -19,9 +19,10 @@ assert(executablePath, 'pin NW_CHROMIUM to the registered browser executable');
 const dependencies = createRequire(path.join(frontend, 'package.json'));
 const ts = dependencies('typescript');
 const { chromium } = dependencies('@playwright/test');
-const dist = path.join(frontend, 'dist');
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
-const fingerprint = name => digest(fs.readFileSync(path.join(frontend, name)));
+const fingerprint = (dir, name) => digest(fs.readFileSync(path.join(dir, name)));
+const candidate = process.env.NW_CANDIDATE_FRONTEND;
+const comparing = Boolean(candidate);
 const fixtureSources = new Map();
 for (const name of ['fixtures', 'stubs']) {
   const filename = path.join(frontend, 'e2e', name + '.ts');
@@ -44,36 +45,53 @@ function fixture(name) {
 const { CHAPTER, NOVEL, PROGRESS, SETUP_STATUS, USER } = fixture('fixtures');
 const { installStubs } = fixture('stubs');
 
-const manifest = JSON.parse(fs.readFileSync(path.join(dist, '.vite/manifest.json'), 'utf8'));
-const entry = Object.keys(manifest).find(key => manifest[key].isEntry);
-const reader = Object.keys(manifest).find(key => key.includes('pages/reader') && manifest[key].isDynamicEntry);
-const login = Object.keys(manifest).find(key => key.includes('pages/login') && manifest[key].isDynamicEntry);
-assert(entry && reader && login, Object.keys(manifest));
-function assets(key, result = new Set()) {
-  const chunk = manifest[key];
-  if (result.has('/' + chunk.file)) return result;
-  result.add('/' + chunk.file);
-  for (const css of chunk.css ?? []) result.add('/' + css);
-  for (const imported of chunk.imports ?? []) assets(imported, result);
-  return result;
+function loadBuild(dir) {
+  const dist = path.join(dir, 'dist');
+  const manifest = JSON.parse(fs.readFileSync(path.join(dist, '.vite/manifest.json'), 'utf8'));
+  const entry = Object.keys(manifest).find(key => manifest[key].isEntry);
+  const reader = Object.keys(manifest).find(key => key.includes('pages/reader') && manifest[key].isDynamicEntry);
+  const login = Object.keys(manifest).find(key => key.includes('pages/login') && manifest[key].isDynamicEntry);
+  assert(entry && reader && login, Object.keys(manifest));
+  function assets(key, result = new Set()) {
+    const chunk = manifest[key];
+    if (result.has('/' + chunk.file)) return result;
+    result.add('/' + chunk.file);
+    for (const css of chunk.css ?? []) result.add('/' + css);
+    for (const imported of chunk.imports ?? []) assets(imported, result);
+    return result;
+  }
+  const shared = assets(entry);
+  const readerAssets = [...assets(reader)].filter(asset => !shared.has(asset));
+  const loginAssets = assets(login);
+  const privateReaderAssets = readerAssets.filter(asset => !loginAssets.has(asset));
+  assert(privateReaderAssets.includes('/' + manifest[reader].file), 'reader entry must be private');
+  const files = new Map();
+  for (const dirent of fs.readdirSync(dist, { recursive: true, withFileTypes: true })) {
+    if (!dirent.isFile()) continue;
+    const abs = path.join(dirent.parentPath, dirent.name);
+    const rel = '/' + path.relative(dist, abs);
+    const extension = path.extname(abs);
+    const type = { '.js': 'application/javascript', '.css': 'text/css', '.html': 'text/html',
+                   '.svg': 'image/svg+xml', '.png': 'image/png' }[extension] ?? 'application/octet-stream';
+    const raw = fs.readFileSync(abs);
+    const zipped = ['.js', '.css', '.html'].includes(extension);
+    files.set(rel, { type, raw, encoded: zipped ? gzipSync(raw, { level: 6 }) : raw, zipped });
+  }
+  return { entry, reader, readerAssets, privateReaderAssets, files,
+    git: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim(),
+    lock_sha256: fingerprint(dir, 'pnpm-lock.yaml'),
+    fixtures: Object.fromEntries([...fixtureSources].map(([key]) => [key, fingerprint(dir, 'e2e/' + key + '.ts')])),
+    assetProof: Object.fromEntries([...files].filter(([key]) => key.startsWith('/assets/') || key === '/index.html')
+      .map(([key, file]) => [key, { sha256: digest(file.raw), bytes: file.raw.length, encoded: file.encoded.length }])),
+  };
 }
-const shared = assets(entry);
-const readerAssets = [...assets(reader)].filter(asset => !shared.has(asset));
-const loginAssets = assets(login);
-const privateReaderAssets = readerAssets.filter(asset => !loginAssets.has(asset));
-assert(privateReaderAssets.includes('/' + manifest[reader].file), 'reader entry must be private');
-const files = new Map();
-for (const dirent of fs.readdirSync(dist, { recursive: true, withFileTypes: true })) {
-  if (!dirent.isFile()) continue;
-  const abs = path.join(dirent.parentPath, dirent.name);
-  const rel = '/' + path.relative(dist, abs);
-  const extension = path.extname(abs);
-  const type = { '.js': 'application/javascript', '.css': 'text/css', '.html': 'text/html',
-                 '.svg': 'image/svg+xml', '.png': 'image/png' }[extension] ?? 'application/octet-stream';
-  const raw = fs.readFileSync(abs);
-  const zipped = ['.js', '.css', '.html'].includes(extension);
-  files.set(rel, { type, raw, encoded: zipped ? gzipSync(raw, { level: 6 }) : raw, zipped });
+const builds = { baseline: loadBuild(frontend) };
+if (comparing) {
+  builds.candidate = loadBuild(path.resolve(candidate));
+  assert.equal(builds.baseline.lock_sha256, builds.candidate.lock_sha256);
+  assert.deepEqual(builds.baseline.fixtures, builds.candidate.fixtures);
 }
+
 const plans = {
   explicit: { pathname: '/reader/novel-1/3', chapter: 3 },
   neutral: { pathname: '/reader/novel-1', chapter: 2 },
@@ -91,7 +109,10 @@ const server = http.createServer(async (req, res) => {
   let state;
   try {
     const pathname = new URL(req.url, 'http://fixture.invalid').pathname;
+    state = states.get(req.headers['x-nw-fixture-navigation']);
+    if (!state) return send(res, 410, { code: 'expired_fixture_navigation' });
     if (!pathname.startsWith('/api/')) {
+      const { files } = builds[state.variant];
       const file = files.get(pathname) ?? (pathname === '/' || pathname === '/login' || pathname.startsWith('/reader/') ? files.get('/index.html') : null);
       if (!file) return send(res, 404, {});
       res.writeHead(200, {
@@ -100,8 +121,6 @@ const server = http.createServer(async (req, res) => {
       });
       return res.end(file.encoded);
     }
-    state = states.get(req.headers['x-nw-fixture-navigation']);
-    if (!state) return send(res, 410, { code: 'expired_fixture_navigation' });
     const route = pathname.slice(4);
     if (route === '/setup/status') return send(res, 200, SETUP_STATUS);
     if (route === '/auth/me') {
@@ -186,7 +205,7 @@ function observer() {
   new MutationObserver(inspect).observe(document, { childList: true, subtree: true, characterData: true });
 }
 
-function analyze(raw) {
+function analyze(raw, readerAssets) {
   const { route, observed, resources, requests, chapter } = raw;
   const painted = observed.raf;
   assert(painted, `missing Chromium paragraph visibility for ${route} (${JSON.stringify(observed)})`);
@@ -236,21 +255,19 @@ async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = 'http://127.0.0.1:' + server.address().port;
   const browser = await chromium.launch({ executablePath, headless: true, args: ['--disable-background-networking'] });
-  const metadata = { git: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: frontend, encoding: 'utf8' }).trim(),
-    chromium: browser.version(), playwright: dependencies('@playwright/test/package.json').version,
+  const metadata = { chromium: browser.version(), playwright: dependencies('@playwright/test/package.json').version,
     vite: dependencies('vite/package.json').version, node: process.version, mode, plans,
     viewport: '1280x800 DPR1', network: 'unthrottled loopback', stage: 'synthetic HTTP fixture, server-side existing stub table',
     compression: 'gzip level 6 (HTML, JS, CSS)', endpoint: 'first viewport-visible paragraph after two animation frames',
-    entry, reader, readerAssets, lock_sha256: fingerprint('pnpm-lock.yaml'),
-    assetProof: Object.fromEntries([...files].filter(([key]) => key.startsWith('/assets/') || key === '/index.html')
-        .map(([key, file]) => [key, { sha256: digest(file.raw), bytes: file.raw.length, encoded: file.encoded.length }])),
-    fixtures: Object.fromEntries([...fixtureSources].map(([key, spec]) => [key, spec.sha256])) };
+    builds: Object.fromEntries(Object.entries(builds).map(([variant, { files, ...build }]) => [variant, build])),
+  };
   fs.writeFileSync(path.join(output, mode + '-metadata.json'), JSON.stringify(metadata, null, 2) + '\n');
   let serial = 0;
-  async function visit(route, block, warmup, control) {
-    const plan = plans[route];
+  async function visit({ route, block, warmup, variant }, control) {
+    const { readerAssets, privateReaderAssets } = builds[variant];
+    const plan = control === 'unrelated' ? { pathname: '/' } : plans[route];
     const id = 'nav-' + ++serial;
-    const state = { progress: 2, authenticated: false, unauthorizedData: [], wrongFixture: control === 'wrong' };
+    const state = { variant, progress: 2, authenticated: false, unauthorizedData: [], wrongFixture: control === 'wrong' };
     states.set(id, state);
     let context;
     let attempted = false;
@@ -269,7 +286,7 @@ async function main() {
         addInitScript: async () => {},
       }, { authenticated: false });
       assert(state.stub);
-      if (!control || control === 'wrong') await page.addInitScript(() => {
+      if (!control || control === 'wrong' || control === 'unrelated') await page.addInitScript(() => {
         localStorage.setItem('auth_token', 'e2e-access-token');
         localStorage.setItem('refresh_token', 'e2e-refresh-token');
       });
@@ -316,6 +333,16 @@ async function main() {
       });
       attempted = true;
       await page.goto(origin + plan.pathname, { waitUntil: 'domcontentloaded', timeout: 180000 });
+      if (control === 'unrelated') {
+        await page.locator('main h1').first().waitFor({ timeout: 30000 });
+        assert.equal(new URL(page.url()).pathname, '/');
+        assert.equal(authResponse?.status(), 200);
+        assert(!recorded.some(request => privateReaderAssets.includes(new URL(request.url()).pathname)));
+        assert(!recorded.some(request => /^\/api\/(novels|progress|narrative)\//.test(new URL(request.url()).pathname)));
+        assert.equal(await page.locator('.reader-content p').count(), 0);
+        assert.equal(await page.evaluate(() => performance.getEntriesByName('nw760:import-start').length), 0);
+        return { variant, control, passed: true };
+      }
       if (['anonymous', 'denied', 'retained'].includes(control)) {
         const trace = () => ({
           pathname: new URL(page.url()).pathname,
@@ -343,7 +370,8 @@ async function main() {
           const expectedAuth = control === 'anonymous' ? [] : [{ path: '/api/auth/me', status: 401 }];
           if (control === 'denied') expectedAuth.push({ path: '/api/auth/refresh', status: 401 });
           assert.deepEqual(authStatuses, expectedAuth);
-          return { control, passed: true, ...trace() };
+          assert.equal(await page.evaluate(() => performance.getEntriesByName('nw760:import-start').length), 0);
+          return { variant, control, passed: true, ...trace() };
         } catch (error) {
           throw new Error('auth control failed: ' + JSON.stringify({ control, ...trace(),
             error: sanitized(error.message).slice(0, 300) }), { cause: error });
@@ -371,20 +399,22 @@ async function main() {
         resources: performance.getEntriesByType('resource').filter(entry => new URL(entry.name).origin === location.origin)
           .map(entry => ({ path: new URL(entry.name).pathname, start: entry.startTime, end: entry.responseEnd,
                            encoded: entry.encodedBodySize, transferred: entry.transferSize, status: entry.responseStatus })),
-        pathname: location.pathname
+        pathname: location.pathname,
+        marks: performance.getEntriesByType('mark').filter(entry => entry.name.startsWith('nw760:'))
+          .map(({ name, startTime }) => ({ name, startTime })),
       }));
       const requests = recorded.filter(request => request.url().startsWith(origin)).map(request => ({
         path: new URL(request.url()).pathname, method: request.method(),
         start: request.timing().startTime > 0 ? request.timing().startTime - evidence.timeOrigin : null,
       }));
-      const raw = { ...evidence, route, block, warmup, attempted, chapter: plan.chapter, requests,
+      const raw = { ...evidence, route, block, warmup, variant, attempted, chapter: plan.chapter, requests,
         network: [...networkLog.values()], user: USER.id, book: 'novel-1' };
       if (control === 'wrong') {
-        assert.throws(() => analyze(raw), /wrong-scope first visible paragraph/);
-        return { control, passed: true };
+        assert.throws(() => analyze(raw, readerAssets), /wrong-scope first visible paragraph/);
+        return { variant, control, passed: true };
       }
       try {
-        return { ...raw, ...analyze(raw) };
+        return { ...raw, ...analyze(raw, readerAssets) };
       } catch (error) {
         error.raw = raw;
         throw error;
@@ -401,26 +431,45 @@ async function main() {
   }
   try {
     if (mode === 'controls') {
-      for (const control of ['anonymous', 'denied', 'retained', 'wrong']) console.log(JSON.stringify(await visit('explicit', 0, true, control)));
+      let failed = false;
+      for (const variant of Object.keys(builds)) {
+        for (const control of ['anonymous', 'denied', 'retained', 'wrong', 'unrelated']) {
+          try {
+            console.log(JSON.stringify(await visit({ variant, route: 'explicit', block: 0, warmup: true }, control)));
+          } catch (error) {
+            failed = true;
+            console.log(JSON.stringify({ variant, control, passed: false, error: sanitized(error.message) }));
+          }
+        }
+      }
+      assert(!failed, 'a browser control failed');
       return;
     }
     const file = path.join(output, mode + '.jsonl');
     const warmups = mode === 'smoke' ? 1 : 2;
     const schedule = [];
+    const variants = Object.keys(builds);
     for (let count = 0; count < warmups; count++) {
-      for (const route of ['explicit', 'neutral']) schedule.push({ route, block: 0, warmup: true });
+      for (const variant of variants) {
+        for (const route of ['explicit', 'neutral']) schedule.push({ variant, route, block: 0, warmup: true });
+      }
     }
     if (mode === 'registered') {
       for (let block = 1; block <= 10; block++) {
+        const arms = block % 2 ? variants : [...variants].reverse();
         const order = block % 2 ? ['explicit', 'neutral'] : ['neutral', 'explicit'];
-        for (const route of order) for (let n = 0; n < 10; n++) schedule.push({ route, block, warmup: false });
+        for (const variant of arms) {
+          for (const route of order) {
+            for (let n = 0; n < 10; n++) schedule.push({ variant, route, block, warmup: false });
+          }
+        }
       }
     }
     const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
     assert(!existing.length || process.env.NW_RESUME === '1', 'use a fresh output directory or explicitly resume');
     assert(existing.length <= schedule.length, 'too many existing rows');
     for (const [index, row] of existing.entries()) {
-      assert.deepEqual({ route: row.route, block: row.block, warmup: row.warmup }, schedule[index]);
+      assert.deepEqual({ variant: row.variant, route: row.route, block: row.block, warmup: row.warmup }, schedule[index]);
     }
     for (const [suffix, row] of schedule.slice(existing.length).entries()) {
       if (!browser.isConnected()) {
@@ -429,9 +478,9 @@ async function main() {
         }) + '\n');
         break;
       }
-      const { route, block, warmup } = row;
+      const { variant, route, block, warmup } = row;
       try {
-        fs.appendFileSync(file, JSON.stringify(await visit(route, block, warmup)) + '\n');
+        fs.appendFileSync(file, JSON.stringify(await visit(row)) + '\n');
       } catch (error) {
         if (mode === 'smoke') throw error;
         const failure = { ...(error.raw ?? {}), ...row, attempted: error.attempted ?? false, error: sanitized(error.message) };

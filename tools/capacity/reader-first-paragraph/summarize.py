@@ -15,6 +15,74 @@ def p95(values):
 def change(before, after):
     return 100 * (1 - after / before)
 
+
+def comparison(rows):
+    variants = ("baseline", "candidate")
+    routes = ("explicit", "neutral")
+    warmups = [(variant, route, 0, True) for _ in range(2) for variant in variants for route in routes]
+    measured = []
+    for block in range(1, 11):
+        arms, order = (variants, routes) if block % 2 else (variants[::-1], routes[::-1])
+        measured.extend((variant, route, block, False) for variant in arms for route in order for _ in range(10))
+    assert [(r["variant"], r["route"], r["block"], r["warmup"]) for r in rows] == warmups + measured
+    complete = True
+    for route in routes:
+        by_variant = {}
+        for variant in variants:
+            cohort = [r for r in rows if r["route"] == route and r["variant"] == variant]
+            valid = [r for r in cohort if not r["warmup"] and "error" not in r]
+            complete &= len(valid) == 100 and not any("error" in r for r in cohort)
+            by_variant[variant] = valid
+            phases = defaultdict(list)
+            signatures = Counter()
+            for row in valid:
+                assert row["user"] == "user-1" and row["book"] == "novel-1"
+                assert row["chapter"] == (3 if route == "explicit" else 2)
+                marks = {entry["name"]: entry["startTime"] for entry in row["marks"]}
+                assert len(marks) == len(row["marks"]) == 3, row["marks"]
+                start, resolved, commit = (marks["nw760:" + name] for name in
+                                           ("import-start", "import-resolved", "reader-commit"))
+                assert row["gateEnd"] <= start + 1 <= resolved + 1 <= commit + 1 <= row["visible"] + 1
+                assert row["gateEnd"] <= row["firstReaderData"] + 1 <= row["visible"] + 1
+                durations = {
+                    "auth_to_import": start - row["gateEnd"],
+                    "import_promise": resolved - start,
+                    "promise_to_commit": commit - resolved,
+                    "commit_to_first_data": row["firstReaderData"] - commit,
+                    "data_to_paragraph": row["visible"] - row["firstReaderData"],
+                }
+                if "moduleEnd" in row:
+                    durations["asset_end_to_promise"] = resolved - row["moduleEnd"]
+                for key, value in durations.items():
+                    phases[key].append(value)
+                signatures[tuple(sorted((req["method"], req["path"]) for req in row["requests"]
+                                        if req["path"].startswith("/api/")))] += 1
+            print(json.dumps({"variant": variant, "route": route, "accepted": len(valid),
+                              "median_visible_ms": median([r["visible"] for r in valid]) if valid else None,
+                              "p95_visible_ms": p95([r["visible"] for r in valid]) if len(valid) == 100 else None,
+                              "phases_ms": {name: {"median": median(values), "p95": p95(values)}
+                                            for name, values in phases.items()},
+                              "api_request_signatures": [{"requests": keys, "count": count}
+                                                         for keys, count in signatures.items()]}))
+        baseline, candidate = [by_variant[v] for v in variants]
+        if len(baseline) == len(candidate) == 100:
+            improvement = change(p95([r["visible"] for r in baseline]), p95([r["visible"] for r in candidate]))
+            per_block = []
+            for block in range(1, 11):
+                before, after = [p95([r["visible"] for r in arm if r["block"] == block]) for arm in (baseline, candidate)]
+                per_block.append({"block": block, "baseline_p95_ms": before, "candidate_p95_ms": after,
+                                  "percent_lower": change(before, after)})
+            def get_signatures(arm):
+                return {tuple(sorted(req["path"] for req in row["requests"]
+                                    if req["method"] == "GET" and req["path"].startswith("/api/"))) for row in arm}
+            print(json.dumps({"route": route, "p95_percent_lower": improvement,
+                              "same_get_request_signatures": get_signatures(baseline) == get_signatures(candidate),
+                              "timing_threshold_met": improvement >= 30 if route == "explicit" else None,
+                              "blocks": per_block}))
+    if not complete:
+        raise SystemExit("incomplete authorized navigation comparison")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("raw", type=Path)
@@ -26,8 +94,11 @@ def main():
                       "rows": len(rows), "failures": len(failures),
                       "unstarted": sum(not row.get("attempted", True) for row in failures),
                       "failure_details": [
-                          {k: row[k] for k in ("route", "block", "warmup", "error")}
+                          {k: row[k] for k in ("variant", "route", "block", "warmup", "error") if k in row}
                           for row in failures]}))
+    if any(row.get("variant") == "candidate" for row in rows):
+        comparison(rows)
+        return
     assert len(rows) == 204, len(rows)
     assert Counter(row["route"] for row in rows if row["warmup"]) == {"explicit": 2, "neutral": 2}
     assert [row["route"] for row in rows[:4]] == ["explicit", "neutral", "explicit", "neutral"]

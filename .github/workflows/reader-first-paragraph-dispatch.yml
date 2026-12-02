@@ -15,13 +15,14 @@ defaults:
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Set experiment paths
         run: |
           {
             printf 'NW_SOURCE=%s/nw760-source\n' "$RUNNER_TEMP"
             printf 'NW_FRONTEND=%s/nw760-source/frontend\n' "$RUNNER_TEMP"
+            printf 'NW_CANDIDATE_FRONTEND=%s/nw760-candidate/frontend\n' "$RUNNER_TEMP"
             printf 'NW_OUTPUT=%s/nw760-evidence\n' "$RUNNER_TEMP"
             printf 'NW_CHROMIUM=%s/nw760-browser/chrome-linux64/chrome\n' "$RUNNER_TEMP"
           } >> "$GITHUB_ENV"
@@ -35,13 +36,22 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '24.18.0'
-      - name: Build exact baseline frontend
+      - name: Build both exact frontend inputs
         id: build
         run: |
-          git worktree add --detach "$NW_SOURCE" 9ef74fbabfab7221cec908ac2655cb87fc6ec99e
-          cd "$NW_SOURCE/frontend"
-          pnpm install --frozen-lockfile
-          VITE_API_URL=/api pnpm build --manifest
+          baseline=9ef74fbabfab7221cec908ac2655cb87fc6ec99e
+          candidate=985c0d3851573eeb926d516ac93915279939c494
+          git worktree add --detach "$NW_SOURCE" "$baseline"
+          git worktree add --detach "$(dirname "$NW_CANDIDATE_FRONTEND")" "$candidate"
+          instrument="$PWD/tools/capacity/reader-first-paragraph/instrument.cjs"
+          for frontend in "$NW_FRONTEND" "$NW_CANDIDATE_FRONTEND"; do
+            node "$instrument" "$frontend"
+            (
+              cd "$frontend"
+              pnpm install --frozen-lockfile
+              VITE_API_URL=/api pnpm build --manifest
+            )
+          done
       - name: Install pinned Chromium for Testing
         id: browser
         run: |
@@ -70,14 +80,20 @@ jobs:
       - name: Verify existing reader fences
         if: ${{ always() && steps.build.outcome == 'success' && steps.browser.outcome == 'success' }}
         run: |
-          cd "$NW_SOURCE/frontend"
-          pnpm lint:fsd
-          cat > playwright.nw760.config.ts <<'CONFIG'
+          for frontend in "$NW_FRONTEND" "$NW_CANDIDATE_FRONTEND"; do
+            (
+              cd "$frontend"
+              git restore -- src/app/App.tsx src/pages/reader/ui/ReaderPage.tsx
+              pnpm lint:fsd
+              pnpm exec vitest run src/app/App.test.ts
+              cat > playwright.nw760.config.ts <<'CONFIG'
           import config from './playwright.config';
           export default { ...config, use: { ...config.use, launchOptions: { executablePath: process.env.NW_CHROMIUM } } };
           CONFIG
-          pnpm exec playwright test --config playwright.nw760.config.ts e2e/world-source-progression.spec.ts \
-            --grep 'a cold reader with a pending source key|a fresh character identity and rewind|deliberate rewind hides'
+              pnpm exec playwright test --config playwright.nw760.config.ts e2e/world-source-progression.spec.ts \
+                --grep 'a cold reader with a pending source key|a fresh character identity and rewind|deliberate rewind hides'
+            )
+          done
       - name: Upload synthetic evidence
         if: always()
         uses: actions/upload-artifact@v7.0.2
