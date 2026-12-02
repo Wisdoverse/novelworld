@@ -73,3 +73,5 @@ It is triggered by deliberately pushing only the temporary
 
 This is synthetic browser evidence, without real Gateway authorization,
 service-backed reader state, production network, or provider traffic.
+
+The hosted artifact includes `browser-manifest.json` with the downloaded Google Chrome for Testing archive SHA-256 and the binary's reported version. Keep hosted observations separate from local Playwright Chromium observations, even when the version strings match.

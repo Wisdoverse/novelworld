@@ -16,11 +16,15 @@ jobs:
   measure:
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    env:
-      NW_SOURCE: ${{ runner.temp }}/nw760-source
-      NW_OUTPUT: ${{ runner.temp }}/nw760-evidence
-      NW_CHROMIUM: ${{ runner.temp }}/nw760-browser/chrome-linux64/chrome
     steps:
+      - name: Set experiment paths
+        run: |
+          {
+            printf 'NW_SOURCE=%s/nw760-source\n' "$RUNNER_TEMP"
+            printf 'NW_FRONTEND=%s/nw760-source/frontend\n' "$RUNNER_TEMP"
+            printf 'NW_OUTPUT=%s/nw760-evidence\n' "$RUNNER_TEMP"
+            printf 'NW_CHROMIUM=%s/nw760-browser/chrome-linux64/chrome\n' "$RUNNER_TEMP"
+          } >> "$GITHUB_ENV"
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
@@ -46,10 +50,13 @@ jobs:
           curl --fail --location --retry 3 --output "$RUNNER_TEMP/nw760-chromium.zip" \
             "https://storage.googleapis.com/chrome-for-testing-public/$version/linux64/chrome-linux64.zip"
           unzip -q "$RUNNER_TEMP/nw760-chromium.zip" -d "$RUNNER_TEMP/nw760-browser"
-          "$NW_CHROMIUM" --version | grep -F "$version"
+          actual_version=$("$NW_CHROMIUM" --version)
+          printf '%s\n' "$actual_version" | grep -F "$version"
+          archive_sha256=$(sha256sum "$RUNNER_TEMP/nw760-chromium.zip" | cut -d ' ' -f1)
+          mkdir -p "$NW_OUTPUT"
+          python3 -c 'import json, sys; print(json.dumps({"distribution": "Google Chrome for Testing", "version": sys.argv[1], "archive_sha256": sys.argv[2]}))' \
+            "$actual_version" "$archive_sha256" > "$NW_OUTPUT/browser-manifest.json"
       - name: Measure registered cold paths
-        env:
-          NW_FRONTEND: ${{ runner.temp }}/nw760-source/frontend
         run: |
           test "$(git -C "$NW_SOURCE" rev-parse HEAD)" = 9ef74fbabfab7221cec908ac2655cb87fc6ec99e
           node tools/capacity/reader-first-paragraph/measure.cjs registered
@@ -57,8 +64,6 @@ jobs:
             | tee "$NW_OUTPUT/summary.jsonl"
       - name: Verify visibility and auth controls
         if: ${{ always() && steps.build.outcome == 'success' && steps.browser.outcome == 'success' }}
-        env:
-          NW_FRONTEND: ${{ runner.temp }}/nw760-source/frontend
         run: |
           node tools/capacity/reader-first-paragraph/measure.cjs controls | tee "$NW_OUTPUT/controls.jsonl"
       - name: Verify existing reader fences
