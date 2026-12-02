@@ -1,5 +1,5 @@
 import { translate as t, useLocale } from '@/shared/lib/i18n';
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ComponentType } from 'react';
 import { BrowserRouter, HashRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from 'sonner';
@@ -17,7 +17,6 @@ import { LanguageSwitcher } from '@/shared/ui/LanguageSwitcher';
 const HomePage = lazy(() => import('@/pages/home'));
 const LoginPage = lazy(() => import('@/pages/login'));
 const ShelfPage = lazy(() => import('@/pages/shelf'));
-const ReaderPage = lazy(() => import('@/pages/reader'));
 const CharactersPage = lazy(() => import('@/pages/characters'));
 const SetupPage = lazy(() => import('@/pages/setup'));
 const SettingsPage = lazy(() => import('@/pages/settings'));
@@ -36,6 +35,32 @@ function AppLoadingScreen() {
       </div>
     </main>
   );
+}
+
+let resolvedReaderPage: ComponentType | undefined;
+
+function AuthorizedReaderPage() {
+  const [load, setLoad] = useState<{ page: ComponentType } | { error: unknown } | null>(
+    () => resolvedReaderPage ? { page: resolvedReaderPage } : null,
+  );
+
+  useEffect(() => {
+    if (load !== null) return;
+    let active = true;
+    void import('@/pages/reader').then(({ default: page }) => {
+      if (!active) return;
+      resolvedReaderPage = page;
+      setLoad({ page });
+    }, error => {
+      if (active) setLoad({ error });
+    });
+    return () => { active = false; };
+  }, [load]);
+
+  if (load === null) return <AppLoadingScreen />;
+  if ('error' in load) throw load.error;
+  const ReaderPage = load.page;
+  return <ReaderPage />;
 }
 
 export function resetPrivateClientStateForPrincipalChange(
@@ -151,8 +176,8 @@ function AppRouteContent() {
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<LoginPage initialRegister />} />
       <Route path="/shelf" element={user ? <ShelfPage /> : <Navigate to="/login" replace />} />
-      <Route path="/reader/:novelId/:chapterNum" element={user ? <ReaderPage /> : <Navigate to="/login" replace />} />
-      <Route path="/reader/:novelId" element={user ? <ReaderPage /> : <Navigate to="/login" replace />} />
+      <Route path="/reader/:novelId/:chapterNum" element={user ? <AuthorizedReaderPage key={user.id} /> : <Navigate to="/login" replace />} />
+      <Route path="/reader/:novelId" element={user ? <AuthorizedReaderPage key={user.id} /> : <Navigate to="/login" replace />} />
       <Route path="/characters/:novelId" element={user ? <CharactersPage /> : <Navigate to="/login" replace />} />
       <Route path="/settings" element={user ? <SettingsPage /> : <Navigate to="/login" replace />} />
       <Route path="*" element={<Navigate to="/" replace />} />
