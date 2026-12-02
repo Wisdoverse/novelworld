@@ -51,7 +51,8 @@ function loadBuild(dir) {
   const entry = Object.keys(manifest).find(key => manifest[key].isEntry);
   const reader = Object.keys(manifest).find(key => key.includes('pages/reader') && manifest[key].isDynamicEntry);
   const login = Object.keys(manifest).find(key => key.includes('pages/login') && manifest[key].isDynamicEntry);
-  assert(entry && reader && login, Object.keys(manifest));
+  const home = Object.keys(manifest).find(key => key.includes('pages/home') && manifest[key].isDynamicEntry);
+  assert(entry && reader && login && home, Object.keys(manifest));
   function assets(key, result = new Set()) {
     const chunk = manifest[key];
     if (result.has('/' + chunk.file)) return result;
@@ -64,7 +65,11 @@ function loadBuild(dir) {
   const readerAssets = [...assets(reader)].filter(asset => !shared.has(asset));
   const loginAssets = assets(login);
   const privateReaderAssets = readerAssets.filter(asset => !loginAssets.has(asset));
-  assert(privateReaderAssets.includes('/' + manifest[reader].file), 'reader entry must be private');
+  const homeAssets = assets(home);
+  const unrelatedReaderAssets = readerAssets.filter(asset => !homeAssets.has(asset));
+  for (const group of [privateReaderAssets, unrelatedReaderAssets]) {
+    assert(group.includes('/' + manifest[reader].file), 'reader entry must be private');
+  }
   const files = new Map();
   for (const dirent of fs.readdirSync(dist, { recursive: true, withFileTypes: true })) {
     if (!dirent.isFile()) continue;
@@ -77,7 +82,7 @@ function loadBuild(dir) {
     const zipped = ['.js', '.css', '.html'].includes(extension);
     files.set(rel, { type, raw, encoded: zipped ? gzipSync(raw, { level: 6 }) : raw, zipped });
   }
-  return { entry, reader, readerAssets, privateReaderAssets, files,
+  return { entry, reader, readerAssets, privateReaderAssets, unrelatedReaderAssets, files,
     git: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim(),
     lock_sha256: fingerprint(dir, 'pnpm-lock.yaml'),
     fixtures: Object.fromEntries([...fixtureSources].map(([key]) => [key, fingerprint(dir, 'e2e/' + key + '.ts')])),
@@ -264,7 +269,7 @@ async function main() {
   fs.writeFileSync(path.join(output, mode + '-metadata.json'), JSON.stringify(metadata, null, 2) + '\n');
   let serial = 0;
   async function visit({ route, block, warmup, variant }, control) {
-    const { readerAssets, privateReaderAssets } = builds[variant];
+    const { readerAssets, privateReaderAssets, unrelatedReaderAssets } = builds[variant];
     const plan = control === 'unrelated' ? { pathname: '/' } : plans[route];
     const id = 'nav-' + ++serial;
     const state = { variant, progress: 2, authenticated: false, unauthorizedData: [], wrongFixture: control === 'wrong' };
@@ -337,7 +342,7 @@ async function main() {
         await page.locator('main h1').first().waitFor({ timeout: 30000 });
         assert.equal(new URL(page.url()).pathname, '/');
         assert.equal(authResponse?.status(), 200);
-        assert(!recorded.some(request => privateReaderAssets.includes(new URL(request.url()).pathname)));
+        assert(!recorded.some(request => unrelatedReaderAssets.includes(new URL(request.url()).pathname)));
         assert(!recorded.some(request => /^\/api\/(novels|progress|narrative)\//.test(new URL(request.url()).pathname)));
         assert.equal(await page.locator('.reader-content p').count(), 0);
         assert.equal(await page.evaluate(() => performance.getEntriesByName('nw760:import-start').length), 0);
