@@ -281,6 +281,23 @@ unchanged: its `CREATE TABLE IF NOT EXISTS` never reinstalls the template check.
   `init.sql` and gets the new checks from 0039. A new desktop database gets them
   from `init.sql`.
 
+## World-turn journal index migration 0040
+
+The managed migration adds a partial B-tree for completed turns keyed by reader,
+novel, and descending turn number. Narrative readiness requires the exact valid
+index. Existing Desktop databases apply 0040 from the embedded migration list.
+New databases create the index through `init.sql` before replaying the migration.
+
+The build allows reads and holds a lock that blocks writes. The migration has a
+five-second lock timeout and a 30-second statement timeout. If either expires,
+the transaction rolls back. Retry the managed migration during a quiet write
+window and verify Narrative readiness after it completes. Replay rejects a
+same-named index with the wrong definition or invalid catalog state.
+
+The existing completion-time index and active-turn uniqueness remain in place.
+Previous binaries can run with the additional index. Application rollback keeps
+it in PostgreSQL.
+
 ---
 
 ## Jenkins 服务端部署（可选）
@@ -527,6 +544,12 @@ Diagnostic 模式生效时，`restore` 在获得发布锁之前退出，不进�
 `upgrade` 写入标记后，只有 `sync` 成功返回才开始迁移。如果中断发生在标记 rename
 之后、`sync` 返回之前，标记可能已经在当前发布状态目录中可见；此时迁移尚未开始，但
 `restore` 检查时看到该标记，仍走“标记存在”的分支。
+
+发布脚本在 checkout 前后都要求 `git status` 执行成功且输出为空。提升后，脚本先
+同步 current、previous（如存在）及 candidate 的删除，再移除标记并再次同步。
+第一次同步失败时保留标记。最后一次同步失败时命令仍报错，此时提升后的 manifest
+已经成功同步，标记已从当前目录移除。主机崩溃重启后按实际状态运行 `restore`：
+若原标记重新出现，恢复其确切目标；若标记不存在，恢复已提升的 current。
 
 `upgrade` 依次检查参数和 candidate 文件、获得发布锁、检查标记守卫，然后才验证
 `current.env` 和 candidate manifest。`rollback` 依次检查 SHA 参数、获得发布锁、验证
