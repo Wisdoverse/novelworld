@@ -537,6 +537,9 @@ Diagnostic 模式生效时，`restore` 在获得发布锁之前退出，不进�
   和 `/ready` 检查后才提升。存在 current 且标记中的 release 尚未成为 current 时，
   恢复把该 current 保存为 previous；标记中的 release 已经是 current 时，恢复保留
   现有的 previous；没有 current 时（中断的初次采用），提升不创建 previous。
+- 隔离 qualification 项目中，标记存在且没有 current 时，`restore` 先停止所选
+  Compose 项目的七个托管应用，再同步标记，两步都成功后才启动 PostgreSQL 并重放迁移。
+  任一步失败会保留标记以供重试。外部写入者仍由运维人员负责停止。
 
 `upgrade` 写入标记后，只有 `sync` 成功返回才开始迁移。如果中断发生在标记 rename
 之后、`sync` 返回之前，标记可能已经在当前发布状态目录中可见；此时迁移尚未开始，但
