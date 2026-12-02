@@ -47,7 +47,7 @@ def eligible_times(samples, provider):
                 and sample["replayed"] is False
                 and all(type(value) in (float, int) and math.isfinite(value)
                         for value in (first, commit))
-                and 1 <= first <= commit):
+                and 0 < first <= commit):
             successes.append(first)
         elif (sample["http_status"] == 503 and sample["transport_outcome"] == "http_error"
               and first is None and commit is None and sample["replayed"] is None):
@@ -64,12 +64,19 @@ def eligible_times(samples, provider):
 def summarize(study):
     measured = [batch for batch in study["batches"] if batch["index"] >= 0 and batch["passed"]]
     seconds = [value for batch in measured for value in batch["first_content_seconds"]]
+    hold_seconds = HOLD_MS / 1000
+    sub_hold_samples = sum(value < hold_seconds for value in seconds)
+    hold_observed = sub_hold_samples == 0 if seconds else None
+    pooled_p95 = capacity.nearest_rank(seconds) if seconds else None
     return {
         "complete_batches": len(measured),
         "eligible_samples": len(seconds),
-        "pooled_p95_seconds": capacity.nearest_rank(seconds) if seconds else None,
+        "minimum_first_content_seconds": min(seconds) if seconds else None,
+        "sub_hold_samples": sub_hold_samples,
+        "hold_observed": hold_observed,
+        "pooled_p95_seconds": pooled_p95,
         "batch_p95_seconds": [capacity.nearest_rank(batch["first_content_seconds"]) for batch in measured],
-        "target_possible_at_pooled_p95": .75 * capacity.nearest_rank(seconds) >= 1 if seconds else None,
+        "target_possible_at_pooled_p95": .75 * pooled_p95 >= hold_seconds if hold_observed else None,
     }
 
 
@@ -81,8 +88,21 @@ def self_test():
     provider = dict(calls={"stream": 8}, peak={"stream": 8}, active={"stream": 0},
                     delays_ms={"stream": 1000})
     assert eligible_times([sample] * 8 + [overload], provider) == [1.1] * 8
+    below_hold = eligible_times(
+        [dict(sample, first_content_seconds=0.9)] + [sample] * 7 + [overload], provider,
+    )
+    assert below_hold == [0.9] + [1.1] * 7
+    disproved = summarize({"batches": [
+        {"index": 0, "passed": True, "first_content_seconds": below_hold},
+    ]})
+    assert disproved["eligible_samples"] == 8
+    assert disproved["minimum_first_content_seconds"] == 0.9
+    assert disproved["sub_hold_samples"] == 1
+    assert disproved["hold_observed"] is False
+    assert disproved["pooled_p95_seconds"] == 1.1
+    assert disproved["target_possible_at_pooled_p95"] is None
     for broken in (dict(sample, replayed=True), dict(sample, first_content_seconds=None),
-                   dict(sample, commit_ack_seconds=None)):
+                   dict(sample, first_content_seconds=0), dict(sample, commit_ack_seconds=None)):
         try:
             eligible_times([sample] * 7 + [broken, overload], provider)
         except capacity.ProfileError:
@@ -92,7 +112,8 @@ def self_test():
         {"index": -1, "passed": True, "first_content_seconds": [2] * 8},
         {"index": 0, "passed": True, "first_content_seconds": [1.1] * 8},
         {"index": 1, "passed": False},
-    ]}) == {"complete_batches": 1, "eligible_samples": 8, "pooled_p95_seconds": 1.1,
+    ]}) == {"complete_batches": 1, "eligible_samples": 8, "minimum_first_content_seconds": 1.1,
+            "sub_hold_samples": 0, "hold_observed": True, "pooled_p95_seconds": 1.1,
             "batch_p95_seconds": [1.1], "target_possible_at_pooled_p95": False}
     print("Grounded chat eligibility and partial cohort self-check passed.")
 
