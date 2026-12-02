@@ -42,7 +42,7 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
         lifecycle = LIFECYCLE.Lifecycle.__new__(LIFECYCLE.Lifecycle)
         lifecycle.project = "nwq-abcdef1234"
         lifecycle.containers = set(containers)
-        lifecycle.image_refs = set()
+        lifecycle.image_refs = {}
         lifecycle.source_images = {}
         lifecycle.network_created = network
         lifecycle.subnet = None
@@ -130,66 +130,117 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
         lifecycle.docker.assert_any_call("network", "rm", lifecycle.project, check=False)
         self.assertFalse(any(call.args[:2] == ("volume", "rm") for call in lifecycle.docker.call_args_list))
 
-    def test_image_cleanup_continues_after_timeout_and_skips_missing_image(self):
+    def image_cleanup(self, refs, present, *, timeout=None, apply_timeout=False, final_timeout=False):
         lifecycle = self.lifecycle((), network=False)
-        lifecycle.image_refs = {
-            "registry/nwq-abcdef1234/service-a:fixture",
-            "registry/nwq-abcdef1234/service-a@sha256:" + "a" * 64,
-            "registry/nwq-abcdef1234/service-b:fixture",
-        }
-        ordered = sorted(lifecycle.image_refs)
-        missing = ordered[1]
-        timed_out = ordered[0]
-        calls = []
+        lifecycle.image_refs = refs
+        present = dict(present)
 
-        def docker(*args, **kwargs):
-            calls.append(args)
-            if args[:2] == ("image", "ls"):
-                return SimpleNamespace(
-                    returncode=0,
-                    stdout=(" ".join(reference for reference in ordered if reference != missing) + "\n").encode(),
-                )
-            if args[:3] == ("image", "rm", timed_out):
-                raise subprocess.TimeoutExpired(["docker", *args], 1)
-            return SimpleNamespace(returncode=0, stdout=b"")
+        def docker(*args, **_):
+            if args[:2] == ("image", "inspect"):
+                ref = args[-1]
+                if ref not in present:
+                    return SimpleNamespace(returncode=1, stdout=b"")
+                image_id = present[ref]
+                tags = [key for key, value in present.items() if value == image_id and "@" not in key]
+                digests = [key for key, value in present.items() if value == image_id and "@" in key]
+                return SimpleNamespace(returncode=0, stdout=json.dumps(
+                    {"Id": image_id, "RepoTags": tags, "RepoDigests": digests}).encode())
+            if args[:2] == ("image", "rm"):
+                ref = args[-1]
+                if ref != timeout or apply_timeout:
+                    present.pop(ref)
+                    if "@" not in ref:
+                        repository = ref.rsplit(":", 1)[0]
+                        if not any(key.startswith(repository + ":") for key in present):
+                            for digest in list(present):
+                                if digest.startswith(repository + "@"):
+                                    present.pop(digest)
+                if ref == timeout:
+                    raise subprocess.TimeoutExpired(["docker", *args], 10)
+                return SimpleNamespace(returncode=0, stdout=b"")
+            self.assertEqual(args[:2], ("image", "ls"))
+            if final_timeout:
+                raise subprocess.TimeoutExpired(["docker", *args], 10)
+            return SimpleNamespace(returncode=0, stdout="\n".join(present).encode())
 
-        lifecycle.docker = docker
-        temporary = Path(lifecycle.temporary.name)
-        with self.assertRaises(LIFECYCLE.Failure):
+        lifecycle.docker = mock.Mock(side_effect=docker)
+        return lifecycle, present
+
+    def test_image_cleanup_checks_remaining_refs_and_verifies_applied_timeout(self):
+        tag = "registry/nwq-abcdef1234/service-a:fixture"
+        digest = tag.rsplit(":", 1)[0] + "@sha256:" + "a" * 64
+        absent = "registry/nwq-abcdef1234/service-b:fixture"
+        other_tag = "registry/nwq-abcdef1234/service-c:fixture"
+        source = "source/service:release"
+        refs = {tag: "shared-id", digest: "shared-id", absent: "missing-id", other_tag: "other-id"}
+        for applied in (False, True):
+            with self.subTest(applied=applied):
+                lifecycle, present = self.image_cleanup(
+                    refs, {tag: "shared-id", digest: "shared-id", source: "shared-id", other_tag: "other-id"},
+                    timeout=tag, apply_timeout=applied)
+                if applied:
+                    lifecycle.cleanup()
+                    self.assertEqual(present, {source: "shared-id"})
+                else:
+                    with self.assertRaisesRegex(LIFECYCLE.Failure, "isolated_cleanup_failed"):
+                        lifecycle.cleanup()
+                    self.assertEqual(present, {tag: "shared-id", digest: "shared-id", source: "shared-id"})
+                calls = lifecycle.docker.call_args_list
+                self.assertEqual(sum(call.args[:2] == ("image", "ls") for call in calls), 1)
+                self.assertEqual([call.args[-1] for call in calls if call.args[:2] == ("image", "rm")],
+                                 [tag, other_tag])
+                self.assertFalse(lifecycle.files.exists())
+
+    def test_image_cleanup_preserves_retarget_unknown_identity_and_shared_digest(self):
+        retargeted = "registry/nwq-abcdef1234/a:fixture"
+        unknown = "registry/nwq-abcdef1234/b:fixture"
+        residual = "registry/nwq-abcdef1234/c@sha256:" + "a" * 64
+        same_repo_alias = "registry/nwq-abcdef1234/c:someone-elses-tag"
+        original = {retargeted: "retargeted-id", unknown: "unknown-id",
+                    residual: "original-id", same_repo_alias: "original-id"}
+        lifecycle, present = self.image_cleanup(
+            {retargeted: "original-id", unknown: None, residual: "original-id"}, original)
+        with self.assertRaisesRegex(LIFECYCLE.Failure, "isolated_cleanup_failed"):
             lifecycle.cleanup()
+        self.assertEqual(present, original)
+        self.assertFalse(any(call.args[:2] == ("image", "rm") for call in lifecycle.docker.call_args_list))
 
-        self.assertFalse(temporary.exists())
-        self.assertIn(("image", "ls", "--digests", "--format", "{{.Repository}}:{{.Tag}} {{.Repository}}@{{.Digest}}"), calls)
-        self.assertIn(("image", "rm", timed_out), calls)
-        self.assertEqual(sum(call[:2] == ("image", "ls") for call in calls), 3)
-        self.assertNotIn(("image", "rm", missing), calls)
-        self.assertIn(("image", "rm", ordered[2]), calls)
+    def test_prepare_images_refuses_to_retag_a_dangling_source_id(self):
+        lifecycle = self.lifecycle((), network=False)
+        image_id = "sha256:" + "a" * 64
+        lifecycle.docker = mock.Mock(return_value=SimpleNamespace(
+            returncode=0, stdout=json.dumps({"Id": image_id, "RepoTags": [], "RepoDigests": []}).encode()))
+        with self.assertRaisesRegex(LIFECYCLE.Failure, "source_image_reference_missing"):
+            lifecycle.prepare_images(dict.fromkeys(LIFECYCLE.SERVICES, image_id))
+        self.assertEqual(lifecycle.docker.call_count, 3)
+        self.assertFalse(lifecycle.containers)
+        self.assertFalse(lifecycle.image_refs)
 
-    def test_image_list_failure_continues_cleanup_and_fixes_failure(self):
-        lifecycle = self.lifecycle(("owned",), network=True)
-        lifecycle.image_refs = {
-            "registry/nwq-abcdef1234/service-a:fixture",
-            "registry/nwq-abcdef1234/service-b:fixture",
-        }
-        calls = []
-
-        def docker(*args, **kwargs):
-            calls.append(args)
-            if args[:2] == ("image", "ls"):
-                raise subprocess.TimeoutExpired(["docker", *args], 1)
-            if args[:3] == ("network", "ls", "--filter"):
-                return SimpleNamespace(returncode=0, stdout=(lifecycle.project + "\n").encode())
-            return SimpleNamespace(returncode=0, stdout=b"")
-
-        lifecycle.docker = docker
-        temporary = Path(lifecycle.temporary.name)
-        with self.assertRaises(LIFECYCLE.Failure):
+    def test_image_cleanup_preserves_source_id_without_other_references(self):
+        tag = "registry/nwq-abcdef1234/a:fixture"
+        lifecycle, present = self.image_cleanup({tag: "original-id"}, {tag: "original-id"})
+        lifecycle.source_images = {"original/source:release": "original-id"}
+        with self.assertRaisesRegex(LIFECYCLE.Failure, "isolated_cleanup_failed"):
             lifecycle.cleanup()
+        self.assertEqual(present, {tag: "original-id"})
+        self.assertFalse(any(call.args[:2] == ("image", "rm") for call in lifecycle.docker.call_args_list))
 
-        self.assertFalse(temporary.exists())
-        self.assertIn(("rm", "--force", "--volumes", "owned"), calls)
-        self.assertIn(("network", "rm", lifecycle.project), calls)
-        self.assertEqual(sum(call[:2] == ("image", "ls") for call in calls), 2)
+    def test_image_cleanup_preserves_unrecorded_digest_after_ambiguous_push(self):
+        tag = "registry/nwq-abcdef1234/a:fixture"
+        digest = tag.rsplit(":", 1)[0] + "@sha256:" + "a" * 64
+        original = {tag: "id", digest: "id"}
+        lifecycle, present = self.image_cleanup({tag: "id"}, original)
+        with self.assertRaisesRegex(LIFECYCLE.Failure, "isolated_cleanup_failed"):
+            lifecycle.cleanup()
+        self.assertEqual(present, original)
+
+    def test_image_cleanup_fails_when_final_inventory_is_unavailable(self):
+        tag = "registry/nwq-abcdef1234/a:fixture"
+        lifecycle, present = self.image_cleanup({tag: "id"}, {tag: "id"}, final_timeout=True)
+        with self.assertRaisesRegex(LIFECYCLE.Failure, "isolated_cleanup_failed"):
+            lifecycle.cleanup()
+        self.assertFalse(present)
+        self.assertFalse(lifecycle.files.exists())
 
     def test_help_is_cli_only_and_does_not_invoke_docker(self):
         with mock.patch.object(LIFECYCLE, "command") as command, mock.patch.object(

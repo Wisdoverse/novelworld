@@ -2,8 +2,8 @@ import { beforeEach as beforeLocaleTest } from 'vitest';
 import { setLocale } from '@/shared/lib/i18n';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAuthStore } from '@/features/auth';
 import { useChatStore } from '@/features/character-chat';
@@ -20,6 +20,18 @@ import { runtimeConfigKeys } from '@/entities/runtime-config';
 // graph (covered by ShelfPage.test.tsx). Keeping this boundary local avoids
 // transform contention making session restoration look permanently pending.
 vi.mock('@/pages/shelf', () => ({ default: () => '我的书架' }));
+const readerImport = vi.hoisted(() => {
+  type ReaderModule = { default: () => string };
+  let resolve!: (module: ReaderModule) => void;
+  const promise = new Promise<ReaderModule>(complete => { resolve = complete; });
+  return { promise, resolve };
+});
+const requestReaderImport = vi.hoisted(() => vi.fn());
+vi.mock('@/pages/reader', () => {
+  requestReaderImport();
+  return readerImport.promise;
+});
+
 
 function renderAppRoutes(initialEntries = ['/']) {
   return render(React.createElement(
@@ -259,6 +271,51 @@ describe('setup status', () => {
     expect(meAttempts).toBe(2);
     request.mockRestore();
   }, 15_000);
+});
+
+it('only mounts a pending reader for the current route and principal', async () => {
+  const request = vi.spyOn(apiClient, 'get').mockImplementation(async (url) => {
+    if (url === '/setup/status') {
+      return { data: { contract: 4, configured: true, admin_configured: true, llm_configured: false } };
+    }
+    if (url === '/auth/me') {
+      return { data: { id: 'principal-a', email: 'reader@example.com', role: 'user' } };
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  localStorage.setItem('auth_token', 'stored-token');
+  let navigate: ReturnType<typeof useNavigate>;
+  function RoutedApp() {
+    navigate = useNavigate();
+    return React.createElement(AppRoutes);
+  }
+  render(React.createElement(QueryClientProvider, { client: new QueryClient() },
+    React.createElement(MemoryRouter, { initialEntries: ['/shelf'] }, React.createElement(RoutedApp)),
+  ));
+  expect(await screen.findByText('我的书架')).toBeTruthy();
+  expect(requestReaderImport).not.toHaveBeenCalled();
+
+  await act(async () => navigate('/reader/novel-a/3'));
+  await waitFor(() => expect(requestReaderImport).toHaveBeenCalledOnce());
+  expect(screen.queryByText('reader for principal-a')).toBeNull();
+
+  await act(async () => {
+    navigate('/shelf');
+    useAuthStore.setState({ user: null, authStatus: 'anonymous' });
+    localStorage.removeItem('auth_token');
+  });
+  await act(async () => readerImport.resolve({
+    default: () => `reader for ${useAuthStore.getState().user?.id}`,
+  }));
+  expect(screen.queryByText(/^reader for /)).toBeNull();
+
+  await act(async () => {
+    const user = { id: 'principal-b', email: 'second@example.com', role: 'user' as const };
+    useAuthStore.setState({ user, authStatus: 'authenticated' });
+    navigate('/reader/novel-b');
+  });
+  expect(await screen.findByText('reader for principal-b')).toBeTruthy();
+  request.mockRestore();
 });
 
 // Retain Chinese journey assertions; English defaults have separate coverage.
