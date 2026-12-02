@@ -201,6 +201,18 @@ provably fire (promtool unit tests), every target scrapes, the
 instance-down alert fires and resolves against a live service stop/start,
 and Grafana serves the dashboard.
 
+### Gateway request accounting
+
+`http_requests_in_flight` counts active Gateway metrics middleware calls. It
+rises when the middleware starts and falls when the response returns or the
+call is dropped. A future dropped before polling never enters the middleware.
+
+`http_requests_total` and the sample count of
+`http_request_duration_seconds` advance when the middleware returns a response,
+including error responses. Cancellation before that point contributes to
+neither metric. The accounting ends at response return, even if a response
+body is still streaming.
+
 ### Optional operator notifications
 
 Add [`docker-compose.alerting.yml`](../docker-compose.alerting.yml) after the base
@@ -471,6 +483,34 @@ requirement genuinely changes. Compare reports only on comparable recorded
 hardware; a faster machine is not evidence that a slower deployment meets the
 same contract.
 
+### Branch event selection measurement
+
+The Narrative selector considers all scoped choices before keeping the four
+latest events witnessed by the requested character at the current chapter.
+The events are returned in ascending chapter, choice ID, and event ordinal
+order. A row limit before the witness and chapter filters would lose older
+witnesses. V3 and V4 still read and validate the full choice history. V4 also
+compares the durable choices with the projection and hashes the full world state.
+
+The [#755 comparison](https://github.com/Wisdoverse/novelworld/issues/755)
+at `1329d1bc` used 24 choices with two events each and a bounded dense
+fixture of 1,536 choices with 16 events each. The current transition validators
+accepted each record. The dense fixture measures selector work within those
+bounds. Aggregate writer replay and typical history sizes require separate
+evidence.
+
+| Fixture | Median thread CPU, current / bounded prototype | Selector bytes requested from allocator, current / prototype |
+| --- | ---: | ---: |
+| Sparse | 2.287 / 2.048 µs | 532 / 532 bytes |
+| Dense | 1,000.738 / 1,318.610 µs | 4,221,416 / 872 bytes |
+
+The prototype retained at most four candidate events and produced the same V3 and V4
+branch-only responses and Agent-visible prompt. Its dense CPU cost increased
+32%, so the production selector stays in place. Wall times varied under host
+contention. The timed blocks covered selection and V4 serialization, with full
+response byte consumption. Choice row fetching, validation, world-state
+fingerprinting, and HTTP latency were outside the timed blocks.
+
 ### Run locally
 
 From an empty test topology:
@@ -489,6 +529,53 @@ python3 tools/capacity/run.py \
 The runner uses only the Python standard library. `python3
 tools/capacity/run.py --self-test` verifies policy validation and nearest-rank
 calculation without starting services.
+
+### World-turn journal SQL measurement
+
+Migration 0040 gives both completed-journal reads an index ordered by descending
+turn number within the reader and novel. They still return the selected recent
+turns in ascending turn order. The character-context transaction still reads the
+complete scoped choice history. Narrative serializes completed turns on the
+world-state row and advances its turn number in the same transaction. The
+journal SQL leaves ties unspecified if a manual write duplicates a completed
+turn number within a reader and novel.
+
+The [#750 synthetic comparison](https://github.com/Wisdoverse/novelworld/issues/750)
+used PostgreSQL 18.6, the schema through 0039 at `fab2be11`, a 10,000-turn
+target timeline, and two adjacent 1,000-turn reader or novel scopes. Completion
+timestamps were out of turn order. Both production statements returned matching
+complete rows for the four- and 100-turn limits, including pending, saved, and
+skipped projection states. The table shows executed relation scan rows and
+shared buffer hits for the target scope after six warm-up executions per
+statement and limit. Shared buffer reads were zero.
+
+| Limit | Baseline scan rows | With 0040 | Baseline buffer hits | With 0040 |
+| --- | ---: | ---: | ---: | ---: |
+| 4 turns | 10,000 | 4 | 333 | 3 |
+| 100 turns | 10,000 | 100 | 333 | 6 |
+
+Dropping only the new index restored the baseline scan and buffer counts while
+preserving the returned rows. The new index occupied 720,896 bytes at 12,000
+completed rows. In matched database copies, a single synthetic statement
+inserting 1,000 completed turns generated 816,488 WAL bytes without the index
+and 975,953 with it. This is a write-cost sample for that fixture and checkpoint
+state.
+
+In the default PostgreSQL planner mode, median Unix-socket client time for
+four turns improved 26.40× for the direct read and 52.38× for the snapshot
+read. No measured input met the registered 100× elapsed-time criterion.
+[Issue #750](https://github.com/Wisdoverse/novelworld/issues/750) records the
+raw samples and protocol.
+
+The SQL profile measures journal access only. The capacity runner above measures
+the separate 100-turn HTTP objective, including application and request work.
+
+The single synthetic HTTP gate at `e7359b94` returned all 128 complete
+100-turn reads at concurrency 16, with an independently recomputed p95
+of 66.495 ms against the 750 ms objective.
+[Issue #750 evidence](https://github.com/Wisdoverse/novelworld/issues/750) ·
+[CI run 46738610153](https://github.com/Wisdoverse/novelworld/actions/runs/46738610153)
+
 ## Deferred to H5
 
 The `novelworld_durable_commit_acknowledgements_total` counter records
