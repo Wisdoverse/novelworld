@@ -558,6 +558,33 @@ The runner uses only the Python standard library. `python3
 tools/capacity/run.py --self-test` verifies policy validation and nearest-rank
 calculation without starting services.
 
+### Image-present Compose startup measurement
+
+Narrative, Agent, and Gateway each have a 15-second health check start period.
+Their existing readiness commands, 15-second normal interval, 5-second
+timeout, and three-failure threshold still apply. Compose dependencies that
+require health wait for a successful readiness check. Roll back the scheduling
+change by removing the three start periods from the Compose file. This
+rollback changes container probe timing and requires no data migration.
+
+The [paired startup study](https://github.com/Wisdoverse/novelworld/issues/761)
+used Docker Engine 29.4.2 and Compose 5.1.3 on one hosted runner. Both arms
+completed all 40 image-present starts with the same nine service-image
+assignments, all 39 migrations through 0039, and four successful loopback
+probes. Nearest-rank readiness p95 fell from 75.509 s to 45.505 s, a 39.74%
+reduction. Each affected service reached its first healthy result about
+10 s earlier. Pulling and building images were outside the timed interval.
+
+Eight isolated Compose controls verified dependency gating, delayed
+readiness, permanently failing and timing-out probes, and the transition
+to unhealthy after three failures following a successful check. Never-ready
+parents kept dependents unstarted in both arms. Immediate failures reached
+unhealthy in about 45.1–45.2 s, and blocking probes in about 60.1–60.2 s
+from container start. The paired measurements precede migration 0040.
+Current-source readiness is checked separately by Production Compose Smoke.
+Docker 24.0 and Compose 2.20 remain the minimum versions. The measured
+speedup applies to the recorded Engine and Compose versions.
+
 ### World-turn journal SQL measurement
 
 Migration 0040 gives both completed-journal reads an index ordered by descending

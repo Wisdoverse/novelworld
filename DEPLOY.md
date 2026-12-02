@@ -88,6 +88,11 @@ docker compose logs -f gateway
 ./infra/ops/health-checks.sh
 ```
 
+Narrative、Agent 和 Gateway 的健康检查有 15 秒启动宽限期。依赖服务仍须等到
+就绪检查成功。若需回退此调度变更，移除 Compose 中这三处 `start_period` 即可，
+无需迁移数据。最低版本仍为 Docker 24.0 和 Compose 2.20。
+启动耗时结果见 [运维手册](./docs/OPERATIONS.md#image-present-compose-startup-measurement)。
+
 默认仅在本机通过 `http://localhost` 访问；非本机访问必须先增加加密传输边界。
 首次访问只需创建唯一的首位管理员。未配置 LLM 时基础服务仍可 ready，
 国内模型 API、Coding/Token Plan 的中国版与国际版在 Settings 中分开选择；
