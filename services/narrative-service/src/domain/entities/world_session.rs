@@ -2220,6 +2220,301 @@ mod tests {
     }
 
     #[test]
+    fn failed_targeted_histories_ignore_proposals_and_replay_frozen_checks() {
+        let guardian = Uuid::from_u128(10);
+        let scout = Uuid::from_u128(11);
+        let mut context = context(guardian);
+        context.characters.push(WorldCharacterRef {
+            id: scout,
+            name: "斥候".into(),
+        });
+        context.locations.push(WorldEntityRef {
+            id: "market".into(),
+            name: "市集".into(),
+        });
+        context.character_goals.push(CharacterGoalRef {
+            id: "watch-road".into(),
+            character_id: scout,
+            description: "监视道路".into(),
+            source_chapters: vec![1],
+        });
+        context.scheduled_events[0].character_ids.push(scout);
+        context.scheduled_events[0].death_character_ids.clear();
+
+        let (mut checkpoint, template) = advanced_state(&context);
+        let mut player = checkpoint.player_entity().unwrap().unwrap();
+        player.inventory = vec!["旧地图".into()];
+        player.discovered_knowledge = vec!["城外小径".into()];
+        player.relationships.insert(
+            guardian,
+            RelationshipState {
+                score: 50,
+                last_change: "既有关系".into(),
+            },
+        );
+        player.faction_standing.insert("guard".into(), 5);
+        checkpoint.state["player_entity"] = serde_json::to_value(&player).unwrap();
+        checkpoint.state["open_world"]["world_time"] = 7.into();
+
+        let kinds = [
+            WorldActionKind::Ally,
+            WorldActionKind::Oppose,
+            WorldActionKind::AdvanceThread,
+            WorldActionKind::ResolveThread,
+        ];
+        // Rotate the four actions through every prefix and independently toggle
+        // target rewards, personal rewards, and world mutations.
+        for rotation in 0..kinds.len() {
+            for mask in 0..8 {
+                let mut world = checkpoint.clone();
+                let mut frozen = Vec::new();
+                for step in 0..kinds.len() {
+                    let kind = kinds[(rotation + step) % kinds.len()];
+                    let case =
+                        format!("{kind:?}, rotation {rotation}, mask {mask:03b}, step {step}");
+                    let relationship =
+                        matches!(kind, WorldActionKind::Ally | WorldActionKind::Oppose);
+                    let status = if kind == WorldActionKind::ResolveThread {
+                        "resolved"
+                    } else {
+                        "open"
+                    };
+                    let delta = if kind == WorldActionKind::Oppose {
+                        -4
+                    } else {
+                        4
+                    };
+                    let action = WorldAction {
+                        kind,
+                        target_id: Some(if relationship {
+                            guardian.to_string()
+                        } else {
+                            "spy".into()
+                        }),
+                        intent: "尝试推进目标".into(),
+                    };
+                    let empty = serde_json::json!({
+                        "schema_version": 1,
+                        "rendered_narrative": "你在城门尝试推进计划。",
+                        "events": [{"summary": "玩家在城门尝试行动", "actor_character_ids": [], "location_id": "gate"}]
+                    });
+                    let mut with_target = empty.clone();
+                    if relationship {
+                        with_target["relationship_changes"] = serde_json::json!([
+                            {"character_id": guardian, "delta": delta, "reason": "建立新关系"}
+                        ]);
+                    } else {
+                        with_target["thread_changes"] = serde_json::json!([
+                            {"thread_id": "spy", "status": status, "description": "已经取得新线索"}
+                        ]);
+                    }
+                    let mut noisy = if mask & 1 != 0 {
+                        with_target.clone()
+                    } else {
+                        empty.clone()
+                    };
+                    if mask & 2 != 0 {
+                        noisy["inventory_additions"] = serde_json::json!(["城门令牌"]);
+                        noisy["inventory_removals"] = serde_json::json!(["旧地图"]);
+                        noisy["knowledge_discoveries"] = serde_json::json!(["内应身份"]);
+                    }
+                    if mask & 4 != 0 {
+                        noisy["location_changes"] = serde_json::json!([
+                            {"location_id": "market", "state": "已封锁", "reason": "行动成功"}
+                        ]);
+                        noisy["player_location_id"] = "market".into();
+                        noisy["faction_changes"] = serde_json::json!([
+                            {"faction_id": "guard", "delta": 5, "reason": "得到信任"}
+                        ]);
+                        noisy["attribute_changes"] = serde_json::json!([
+                            {"attribute_key": "insight", "delta": 1, "reason": "发现线索", "event_index": 0}
+                        ]);
+                        if step == 0 {
+                            noisy["canonical_event_change"] = serde_json::json!({
+                                "event_id": "siege", "status": "delayed", "reason": "说服守军推迟迎战"
+                            });
+                        }
+                    }
+
+                    let session = world.open_world().unwrap().unwrap();
+                    let resolve = |roll| {
+                        resolve_action_check(&template, &player.rules, kind, roll)
+                            .unwrap()
+                            .with_pending_adjudication()
+                            .settle_adjudication(AdjudicationDecision::StandardCheck)
+                            .unwrap()
+                    };
+                    let parse = |raw: &serde_json::Value, check: &ActionCheck| {
+                        parse_world_turn_transition_with_check(
+                            &raw.to_string(),
+                            &action,
+                            &context,
+                            &session,
+                            Some(check),
+                        )
+                    };
+                    let failed = resolve(1);
+                    assert!(!failed.succeeded, "{case}");
+                    let baseline = parse(&empty, &failed)
+                        .unwrap_or_else(|error| panic!("empty proposal rejected: {case}: {error}"));
+                    let normalized = parse(&noisy, &failed)
+                        .unwrap_or_else(|error| panic!("noisy proposal rejected: {case}: {error}"));
+                    assert_eq!(normalized, baseline, "{case}");
+                    assert_eq!(
+                        normalized.rendered_narrative, "你在城门尝试推进计划。",
+                        "{case}"
+                    );
+                    assert_eq!(
+                        normalized.events[0],
+                        TransitionEvent {
+                            summary: "玩家行动检定失败，主要意图未实现".into(),
+                            actor_character_ids: vec![],
+                            location_id: None,
+                        },
+                        "{case}"
+                    );
+                    let expected_actors = if step == 0 || relationship {
+                        vec![guardian, scout]
+                    } else {
+                        vec![if step % 2 == 0 { guardian } else { scout }]
+                    };
+                    let mut actors = Vec::new();
+                    for event in &normalized.events[1..] {
+                        let [actor] = event.actor_character_ids.as_slice() else {
+                            panic!("expected an independent actor: {case}");
+                        };
+                        let source = if step == 0 {
+                            "守军迎战"
+                        } else if *actor == guardian {
+                            "守住城门"
+                        } else {
+                            "监视道路"
+                        };
+                        assert!(event.summary.contains(source), "{case}");
+                        assert_eq!(
+                            event.location_id.as_deref(),
+                            (step == 0).then_some("gate"),
+                            "{case}"
+                        );
+                        actors.push(*actor);
+                    }
+                    actors.sort_unstable();
+                    assert_eq!(actors, expected_actors, "{case}");
+
+                    let id = Uuid::from_u128((step + 1) as u128);
+                    if mask == 0 && step == 0 {
+                        let success = resolve(20);
+                        assert!(success.succeeded, "{case}");
+                        assert_eq!(
+                            parse(&empty, &success).unwrap_err().rejection_category(),
+                            "action_effect",
+                            "{case}"
+                        );
+                        let outcome = parse(&with_target, &success).unwrap();
+                        let mut successful_world = world.clone();
+                        successful_world
+                            .apply_world_turn_with_check(
+                                id,
+                                &action,
+                                &outcome,
+                                &context,
+                                Some(&success),
+                            )
+                            .unwrap();
+                        if relationship {
+                            assert_eq!(
+                                successful_world
+                                    .player_entity()
+                                    .unwrap()
+                                    .unwrap()
+                                    .relationships[&guardian]
+                                    .score,
+                                50 + delta,
+                                "{case}"
+                            );
+                        } else {
+                            assert_eq!(
+                                successful_world.state["threads"]["spy"]["status"], status,
+                                "{case}"
+                            );
+                            assert_eq!(
+                                successful_world.state["threads"]["spy"]["description"],
+                                "已经取得新线索",
+                                "{case}"
+                            );
+                        }
+                    }
+
+                    let mut clean_world = world.clone();
+                    clean_world
+                        .apply_world_turn_with_check(
+                            id,
+                            &action,
+                            &baseline,
+                            &context,
+                            Some(&failed),
+                        )
+                        .unwrap();
+                    world
+                        .apply_world_turn_with_check(
+                            id,
+                            &action,
+                            &normalized,
+                            &context,
+                            Some(&failed),
+                        )
+                        .unwrap();
+                    // The entity's write timestamp is ambient; the complete
+                    // canonical state, including recorded event IDs, must match.
+                    assert_eq!(world.state, clean_world.state, "{case}");
+                    assert_eq!(world.player_entity().unwrap().unwrap(), player, "{case}");
+                    assert_eq!(
+                        world.state["threads"], checkpoint.state["threads"],
+                        "{case}"
+                    );
+                    assert_eq!(
+                        world.state["locations"], checkpoint.state["locations"],
+                        "{case}"
+                    );
+                    let session = world.open_world().unwrap().unwrap();
+                    let turns = (step + 1) as i64;
+                    assert_eq!(
+                        (session.turn_number, session.world_time),
+                        (turns, 7 + turns),
+                        "{case}"
+                    );
+                    let mainline = &session.canonical_events[0];
+                    assert_eq!(mainline.status, CanonicalEventStatus::Occurred, "{case}");
+                    assert_eq!(mainline.advanced_at_world_time, Some(8), "{case}");
+                    assert!(session.dead_character_ids.is_empty(), "{case}");
+
+                    frozen
+                        .push(serde_json::to_string(&(id, &action, &normalized, &failed)).unwrap());
+                    let mut replayed = checkpoint.clone();
+                    for stored in &frozen {
+                        let (id, action, transition, check): (
+                            Uuid,
+                            WorldAction,
+                            WorldTurnTransition,
+                            ActionCheck,
+                        ) = serde_json::from_str(stored).unwrap();
+                        replayed
+                            .apply_world_turn_with_check(
+                                id,
+                                &action,
+                                &transition,
+                                &context,
+                                Some(&check),
+                            )
+                            .unwrap();
+                    }
+                    assert_eq!(replayed.state, world.state, "frozen replay: {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn narrative_sessions_keep_the_previous_serialized_shape() {
         let context = context(Uuid::new_v4());
         let session = WorldSession::from_context(&context).unwrap();
