@@ -175,6 +175,19 @@ chapter, replay from the preceding world checkpoint uses each stored action,
 transition and dice check, if present. To cross a chapter admission during
 replay, use the admitted source at that point or resume from a later checkpoint.
 
+The [failed targeted D20 check property](https://github.com/Wisdoverse/novelworld/issues/762)
+extends the fixed examples from [#457](https://github.com/Wisdoverse/novelworld/pull/457).
+It checks 128 matched prefixes across four rotations of Ally, Oppose,
+Advance Thread, and Resolve Thread and eight proposal masks. The masks
+toggle target effects, inventory and knowledge, and other proposed world
+changes. Each pair compares normalized transitions, complete canonical
+state, and frozen checkpoint replay. The property also checks player state,
+source-backed actors, clocks, and canonical mainline advancement. Four
+successful controls still require and apply the target effect. Restoring
+the unconditional success requirement or dropping inventory normalization
+breaks the property. This is provider-free domain evidence. PostgreSQL
+exactly-once behavior has separate evidence.
+
 Each template's initial attribute scores stay within 8–15 and a fixed point
 budget; readers may redistribute points only within that budget. Checks use
 `floor((score - 10) / 2)` as the modifier. A successful advanced turn may change
