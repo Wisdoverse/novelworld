@@ -491,6 +491,25 @@ client receipt, not rendered text or exact database COMMIT time. They add no
 target or pass verdict. The deterministic provider cannot establish an SLO or
 error budget for a live provider.
 
+### Grounded chat first-content measurement
+
+The [grounded chat study](https://github.com/Wisdoverse/novelworld/issues/763)
+measured the stock Agent path in 25 batches of eight fresh committed streams
+on one hosted Production Compose runner. The client timed the first nonempty
+SSE content delta from the shared release. After excluding one warm-up batch,
+the 200 samples had a nearest-rank p95 of 1.101 s. Batch p95 values ranged from
+1.076 to 1.123 s. Each batch also verified one separate overload rejection,
+eight provider stream calls, and eight completed turns with 16 persisted
+messages. The separate stock capacity gate passed in the
+[same hosted job](https://github.com/Wisdoverse/novelworld/actions/runs/46786588570/job/143142920051).
+
+The synthetic provider holds every fresh stream for 1.000 s before emitting
+content. A 25% reduction from the measured p95 would require 0.826 s, below
+that floor. Even removing all other latency would reduce this p95 by at most
+9.17% with the hold in place. The study retains the current grounding path
+and supplies no before/after prompt comparison. The result applies to this
+fixed-delay fixture and does not establish a live-provider latency bound.
+
 ### Decision rule
 
 A passing report keeps the current architecture. It does not justify a durable
@@ -630,6 +649,25 @@ The single synthetic HTTP gate at `e7359b94` returned all 128 complete
 of 66.495 ms against the 750 ms objective.
 [Issue #750 evidence](https://github.com/Wisdoverse/novelworld/issues/750) ·
 [CI run 46738610153](https://github.com/Wisdoverse/novelworld/actions/runs/46738610153)
+
+### Cold reader deep links
+
+After authentication, a reader deep link loads its route module and mounts the
+reader as soon as the import resolves. An isolated Chromium comparison used
+the production frontend build, synthetic API responses, fresh browser contexts
+and 100 scored navigations per route and build. The p95 from navigation to the
+first visible authorized paragraph fell from 503.0 to 225.7 ms for an explicit
+chapter and from 493.8 to 250.7 ms for a saved chapter. The explicit route
+exceeded its 30% reduction target in all ten blocks.
+
+Some requests on explicit links moved past the first visible paragraph. In a
+separate 42-visit check with a one-second quiet window, each build issued the
+same requests and finished with the same simulated progress. Explicit links
+wrote chapter 3 once, while neutral links read chapter 2 without a write.
+The two generated-chapter controls showed generated text first and at
+settlement. Live Gateway authorization and database latency require a separate
+service-backed measurement.
+[Reader timing and settled traces](https://github.com/Wisdoverse/novelworld/issues/760)
 
 ## Deferred to H5
 
