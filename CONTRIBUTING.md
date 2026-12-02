@@ -258,7 +258,7 @@ It tests retries, timeout handling, restart deduplication and resolved notificat
 It removes only its project resources and makes no real receiver or provider call.
 It does not qualify operator receipt, paging or journey SLOs.
 
-Run the durable authority models with Python 3, Java and curl:
+Run the bounded protocol models with Python 3, Java and curl:
 
 ```bash
 python3 tools/model-check/check.py
@@ -267,9 +267,11 @@ python3 tools/model-check/check.py
 The checker verifies the pinned TLC jar before use. For offline use, pass the
 path to a local copy of the same jar. Backend CI runs this command.
 It checks one world with two request keys and two attempts per key, one import
-with its three-claim limit, and one summary window with up to three claims.
-Each model explores retries, lease changes and lost acknowledgements. The check
-requires traces for recovery and for deliberate changes that break an invariant.
+with its three-claim limit, one summary window with up to three claims, and
+[account erasure across restore](./docs/BACKUP_RESTORE.md#bounded-account-visibility-check)
+with two accounts and up to two attempts. The check exhausts each bounded model
+and requires named traces for reachable scenarios and deliberate changes that
+break an invariant.
 The world model includes a change in protagonist visibility between two
 projection attempts. A lost acknowledgement and a reader rewind can leave one
 stored fact on a turn whose projection ends as `skipped`.
