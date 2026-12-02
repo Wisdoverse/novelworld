@@ -424,6 +424,34 @@ requirement genuinely changes. Compare reports only on comparable recorded
 hardware; a faster machine is not evidence that a slower deployment meets the
 same contract.
 
+### Branch event selection measurement
+
+The Narrative selector considers all scoped choices before keeping the four
+latest events witnessed by the requested character at the current chapter.
+The events are returned in ascending chapter, choice ID, and event ordinal
+order. A row limit before the witness and chapter filters would lose older
+witnesses. V3 and V4 still read and validate the full choice history. V4 also
+compares the durable choices with the projection and hashes the full world state.
+
+The [#755 comparison](https://github.com/Wisdoverse/novelworld/issues/755)
+at `1329d1bc` used 24 choices with two events each and a bounded dense
+fixture of 1,536 choices with 16 events each. The current transition validators
+accepted each record. The dense fixture measures selector work within those
+bounds. Aggregate writer replay and typical history sizes require separate
+evidence.
+
+| Fixture | Median thread CPU, current / bounded prototype | Selector bytes requested from allocator, current / prototype |
+| --- | ---: | ---: |
+| Sparse | 2.287 / 2.048 µs | 532 / 532 bytes |
+| Dense | 1,000.738 / 1,318.610 µs | 4,221,416 / 872 bytes |
+
+The prototype retained at most four candidate events and produced the same V3 and V4
+branch-only responses and Agent-visible prompt. Its dense CPU cost increased
+32%, so the production selector stays in place. Wall times varied under host
+contention. The timed blocks covered selection and V4 serialization, with full
+response byte consumption. Choice row fetching, validation, world-state
+fingerprinting, and HTTP latency were outside the timed blocks.
+
 ### Run locally
 
 From an empty test topology:
