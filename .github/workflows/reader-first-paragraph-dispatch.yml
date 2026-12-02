@@ -49,10 +49,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nw760-browser"
           curl --fail --location --retry 3 --output "$RUNNER_TEMP/nw760-chromium.zip" \
             "https://storage.googleapis.com/chrome-for-testing-public/$version/linux64/chrome-linux64.zip"
+          archive_sha256=$(sha256sum "$RUNNER_TEMP/nw760-chromium.zip" | cut -d ' ' -f1)
+          test "$archive_sha256" = 43fd31766c7533a02dda2ded5ad50c2f861cd5400be7509c0abad71129f79d79
           unzip -q "$RUNNER_TEMP/nw760-chromium.zip" -d "$RUNNER_TEMP/nw760-browser"
           actual_version=$("$NW_CHROMIUM" --version)
           printf '%s\n' "$actual_version" | grep -F "$version"
-          archive_sha256=$(sha256sum "$RUNNER_TEMP/nw760-chromium.zip" | cut -d ' ' -f1)
           mkdir -p "$NW_OUTPUT"
           python3 -c 'import json, sys; print(json.dumps({"distribution": "Google Chrome for Testing", "version": sys.argv[1], "archive_sha256": sys.argv[2]}))' \
             "$actual_version" "$archive_sha256" > "$NW_OUTPUT/browser-manifest.json"
