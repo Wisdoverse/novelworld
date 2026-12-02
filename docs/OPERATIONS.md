@@ -331,6 +331,65 @@ These values describe current retained owner state, not a registered cohort,
 readiness latency, completion rate, or SLO. Use the existing
 [failed-import guidance](#log-levels-and-incident-lookup) for triage.
 
+## Agent chat history query measurement
+
+The first-page SQL query used a synthetic authenticated scope on PostgreSQL
+18.6 at `1329d1bc`. The target scope contained 100,000 messages in 50,000
+completed turns. Each turn had two messages with the same timestamp.
+Two adjacent scopes contributed 45,000 interleaved messages.
+
+The prepared production query returned 50 rows over a local Unix socket.
+The primary path used the expected reading context at chapter 50.
+The unguarded path also checked the plain-message digest. A separate oracle
+matched every projected value and its order on both paths and their next pages.
+It also matched a page boundary inside a turn pair, a rewind, and a sparse
+reader identity. The fixture covered a future chapter and missing persona
+watermarks.
+
+After warm-up, the default guarded plan used the existing character and user
+index, two parallel workers, and an incremental sort. It emitted 318 message
+rows across three index scan loops and recorded 1,306 shared buffer hits.
+The unguarded plan emitted 67 message rows from the same index and recorded
+266 shared buffer hits. Both returned 50 rows with zero shared-block reads.
+The rewind and sparse reader controls used broader scans.
+
+The trial retained all existing indexes and added the complete history order
+for each character, user, and novel. The guarded query kept its original plan.
+The unguarded query used the trial index and eliminated the incremental sort.
+Its sampled plan emitted 66 message rows and recorded 258 shared buffer hits.
+The trial index occupied 18,006,016 bytes. The existing leading index occupied
+10,018,816 bytes.
+
+Each first-page path and variant in the table has 400 samples. The baseline
+and trial sessions alternated in balanced blocks after ten warm-up calls per
+session. Times are milliseconds. Pooled p95 uses the nearest rank.
+
+| Path | Run | Median | Pooled p95 | Maximum | Median session p95 | Session p95 range |
+|---|---|---:|---:|---:|---:|---:|
+| Guarded | Initial baseline | 63.575 | 109.947 | 171.727 | 101.339 | 55.112–163.381 |
+| Unguarded | Initial baseline | 3.439 | 11.614 | 30.099 | 9.787 | 3.377–18.741 |
+| Guarded | Paired baseline | 60.129 | 111.735 | 186.552 | 101.022 | 75.197–129.878 |
+| Guarded | Paired trial | 62.508 | 115.512 | 287.618 | 100.453 | 77.540–135.071 |
+| Unguarded | Paired baseline | 2.218 | 9.196 | 26.038 | 6.307 | 1.771–15.246 |
+| Unguarded | Paired trial | 2.887 | 10.152 | 42.962 | 7.805 | 2.931–15.118 |
+
+The median trial-to-baseline ratio of adjacent session p95 values was 1.051
+for guarded history and 1.112 for unguarded history. The guarded ratios ranged
+from 0.748 to 1.454. The shared 12-CPU host had a load average of 153 to 195 during the read runs.
+CPU pressure stayed above 94%.
+The trial did not demonstrate the 30% p95 improvement target.
+
+The paired write sample timed two message inserts and commit for an existing
+turn. With 400 samples per variant, p95 was 33.440 ms on the baseline and
+45.960 ms with the trial index. The sampled inserts had different full-page
+image counts. Among seven matched pairs without full-page images, median WAL
+was 1,262 bytes on the baseline and 1,566 bytes with the trial index.
+
+Keep the existing schema. This study measures PostgreSQL first-page work
+and latency under a synthetic load. HTTP authorization, application latency,
+production capacity, and long-term write throughput remain outside this
+measurement. [Measurement issue](https://github.com/Wisdoverse/novelworld/issues/756).
+
 ## Single-node-v1 SLO and capacity contract
 
 This contract decides whether NovelWorld's current single-node production
