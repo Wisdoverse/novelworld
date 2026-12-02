@@ -7,11 +7,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      grounded_chat_study:
-        description: Run the synthetic fixed-delay grounded-chat study
-        type: boolean
-        default: false
   workflow_call:
     inputs:
       full:
@@ -370,7 +365,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.runtime == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.grounded_chat_study && 115 || 75 }}
+    timeout-minutes: 75
     env:
       CACHE_MODE: postgres
       REDIS_URL: memory://
@@ -702,27 +697,6 @@ jobs:
         with:
           name: single-node-v1-${{ github.sha }}
           path: capacity-report.json
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Measure synthetic fixed-delay grounded chat
-        if: github.event_name == 'workflow_dispatch' && inputs.grounded_chat_study
-        timeout-minutes: 40
-        env:
-          RATE_LIMIT_RPS: 500
-        run: |
-          baseline=9ef74fbabfab7221cec908ac2655cb87fc6ec99e
-          git fetch --no-tags --depth=1 origin "$baseline"
-          git diff --exit-code "$baseline" -- Cargo.toml Cargo.lock crates gateway services infra/postgres infra/docker docker-compose.yml docker-compose.e2e.yml tools/capacity/run.py tools/capacity/policy-v1.json tests/e2e/mock_openai.py
-          docker compose -f docker-compose.yml -f docker-compose.e2e.yml --profile redis down -v
-          docker compose -f docker-compose.yml -f docker-compose.e2e.yml --profile redis up -d --no-build --wait --wait-timeout 180
-          python3 tools/capacity/grounded_chat_study.py --self-test
-          python3 tools/capacity/grounded_chat_study.py --report grounded-chat-study.json
-      - name: Upload synthetic grounded-chat study
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.grounded_chat_study
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: synthetic-grounded-chat-study-${{ github.sha }}
-          path: grounded-chat-study.json
           if-no-files-found: warn
           retention-days: 14
       - name: Show logs on failure
