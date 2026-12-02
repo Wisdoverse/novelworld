@@ -290,6 +290,11 @@ def study(path, empty_env):
         for name, service in active.items():
             reference = service["image"]
             image, = json.loads(run([*DOCKER, "image", "inspect", reference], env))
+            image_health = (image["Config"].get("Healthcheck") or {}).get("Test", [])
+            # Services without a Compose healthcheck are traced at container
+            # start only when their actual image has no healthcheck either.
+            if name in RUNNING and image_health not in ([], ["NONE"]):
+                raise ValueError("unexpected image-defined readiness gate")
             images[name] = {"reference": reference, "id": image["Id"], "repo_digests": image.get("RepoDigests") or []}
         report["images"] = images
         report["setup"]["inspect_seconds"] = time.monotonic() - before
