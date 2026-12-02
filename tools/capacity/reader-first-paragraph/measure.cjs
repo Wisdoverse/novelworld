@@ -139,7 +139,7 @@ const server = http.createServer(async (req, res) => {
     if (resource === 'narrative') {
       return send(res, 200, { chapter_number: chapterNumber, content: text(renderedBook, chapterNumber), generated: false });
     }
-    return send(res, 200, { ...CHAPTER, id: `ch-${book}-${chapter}`, novel_id: renderedBook,
+    return send(res, 200, { ...CHAPTER, id: `ch-${book}-${chapter}`, novel_id: book,
                             chapter_number: chapterNumber, content: text(renderedBook, chapterNumber),
                             is_key_node: false });
   } catch (error) {
@@ -255,10 +255,11 @@ async function main() {
     let context;
     let attempted = false;
     try {
-      const storageState = control === 'denied' ? { cookies: [], origins: [{ origin, localStorage: [
-        { name: 'auth_token', value: 'e2e-invalid-token' },
-        { name: 'refresh_token', value: 'e2e-invalid-refresh-token' },
-      ] }] } : undefined;
+      const invalidAccess = 'e2e-invalid-token';
+      const storedSession = [{ name: 'auth_token', value: invalidAccess }];
+      if (control === 'denied') storedSession.push({ name: 'refresh_token', value: 'e2e-invalid-refresh-token' });
+      const storageState = control === 'denied' || control === 'retained'
+        ? { cookies: [], origins: [{ origin, localStorage: storedSession }] } : undefined;
       context = await browser.newContext({ storageState, viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1,
         serviceWorkers: 'block', locale: 'zh-CN', reducedMotion: 'no-preference', extraHTTPHeaders: { 'x-nw-fixture-navigation': id } });
       await context.addInitScript(observer);
@@ -315,7 +316,7 @@ async function main() {
       });
       attempted = true;
       await page.goto(origin + plan.pathname, { waitUntil: 'domcontentloaded', timeout: 180000 });
-      if (control === 'anonymous' || control === 'denied') {
+      if (['anonymous', 'denied', 'retained'].includes(control)) {
         const trace = () => ({
           pathname: new URL(page.url()).pathname,
           auth: authStatuses.slice(0, 8),
@@ -324,16 +325,24 @@ async function main() {
             .slice(0, 24).map(({ path, status, canceled }) => ({ path, status, canceled })),
         });
         try {
-          await page.waitForURL(/\/login$/, { timeout: 30000 });
-          await page.locator('form input[autocomplete="current-password"]').waitFor({ timeout: 30000 });
+          if (control === 'retained') {
+            const alert = page.getByRole('alert');
+            await alert.getByRole('button', { name: 'Retry', exact: true }).waitFor({ timeout: 30000 });
+            await alert.getByRole('button', { name: 'Sign out', exact: true }).waitFor({ timeout: 30000 });
+            assert.equal(new URL(page.url()).pathname, plan.pathname);
+          } else {
+            await page.waitForURL(/\/login$/, { timeout: 30000 });
+            await page.locator('form input[autocomplete="current-password"]').waitFor({ timeout: 30000 });
+          }
           assert(!recorded.some(request => /^\/api\/(novels|progress|narrative)\//.test(new URL(request.url()).pathname)));
           assert(!recorded.some(request => privateReaderAssets.includes(new URL(request.url()).pathname)));
           assert.equal(await page.locator('.reader-content p').count(), 0);
           assert.deepEqual(state.unauthorizedData, []);
-          assert.deepEqual(await page.evaluate(() => ['auth_token', 'refresh_token'].map(
-            key => localStorage.getItem(key) !== null)), [false, false]);
-          assert.deepEqual(authStatuses, control === 'denied'
-            ? [{ path: '/api/auth/me', status: 401 }, { path: '/api/auth/refresh', status: 401 }] : []);
+          assert(await page.evaluate(expectedAccess => localStorage.getItem('auth_token') === expectedAccess
+            && localStorage.getItem('refresh_token') === null, control === 'retained' ? invalidAccess : null));
+          const expectedAuth = control === 'anonymous' ? [] : [{ path: '/api/auth/me', status: 401 }];
+          if (control === 'denied') expectedAuth.push({ path: '/api/auth/refresh', status: 401 });
+          assert.deepEqual(authStatuses, expectedAuth);
           return { control, passed: true, ...trace() };
         } catch (error) {
           throw new Error('auth control failed: ' + JSON.stringify({ control, ...trace(),
@@ -392,7 +401,7 @@ async function main() {
   }
   try {
     if (mode === 'controls') {
-      for (const control of ['anonymous', 'denied', 'wrong']) console.log(JSON.stringify(await visit('explicit', 0, true, control)));
+      for (const control of ['anonymous', 'denied', 'retained', 'wrong']) console.log(JSON.stringify(await visit('explicit', 0, true, control)));
       return;
     }
     const file = path.join(output, mode + '.jsonl');

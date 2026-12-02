@@ -77,8 +77,11 @@ service-backed reader state, production network, or provider traffic.
 The hosted artifact includes `browser-manifest.json` with the downloaded Google Chrome for Testing archive SHA-256 and the binary's reported version. Keep hosted observations separate from local Playwright Chromium observations, even when the version strings match.
 
 Run `measure.cjs controls` against the same bundle to verify anonymous access,
-definitive rejection of an invalid token pair, and rejection of a wrong-scope
-paragraph. The access controls wait for the real login form. Its public static
+definitive rejection of an invalid token pair, retention of an invalid access
+token with no refresh token, and rejection of a wrong-book paragraph by the
+measurement harness. The wrong-book fixture keeps canonical metadata valid
+so the reader can display the canary that the harness must reject. Anonymous
+and definitively rejected sessions wait for the real login form. Its public static
 imports may overlap the reader's, so the controls forbid the reader entry and
 every reader asset absent from the boot and login closures. The registered
 timings still use the original boot-relative asset group.
