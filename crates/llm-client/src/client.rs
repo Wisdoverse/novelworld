@@ -722,7 +722,8 @@ fn log_retry(
 
 #[cfg(test)]
 mod retry_log_tests {
-    use super::log_retry;
+    use super::{log_retry, LlmApiError};
+    use serde_json::{json, Value};
     use std::io::Write;
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::prelude::*;
@@ -740,6 +741,19 @@ mod retry_log_tests {
         }
     }
 
+    fn capture_retry_logs(emit: impl FnOnce()) -> String {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_writer(move || Capture(writer.clone())),
+        );
+        tracing::subscriber::with_default(subscriber, emit);
+        let bytes = output.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
     #[test]
     fn retry_log_omits_query_bearing_provider_url() {
         let url = "http://127.0.0.1:0/private?token=sentinel-private-query";
@@ -748,21 +762,71 @@ mod retry_log_tests {
             .block_on(async { reqwest::Client::new().get(url).send().await.unwrap_err() });
         assert!(error.to_string().contains("sentinel-private-query"));
 
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let writer = output.clone();
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .json()
-                .with_writer(move || Capture(writer.clone())),
-        );
-        tracing::subscriber::with_default(subscriber, || {
-            log_retry("chat", 500, 1, &error.into());
-        });
-        let logged = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let logged = capture_retry_logs(|| log_retry("chat", 500, 1, &error.into()));
         assert!(logged.contains("transport_connect"));
         assert!(logged.contains("retry_status"));
         assert!(!logged.contains("sentinel-private-query"));
         assert!(!logged.contains("/private"));
+    }
+
+    #[test]
+    fn retry_log_fields_are_invariant_to_private_error_data() {
+        let cases = [
+            ("chat", 429, 1, "rate_limited"),
+            ("stream_setup", 503, 2, "provider_error"),
+            ("chat", 500, 3, "invalid_response_json"),
+            ("embedding", 500, 2, "client_error"),
+        ];
+        let sentinels = ["private-synthetic-alfa", "private-synthetic-bravo"];
+        for (operation, status, attempt, kind) in cases {
+            let logged = capture_retry_logs(|| {
+                for sentinel in sentinels {
+                    let error = match kind {
+                        "rate_limited" | "provider_error" => anyhow::Error::new(LlmApiError {
+                            status,
+                            message: format!("provider body {sentinel}"),
+                            retry_after: Some(format!("provider header {sentinel}")),
+                        }),
+                        "invalid_response_json" => {
+                            let error = serde_json::from_value::<u8>(json!(sentinel)).unwrap_err();
+                            anyhow::Error::new(error).context("invalid provider response")
+                        }
+                        "client_error" => anyhow::anyhow!("client source {sentinel}")
+                            .context(format!("client context {sentinel}")),
+                        _ => unreachable!(),
+                    };
+                    assert!(format!("{error:?}").contains(sentinel));
+                    log_retry(operation, status, attempt, &error);
+                }
+            });
+            for sentinel in sentinels {
+                assert!(
+                    !logged.contains(sentinel),
+                    "{operation} {kind} leaked private error data"
+                );
+            }
+            let records: Vec<Value> = logged
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records.len(), sentinels.len(), "{operation} {kind}");
+            let expected = json!({
+                "message": "LLM request retrying",
+                "operation": operation,
+                "retry_status": status,
+                "retry_attempt": attempt,
+                "max_retries": 3,
+                "error_kind": kind,
+            });
+            for record in records {
+                assert_eq!(record["level"], "WARN");
+                assert_eq!(
+                    record["target"],
+                    concat!(env!("CARGO_CRATE_NAME"), "::client")
+                );
+                assert_eq!(record["fields"], expected);
+            }
+        }
     }
 }
 
