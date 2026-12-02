@@ -477,6 +477,25 @@ of 66.495 ms against the 750 ms objective.
 [Issue #750 evidence](https://github.com/Wisdoverse/novelworld/issues/750) ·
 [CI run 46738610153](https://github.com/Wisdoverse/novelworld/actions/runs/46738610153)
 
+### Cold reader deep links
+
+After authentication, a reader deep link loads its route module and mounts the
+reader as soon as the import resolves. An isolated Chromium comparison used
+the production frontend build, synthetic API responses, fresh browser contexts
+and 100 scored navigations per route and build. The p95 from navigation to the
+first visible authorized paragraph fell from 503.0 to 225.7 ms for an explicit
+chapter and from 493.8 to 250.7 ms for a saved chapter. The explicit route
+exceeded its 30% reduction target in all ten blocks.
+
+Some requests on explicit links moved past the first visible paragraph. In a
+separate 42-visit check with a one-second quiet window, each build issued the
+same requests and finished with the same simulated progress. Explicit links
+wrote chapter 3 once, while neutral links read chapter 2 without a write.
+The two generated-chapter controls showed generated text first and at
+settlement. Live Gateway authorization and database latency require a separate
+service-backed measurement.
+[Reader timing and settled traces](https://github.com/Wisdoverse/novelworld/issues/760)
+
 ## Deferred to H5
 
 The `novelworld_durable_commit_acknowledgements_total` counter records
