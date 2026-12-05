@@ -129,8 +129,13 @@ fn atext_membership_matches_the_rfc_5322_list() {
 }
 
 #[test]
+fn test_jwt_empty_key() {
+    assert!(JwtService::new("", 3600).is_err());
+}
+
+#[test]
 fn test_jwt_roundtrip() {
-    let svc = JwtService::new("test-secret-32-chars-minimum!!", 3600);
+    let svc = JwtService::new("test-secret-32-chars-minimum!!", 3600).unwrap();
     let user_id = uuid::Uuid::new_v4();
 
     let token = svc
@@ -141,19 +146,20 @@ fn test_jwt_roundtrip() {
     assert_eq!(claims.sub, user_id.to_string());
     assert_eq!(claims.email, "test@example.com");
     assert_eq!(claims.role, "user");
+    assert_eq!(claims.exp - claims.iat, 3600);
 }
 
 #[test]
 fn test_jwt_invalid_token() {
-    let svc = JwtService::new("secret-key-that-is-long-enough!!", 3600);
+    let svc = JwtService::new("secret-key-that-is-long-enough!!", 3600).unwrap();
     let result = svc.verify_token("invalid.token.here");
     assert!(result.is_err());
 }
 
 #[test]
 fn test_jwt_wrong_secret() {
-    let svc1 = JwtService::new("first-secret-long-enough-key!!", 3600);
-    let svc2 = JwtService::new("second-secret-long-enough-key!", 3600);
+    let svc1 = JwtService::new("first-secret-long-enough-key!!", 3600).unwrap();
+    let svc2 = JwtService::new("second-secret-long-enough-key!", 3600).unwrap();
     let user_id = uuid::Uuid::new_v4();
 
     let token = svc1

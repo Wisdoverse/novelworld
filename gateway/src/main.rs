@@ -104,7 +104,9 @@ async fn run_body() -> anyhow::Result<()> {
 
         let jwt_secret = std::env::var("JWT_SECRET").expect("JWT_SECRET must be set");
         validate_startup_secret("JWT_SECRET", &jwt_secret)?;
-        let jwt = Arc::new(JwtMiddleware::new(&jwt_secret));
+        let jwt = Arc::new(
+            JwtMiddleware::new(&jwt_secret).context("Failed to initialize JWT verification key")?,
+        );
         let internal_service_token =
             std::env::var("INTERNAL_SERVICE_TOKEN").expect("INTERNAL_SERVICE_TOKEN must be set");
         validate_startup_secret("INTERNAL_SERVICE_TOKEN", &internal_service_token)?;
@@ -637,7 +639,7 @@ mod authz_matrix_tests {
         let metrics_handle = recorder.handle();
         Box::leak(Box::new(recorder));
         AppState {
-            jwt: Arc::new(JwtMiddleware::new(TEST_SECRET)),
+            jwt: Arc::new(JwtMiddleware::new(TEST_SECRET).expect("test JWT key is valid")),
             proxy: Arc::new(ServiceProxy {
                 novel_service_url: "http://127.0.0.1:1".into(),
                 agent_service_url: "http://127.0.0.1:1".into(),
@@ -700,9 +702,14 @@ mod authz_matrix_tests {
                 iat: now,
                 exp: now + 3_600,
             },
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()).expect("test JWT key is valid"),
         )
         .expect("token signs")
+    }
+
+    #[test]
+    fn jwt_middleware_rejects_empty_key() {
+        assert!(JwtMiddleware::new("").is_err());
     }
 
     #[test]

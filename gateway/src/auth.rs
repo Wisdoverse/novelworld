@@ -16,10 +16,10 @@ pub struct JwtMiddleware {
 }
 
 impl JwtMiddleware {
-    pub fn new(secret: &str) -> Self {
-        Self {
-            decoding_key: DecodingKey::from_secret(secret.as_bytes()),
-        }
+    pub fn new(secret: &str) -> Result<Self> {
+        Ok(Self {
+            decoding_key: DecodingKey::from_secret(secret.as_bytes())?,
+        })
     }
 
     pub fn verify(&self, token: &str) -> Result<Claims> {
