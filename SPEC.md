@@ -605,9 +605,7 @@ The extractor MUST invoke the LLM with a structured output schema requesting:
 
 The extractor MUST:
 
-- Deduplicate characters by the Canon name key and merge unambiguous aliases.
-  The key joins whitespace-separated words with one space and uses Unicode lowercase.
-  Keep the first profile's display name and preserve distinct source spellings.
+- Deduplicate characters by name (case-insensitive) and merge aliases.
 - Extract at least all characters who appear in more than one chapter.
 - Return at most 50 characters per novel to bound LLM cost.
 

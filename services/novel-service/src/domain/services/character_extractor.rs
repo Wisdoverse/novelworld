@@ -1211,151 +1211,186 @@ mod tests {
         };
         use serde_json::json;
 
-        for (one, other) in [
+        for (first, later) in [
             ("Élodie", "élodie"),
             ("Mary  Jane", "Mary Jane"),
             ("林　月", "林 月"),
             ("Ada", "ada"),
-        ] {
-            for (first, later) in [(one, other), (other, one)] {
-                let chunks = vec![
-                    ChunkExtractionResult {
-                        characters: vec![
-                            character(first, &["The  Captain"], "supporting"),
-                            character("Bob", &["THE CAPTAIN"], "minor"),
-                        ],
-                        relationships: vec![],
+        ]
+        .into_iter()
+        .flat_map(|(first, later)| [(first, later), (later, first)])
+        {
+            let chunks = vec![
+                ChunkExtractionResult {
+                    characters: vec![
+                        character(first, &["The  Captain"], "supporting"),
+                        character("Bob", &["THE CAPTAIN"], "minor"),
+                    ],
+                    relationships: vec![],
+                },
+                ChunkExtractionResult {
+                    characters: vec![character(later, &[], "protagonist")],
+                    relationships: vec![],
+                },
+            ];
+            for chunk in &chunks {
+                validate_chunk_extraction(chunk).unwrap();
+            }
+            let merged = merge_extractions(
+                ExtractionResult {
+                    characters: vec![],
+                    relationships: vec![],
+                    world_summary: "The crossing".into(),
+                    genre: "fantasy".into(),
+                },
+                chunks,
+            );
+            validate_extraction(&merged).unwrap();
+            let novel_id = Uuid::new_v4();
+            let source = format!("{later} and Bob returned together.");
+            let chapters = [chapter(1, &format!("{first} left.")), chapter(2, &source)];
+            let characters = merged
+                .characters
+                .iter()
+                .map(|extracted| {
+                    let mut record = Character::from_extraction(
+                        novel_id,
+                        extracted,
+                        &merged.world_summary,
+                        "The crossing",
+                    )
+                    .unwrap();
+                    record.first_appearance_chapter =
+                        find_first_appearance(extracted, &merged.characters, &chapters);
+                    assert!(record.first_appearance_chapter.is_some());
+                    record
+                })
+                .collect::<Vec<_>>();
+            let chunk = CanonSourceChunk {
+                chapter_number: 2,
+                chunk_index: 0,
+                is_final: true,
+                content: source.clone(),
+            };
+            let evidence = json!({"excerpt": source, "confidence": 0.9});
+            let relationships = [later, "the Captain"].map(|from| {
+                json!({
+                    "from_character": from, "to_character": "BOB", "kind": "ally",
+                    "description": "They returned together.", "evidence": evidence
+                })
+            });
+            let mut facts = parse_chunk(
+                &json!({
+                    "arc": {
+                        "key": "crossing", "title": "Crossing",
+                        "summary": "A crossing", "evidence": evidence
                     },
-                    ChunkExtractionResult {
-                        characters: vec![character(later, &[], "protagonist")],
-                        relationships: vec![],
-                    },
-                ];
-                for chunk in &chunks {
-                    validate_chunk_extraction(chunk).unwrap();
-                }
-                let merged = merge_extractions(
-                    ExtractionResult {
-                        characters: vec![],
-                        relationships: vec![],
-                        world_summary: "The crossing".into(),
-                        genre: "fantasy".into(),
-                    },
-                    chunks,
-                );
-                validate_extraction(&merged).unwrap();
-                let novel_id = Uuid::new_v4();
-                let source = format!("{later} and Bob returned together.");
-                let chapters = [chapter(1, &format!("{first} left.")), chapter(2, &source)];
-                let characters = merged
-                    .characters
+                    "events": [{
+                        "summary": "The traveler returns.",
+                        "characters": [later, "BOB", "the Captain"],
+                        "evidence": evidence
+                    }],
+                    "relationships": relationships,
+                    "ending": {"summary": "The travelers are home.", "evidence": evidence}
+                })
+                .to_string(),
+                &chunk,
+            )
+            .unwrap();
+            canonicalize_character_references(&mut facts, &characters)
+                .unwrap_or_else(|error| panic!("{first:?} then {later:?}: {error}"));
+            assert_eq!(
+                characters
                     .iter()
-                    .map(|extracted| {
-                        let mut record = Character::from_extraction(
-                            novel_id,
-                            extracted,
-                            &merged.world_summary,
-                            "The crossing",
-                        )
-                        .unwrap();
-                        record.first_appearance_chapter =
-                            find_first_appearance(extracted, &merged.characters, &chapters);
-                        assert!(record.first_appearance_chapter.is_some());
-                        record
-                    })
-                    .collect::<Vec<_>>();
-                let chunk = CanonSourceChunk {
-                    chapter_number: 2,
-                    chunk_index: 0,
-                    is_final: true,
-                    content: source.clone(),
-                };
-                let evidence = json!({"excerpt": source, "confidence": 0.9});
-                let mut facts = parse_chunk(
-                    &json!({
-                        "arc": {
-                            "key": "crossing", "title": "Crossing",
-                            "summary": "A crossing", "evidence": evidence
-                        },
-                        "events": [{
-                            "summary": "The traveler returns.",
-                            "characters": [later, "BOB", "the Captain"],
-                            "evidence": evidence
-                        }],
-                        "relationships": [
-                            {
-                                "from_character": later, "to_character": "BOB", "kind": "ally",
-                                "description": "They returned together.", "evidence": evidence
-                            },
-                            {
-                                "from_character": "the Captain", "to_character": "BOB", "kind": "ally",
-                                "description": "Ambiguous title.", "evidence": evidence
-                            }
-                        ],
-                        "ending": {"summary": "The travelers are home.", "evidence": evidence}
-                    })
-                    .to_string(),
-                    &chunk,
-                )
-                .unwrap();
-                canonicalize_character_references(&mut facts, &characters)
-                    .unwrap_or_else(|error| panic!("{first:?} then {later:?}: {error}"));
-                assert_eq!(characters.len(), 2);
-                assert_eq!(characters[0].name, first);
-                assert_eq!(characters[1].name, "Bob");
-                assert_eq!(characters[0].first_appearance_chapter, Some(1));
-                assert_eq!(merged.characters[0].role, "protagonist");
-                assert_eq!(facts.events[0].characters, [first, "Bob"]);
-                let model = assemble_model(novel_id, 1, &[(chunk, facts)], &characters).unwrap();
-                assert_eq!(
-                    model.content.events[0].character_ids,
-                    [characters[0].id, characters[1].id]
-                );
-                assert_eq!(model.content.relationships.len(), 1);
-                assert_eq!(
-                    model.content.relationships[0].from_character_id,
-                    characters[0].id
-                );
-                assert_eq!(
-                    model.content.relationships[0].to_character_id,
-                    characters[1].id
-                );
+                    .map(|record| (record.name.as_str(), record.first_appearance_chapter))
+                    .collect::<Vec<_>>(),
+                [(first, Some(1)), ("Bob", Some(2))]
+            );
+            assert_eq!(merged.characters[0].role, "protagonist");
+            assert_eq!(facts.events[0].characters, [first, "Bob"]);
+            let model = assemble_model(novel_id, 1, &[(chunk, facts)], &characters).unwrap();
+            assert_eq!(
+                model.content.events[0].character_ids,
+                [characters[0].id, characters[1].id]
+            );
+            assert_eq!(
+                model
+                    .content
+                    .relationships
+                    .iter()
+                    .map(|relationship| (
+                        relationship.from_character_id,
+                        relationship.to_character_id
+                    ))
+                    .collect::<Vec<_>>(),
+                [(characters[0].id, characters[1].id)]
+            );
 
-                if !first.eq_ignore_ascii_case(later) {
-                    // The later spelling is source evidence for import, but cannot
-                    // prove the display name for a partial reader response.
-                    let later_only = &chapters[1..];
-                    assert_eq!(
-                        find_first_appearance(
-                            &merged.characters[0],
-                            &merged.characters,
-                            later_only
-                        ),
-                        Some(2)
-                    );
-                    assert!(!text_contains_name(
-                        &later_only[0].content,
-                        first,
-                        &HashSet::from([first, later]),
-                    ));
-                }
+            if !first.eq_ignore_ascii_case(later) {
+                // The later spelling is source evidence for import, but cannot
+                // prove the display name for a partial reader response.
+                let later_only = &chapters[1..];
+                assert_eq!(
+                    find_first_appearance(&merged.characters[0], &merged.characters, later_only),
+                    Some(2)
+                );
+                assert!(!text_contains_name(
+                    &later_only[0].content,
+                    first,
+                    &HashSet::from([first, later]),
+                ));
             }
         }
     }
 
     #[test]
     fn merge_uses_aliases_without_replacing_an_earlier_profile() {
-        for reverse in [false, true] {
-            let mut first = character("Élodie  Laurent", &[], "supporting");
-            first.description = "early profile".into();
+        for (first_name, later_name, first_aliases, later_aliases, description, role, chapter) in [
+            (
+                "Élodie  Laurent",
+                "The Scout",
+                &["the  Scout"][..],
+                &[][..],
+                "early profile",
+                "supporting",
+                Some(1),
+            ),
+            (
+                "Élodie  Laurent",
+                "The Scout",
+                &[][..],
+                &["élodie Laurent"][..],
+                "early profile",
+                "supporting",
+                Some(1),
+            ),
+            (
+                "姑娘",
+                "沈知微",
+                &["沈知微"][..],
+                &["姑娘"][..],
+                "short",
+                "supporting",
+                Some(2),
+            ),
+            (
+                "沈知微",
+                "沈知微",
+                &[][..],
+                &[][..],
+                "description",
+                "protagonist",
+                Some(2),
+            ),
+        ] {
+            let mut first = character(first_name, first_aliases, role);
+            first.description = description.into();
             first.speaking_style.clear();
-            let mut later = character("The Scout", &[], "protagonist");
-            if reverse {
-                later.aliases.push("élodie Laurent".into());
-            } else {
-                first.aliases.push("the  Scout".into());
+            let mut later = character(later_name, later_aliases, "protagonist");
+            if first_name == "姑娘" {
+                later.description = "a much richer description".into();
             }
-            later.first_appearance_chapter = Some(1);
+            later.first_appearance_chapter = chapter;
             let result = merge_extractions(
                 ExtractionResult {
                     characters: vec![first],
@@ -1371,11 +1406,13 @@ mod tests {
 
             assert_eq!(result.characters.len(), 1);
             let merged = &result.characters[0];
-            assert_eq!(merged.name, "Élodie  Laurent");
-            assert!(merged.aliases.iter().any(|alias| alias == "The Scout"));
-            assert_eq!(merged.description, "early profile");
+            assert_eq!(merged.name, first_name);
+            if first_name != later_name {
+                assert!(merged.aliases.iter().any(|alias| alias == later_name));
+            }
+            assert_eq!(merged.description, description);
             assert_eq!(merged.speaking_style, "speaking style");
-            assert_eq!(merged.first_appearance_chapter, Some(1));
+            assert_eq!(merged.first_appearance_chapter, chapter);
             assert_eq!(merged.role, "protagonist");
         }
     }
