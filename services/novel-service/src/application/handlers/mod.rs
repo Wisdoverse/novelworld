@@ -4807,6 +4807,8 @@ mod reading_progress_handler_tests {
 
     struct TestCanonStoryModelRepository {
         expect_latest: bool,
+        expected_import_attempt: Option<i64>,
+        saved_checkpoints: Mutex<Vec<String>>,
         model: Mutex<Option<crate::domain::entities::canon_story_model::CanonStoryModel>>,
         calls: CallLog,
     }
@@ -4837,21 +4839,31 @@ mod reading_progress_handler_tests {
             _: i32,
             _: &str,
         ) -> Result<Option<String>> {
-            unreachable!("unused test repository method")
+            assert!(
+                self.expected_import_attempt.is_some(),
+                "unexpected checkpoint lookup"
+            );
+            self.calls.push("find-checkpoint");
+            Ok(None)
         }
         async fn save_import_checkpoint(
             &self,
-            _: CanonExtractionCheckpoint<'_>,
-            _: i64,
+            checkpoint: CanonExtractionCheckpoint<'_>,
+            attempt: i64,
         ) -> Result<bool> {
-            unreachable!("unused test repository method")
+            assert_eq!(self.expected_import_attempt, Some(attempt));
+            self.calls.push("save-checkpoint");
+            self.saved_checkpoints
+                .lock()
+                .unwrap()
+                .push(checkpoint.extraction_json.to_owned());
+            Ok(true)
         }
-        async fn insert_import(
-            &self,
-            _: &crate::domain::entities::canon_story_model::CanonStoryModel,
-            _: i64,
-        ) -> Result<bool> {
-            unreachable!("unused test repository method")
+        async fn insert_import(&self, model: &CanonStoryModel, attempt: i64) -> Result<bool> {
+            assert_eq!(self.expected_import_attempt, Some(attempt));
+            self.calls.push("insert-model");
+            *self.model.lock().unwrap() = Some(model.clone());
+            Ok(true)
         }
         async fn find_latest(
             &self,
@@ -5071,6 +5083,8 @@ mod reading_progress_handler_tests {
         });
         let canon_repo = Arc::new(TestCanonStoryModelRepository {
             expect_latest: false,
+            expected_import_attempt: None,
+            saved_checkpoints: Mutex::default(),
             model: Mutex::new(None),
             calls: calls.clone(),
         });
@@ -5734,8 +5748,7 @@ mod reading_progress_handler_tests {
         ]);
     }
 
-    /// Import admission after the shutdown signal closes the import permits.
-    mod import_shutdown_tests {
+    mod import_handler_tests {
         use super::*;
         use crate::domain::ports::DocumentExtractionError;
         use crate::domain::repositories::PendingSourceFileDeletion;
@@ -5829,6 +5842,8 @@ mod reading_progress_handler_tests {
                 }),
                 canon_repo: Arc::new(TestCanonStoryModelRepository {
                     expect_latest: false,
+                    expected_import_attempt: None,
+                    saved_checkpoints: Mutex::default(),
                     model: Mutex::new(None),
                     calls: calls.clone(),
                 }),
@@ -5847,6 +5862,201 @@ mod reading_progress_handler_tests {
 
         fn pending_novel() -> Novel {
             Novel::create(Uuid::new_v4(), "故事".into(), None)
+        }
+
+        const CANON_SOURCE: &str = "The bell rang. Tessa closed the gate. The hall fell quiet.";
+        const CANON_EXCERPT: &str = "Tessa closed the gate.";
+        const REJECTED_EXCERPTS: [&str; 3] = ["Rain fell.", "The dog barked.", "Tessa left."];
+
+        struct ScriptedCanonLlm {
+            responses: Mutex<VecDeque<Result<String>>>,
+            prompts: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmPort for ScriptedCanonLlm {
+            async fn chat_json(&self, _: Uuid, task: NovelLlmTask, prompt: &str) -> Result<String> {
+                assert!(matches!(task, NovelLlmTask::CanonExtraction));
+                self.prompts.lock().unwrap().push(prompt.to_owned());
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected Canon provider request")
+            }
+        }
+
+        fn canon_response(excerpt: &str) -> Result<String> {
+            let evidence = serde_json::json!({"excerpt": excerpt, "confidence": 0.9});
+            Ok(serde_json::json!({
+                "arc": {
+                    "key": "gate",
+                    "title": "The gate",
+                    "summary": "The gate closes.",
+                    "evidence": evidence,
+                },
+                "events": [{
+                    "summary": "Tessa closed the gate.",
+                    "characters": ["Tessa"],
+                    "evidence": evidence,
+                }],
+                "character_states": [{
+                    "name": "Tessa",
+                    "state": "Tessa finished closing the gate.",
+                    "evidence": evidence,
+                }],
+                "ending": {"summary": "The gate is closed.", "evidence": evidence},
+            })
+            .to_string())
+        }
+
+        async fn run_canon_chunk_script(
+            responses: Vec<Result<String>>,
+            expected_dispatches: usize,
+        ) -> Result<()> {
+            let novel = pending_novel();
+            let chapters = [Chapter::new(novel.id, 1, None, CANON_SOURCE.into())];
+            let characters = [Character::new(
+                novel.id,
+                "Tessa".into(),
+                CharacterRole::Protagonist,
+            )];
+            let claim = ImportClaim {
+                novel_id: novel.id,
+                user_id: novel.user_id,
+                stage: ImportStage::Enriched,
+                attempt: 2,
+            };
+            let (mut handler, calls) = command_handler(novel.clone(), Vec::new());
+            let llm = Arc::new(ScriptedCanonLlm {
+                responses: Mutex::new(responses.into()),
+                prompts: Mutex::default(),
+            });
+            let canon_repo = Arc::new(TestCanonStoryModelRepository {
+                expect_latest: true,
+                expected_import_attempt: Some(claim.attempt),
+                saved_checkpoints: Mutex::default(),
+                model: Mutex::new(None),
+                calls: calls.clone(),
+            });
+            let handler = Arc::get_mut(&mut handler).unwrap();
+            handler.llm = llm.clone();
+            handler.canon_repo = canon_repo.clone();
+            handler.novel_repo = Arc::new(TestNovelRepository {
+                expected_completion_attempt: Some(claim.attempt),
+                novel: novel.clone(),
+                readers: HashSet::new(),
+                calls: calls.clone(),
+            });
+            let result = handler
+                .complete_canon_async(
+                    &novel,
+                    &chapters,
+                    &characters,
+                    &claim,
+                    Arc::new(ImportLlmDispatchBudget::new(MAX_IMPORT_LLM_DISPATCHES)),
+                )
+                .await;
+
+            let prompts = llm.prompts.lock().unwrap();
+            assert_eq!(prompts.len(), expected_dispatches, "Canon chunk dispatches");
+            let (initial, retries) = prompts.split_first().unwrap();
+            assert!(initial.contains(CANON_SOURCE));
+            assert!(!initial.contains("CORRECTION REQUIRED"));
+            for retry in retries {
+                let correction = retry
+                    .strip_prefix(initial)
+                    .expect("retry retains source prompt");
+                assert!(correction.contains("CORRECTION REQUIRED"));
+                assert!(correction.contains("evidence excerpt must be a source-verbatim substring"));
+                assert!(correction.contains("copy every evidence excerpt directly from SOURCE"));
+            }
+
+            let checkpoints = canon_repo.saved_checkpoints.lock().unwrap();
+            let model = canon_repo.model.lock().unwrap();
+            if result.is_ok() {
+                calls.assert_eq(&[
+                    "canon",
+                    "find-checkpoint",
+                    "save-checkpoint",
+                    "insert-model",
+                    "complete",
+                ]);
+                let [checkpoint] = checkpoints.as_slice() else {
+                    panic!("expected one accepted Canon checkpoint");
+                };
+                let checkpoint: canon_story_extractor::ChunkExtraction =
+                    serde_json::from_str(checkpoint).unwrap();
+                assert_eq!(checkpoint.arc.evidence.excerpt, CANON_EXCERPT);
+                assert_eq!(checkpoint.events.len(), 1);
+                assert_eq!(checkpoint.events[0].evidence.excerpt, CANON_EXCERPT);
+                assert_eq!(checkpoint.ending.unwrap().evidence.excerpt, CANON_EXCERPT);
+
+                let model = model.as_ref().unwrap();
+                assert_eq!(model.novel_id, novel.id);
+                assert_eq!(model.content.arcs.len(), 1);
+                assert_eq!(model.content.events.len(), 1);
+                let expected = [SourceCitation {
+                    chapter_number: 1,
+                    excerpt: CANON_EXCERPT.into(),
+                }];
+                for evidence in [
+                    &model.content.arcs[0].evidence,
+                    &model.content.events[0].evidence,
+                    &model.content.ending.evidence,
+                ] {
+                    assert_eq!(evidence.provenance, expected);
+                }
+            } else {
+                assert!(checkpoints.is_empty(), "checkpoint saved before {result:?}");
+                assert!(model.is_none());
+                calls.assert_eq(&["canon", "find-checkpoint"]);
+            }
+            result
+        }
+
+        #[tokio::test]
+        async fn canon_chunk_accepts_verbatim_response_within_three_dispatches() {
+            for rejections in [0, 1, 2] {
+                let responses = REJECTED_EXCERPTS[..rejections]
+                    .iter()
+                    .copied()
+                    .chain([CANON_EXCERPT])
+                    .map(canon_response)
+                    .collect();
+                run_canon_chunk_script(responses, rejections + 1)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn canon_chunk_stops_after_three_rejections() {
+            let responses = REJECTED_EXCERPTS
+                .into_iter()
+                .chain([CANON_EXCERPT])
+                .map(canon_response)
+                .collect();
+            let error = run_canon_chunk_script(responses, 3).await.unwrap_err();
+            let failure = error.downcast_ref::<CanonValidationFailed>().unwrap();
+            let validation = failure
+                .0
+                .downcast_ref::<canon_story_extractor::CanonExtractionError>()
+                .unwrap();
+            assert_eq!(validation.reason_code(), "evidence_mismatch");
+        }
+
+        #[tokio::test]
+        async fn canon_chunk_stops_on_provider_failure() {
+            let responses = vec![
+                canon_response(REJECTED_EXCERPTS[0]),
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()),
+                canon_response(CANON_EXCERPT),
+            ];
+            let error = run_canon_chunk_script(responses, 2).await.unwrap_err();
+            let failure = error.downcast_ref::<CanonProviderFailed>().unwrap();
+            let transport = failure.0.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(transport.kind(), std::io::ErrorKind::ConnectionReset);
         }
 
         fn count(calls: &CallLog, call: &str) -> usize {
@@ -5963,6 +6173,8 @@ mod reading_progress_handler_tests {
             });
             resume.canon_repo = Arc::new(TestCanonStoryModelRepository {
                 expect_latest: true,
+                expected_import_attempt: None,
+                saved_checkpoints: Mutex::default(),
                 model: Mutex::new(Some(canon_model(novel.id, characters[0].id, Uuid::nil()))),
                 calls: calls.clone(),
             });
