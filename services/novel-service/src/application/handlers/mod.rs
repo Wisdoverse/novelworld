@@ -947,6 +947,54 @@ mod translation_tests {
     }
 
     #[tokio::test]
+    async fn translation_counts_alphabetic_roman_numerals_at_the_han_boundary() {
+        for (source, expected, calls) in [("中Ⅰ", "译：中Ⅰ", 1), ("中中Ⅰ", "中中Ⅰ", 0)]
+        {
+            let chapter_repo = Arc::new(FixedChapterRepository::new(source.to_owned()));
+            let translation_repo = Arc::new(MemoryTranslationRepository::default());
+            let translator = Arc::new(EchoTranslator {
+                calls: AtomicUsize::new(0),
+                delay: Duration::ZERO,
+            });
+            let handler = TranslateChapterHandler {
+                chapter_repo: chapter_repo.clone(),
+                translation_repo: translation_repo.clone(),
+                translator: translator.clone(),
+                permits: Arc::new(Semaphore::new(1)),
+            };
+
+            assert_eq!(
+                handler
+                    .translate(Uuid::nil(), Uuid::nil(), 1, source)
+                    .await
+                    .unwrap(),
+                expected,
+                "{source}"
+            );
+            assert_eq!(translator.calls.load(Ordering::Relaxed), calls, "{source}");
+            let source_hash = Sha256::digest(source.as_bytes());
+            let ready = translation_repo
+                .find_ready(ChapterTranslationKey {
+                    chapter_id: chapter_repo.id,
+                    source_sha256: &source_hash,
+                    profile: TRANSLATION_PROFILE,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                ready.as_deref(),
+                (calls == 1).then_some(expected),
+                "{source}"
+            );
+            assert_eq!(
+                translation_repo.values.lock().unwrap().len(),
+                calls,
+                "{source}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn translation_is_bounded_and_chunks_large_chapters() {
         let source = "English paragraph. ".repeat(900);
         let translator = Arc::new(EchoTranslator {

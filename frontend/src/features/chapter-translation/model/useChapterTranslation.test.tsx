@@ -83,6 +83,19 @@ describe('chapter translation query', () => {
     expect(isPredominantlyChinese('彼は学校に行きました。')).toBe(false);
   });
 
+  it('counts alphabetic Roman numerals at the two-thirds Han boundary', () => {
+    for (let han = 0; han <= 8; han += 1) {
+      for (let roman = 0; roman <= 4; roman += 1) {
+        const expected = han > 0 && han >= 2 * roman;
+        const source = '中'.repeat(han) + 'Ⅰ'.repeat(roman);
+        const separated = '中 1。'.repeat(han) + 'Ⅰ 1。'.repeat(roman);
+
+        expect(isPredominantlyChinese(source), `Han=${han}, Roman=${roman}`).toBe(expected);
+        expect(isPredominantlyChinese(separated), `Han=${han}, Roman=${roman} with separators`).toBe(expected);
+      }
+    }
+  });
+
   it.each([409, 429])('keeps retrying HTTP %i responses within the busy budget', (status) => {
     const error = httpError(status, '5');
 

@@ -16,7 +16,7 @@ export function isChapterTranslationSupported(content: string) {
   return chapterTranslationByteLength(content) <= MAX_CHAPTER_TRANSLATION_BYTES;
 }
 
-const LETTER = /\p{L}/u;
+const ALPHABETIC = /\p{Alphabetic}/u;
 
 export function isPredominantlyChinese(content: string) {
   // ponytail: script ratio is a hint; use source-language metadata if mixed chapters need exact handling.
@@ -25,7 +25,7 @@ export function isPredominantlyChinese(content: string) {
   let kana = 0;
   for (const character of content) {
     const code = character.codePointAt(0) ?? 0;
-    if (LETTER.test(character)) letters += 1;
+    if (ALPHABETIC.test(character)) letters += 1;
     if ((code >= 0x3400 && code <= 0x9fff)
       || (code >= 0xf900 && code <= 0xfaff)
       || (code >= 0x20000 && code <= 0x2fa1f)) han += 1;
