@@ -669,6 +669,36 @@ settlement. Live Gateway authorization and database latency require a separate
 service-backed measurement.
 [Reader timing and settled traces](https://github.com/Wisdoverse/novelworld/issues/760)
 
+### Canon excerpt repair CPU
+
+A local Linux comparison timed the shipped `repair_evidence` routine against
+baseline `b555a467` on one pinned AMD EPYC 7763 logical CPU. Both sides used the
+same optimized Rust 1.95.0 build. Each of three runs recorded thread CPU across
+11 alternating pairs per fixture. Each call received fresh inputs, and the
+runner checked the excerpt bytes and confidence outside timing.
+
+Each cell lists the three medians in run order.
+
+| Fixture | Baseline medians (µs) | Final medians (µs) |
+| --- | ---: | ---: |
+| Exact excerpt | 0.455 · 0.508 · 0.451 | 0.438 · 0.453 · 0.431 |
+| Punctuation-normalized full match | 4.612 · 5.245 · 4.951 | 4.650 · 5.133 · 5.073 |
+| Ordinary partial match | 37.416 · 42.368 · 37.553 | 8.070 · 8.894 · 7.708 |
+| Invented excerpt | 23.415 · 23.266 · 23.517 | 14.548 · 14.786 · 14.863 |
+| Synthetic repetitive partial stress | 68,863.556 · 65,388.135 · 76,237.576 | 25.205 · 25.490 · 27.062 |
+
+Two independent comparisons of the first implementation exceeded the 1.10×
+exact-control ceiling at 1.113× each. The final implementation compiles the
+partial matcher separately so its register and stack use stays out of the
+wrapper that handles exact matches. All three final controls met the 1.10×
+ceiling in every run.
+
+The ordinary fixture changes a quote from Chapter 3 of the H1
+`en-utf8` corpus case. The ordinary partial match improved 4.64× to 4.87×.
+Only the repetitive stress fixture exceeded 100×. Production import latency,
+provider quality, and readiness objectives require separate evidence.
+[Protocol and raw samples](https://github.com/Wisdoverse/novelworld/issues/795)
+
 ## Deferred to H5
 
 The `novelworld_durable_commit_acknowledgements_total` counter records
@@ -725,6 +755,15 @@ one read-only observation of a registered cohort. It requires Python 3, Docker
 access, and `psql` inside the PostgreSQL container. The database role must read
 `novel_import_jobs` and `novels`, and call `pg_control_system()`.
 The tool makes no provider request and changes no application data.
+
+To verify the observer with a disposable PostgreSQL container, run the native tests.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/e2e/import_readiness_test.py --native
+```
+
+The fixture waits for the final PostgreSQL server on container loopback before
+it initializes the schema.
 
 Register the complete selected cohort after its jobs commit and before their
 cutoffs. Use unique novel IDs and the exact job `created_at` values.
