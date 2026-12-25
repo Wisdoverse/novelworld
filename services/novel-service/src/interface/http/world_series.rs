@@ -200,59 +200,6 @@ pub(super) async fn suggestion_deepseek(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Selection;
-
-    #[test]
-    fn contribution_requires_explicit_consent_and_rejects_forged_scope() {
-        assert!(serde_json::from_str::<super::Contribution>("{}").is_err());
-        assert!(serde_json::from_str::<super::Contribution>(r#"{"enabled":null}"#).is_err());
-        assert!(serde_json::from_str::<super::Contribution>(
-            r#"{"enabled":true,"user_id":"forged"}"#
-        )
-        .is_err());
-        assert!(
-            !serde_json::from_str::<super::Contribution>(r#"{"enabled":false}"#)
-                .unwrap()
-                .enabled
-        );
-    }
-
-    #[test]
-    fn query_only_defaults_off_and_rejects_unknown_options() {
-        use super::{Query, SuggestionQuery};
-        use axum::http::Uri;
-        assert!(
-            !Query::<SuggestionQuery>::try_from_uri(&Uri::from_static("/path"))
-                .unwrap()
-                .0
-                .check_only
-        );
-        assert!(
-            Query::<SuggestionQuery>::try_from_uri(&Uri::from_static("/path?check_only=true"))
-                .unwrap()
-                .0
-                .check_only
-        );
-        assert!(
-            Query::<SuggestionQuery>::try_from_uri(&Uri::from_static("/path?retry=true")).is_err()
-        );
-    }
-
-    #[test]
-    fn clearing_a_series_requires_an_explicit_null_selection() {
-        assert!(serde_json::from_str::<Selection>("{}").is_err());
-        assert!(serde_json::from_str::<Selection>(r#"{"series_id":null}"#)
-            .unwrap()
-            .series_id
-            .is_none());
-        assert!(
-            serde_json::from_str::<Selection>(r#"{"series_id":null,"user_id":"forged"}"#).is_err()
-        );
-    }
-}
-
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Contribution {
@@ -307,5 +254,58 @@ pub(super) async fn community_suggestion(
     {
         Ok(suggestion) => private(Json(suggestion).into_response()),
         Err(err) => error(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Selection;
+
+    #[test]
+    fn contribution_requires_explicit_consent_and_rejects_forged_scope() {
+        assert!(serde_json::from_str::<super::Contribution>("{}").is_err());
+        assert!(serde_json::from_str::<super::Contribution>(r#"{"enabled":null}"#).is_err());
+        assert!(serde_json::from_str::<super::Contribution>(
+            r#"{"enabled":true,"user_id":"forged"}"#
+        )
+        .is_err());
+        assert!(
+            !serde_json::from_str::<super::Contribution>(r#"{"enabled":false}"#)
+                .unwrap()
+                .enabled
+        );
+    }
+
+    #[test]
+    fn query_only_defaults_off_and_rejects_unknown_options() {
+        use super::{Query, SuggestionQuery};
+        use axum::http::Uri;
+        assert!(
+            !Query::<SuggestionQuery>::try_from_uri(&Uri::from_static("/path"))
+                .unwrap()
+                .0
+                .check_only
+        );
+        assert!(
+            Query::<SuggestionQuery>::try_from_uri(&Uri::from_static("/path?check_only=true"))
+                .unwrap()
+                .0
+                .check_only
+        );
+        assert!(
+            Query::<SuggestionQuery>::try_from_uri(&Uri::from_static("/path?retry=true")).is_err()
+        );
+    }
+
+    #[test]
+    fn clearing_a_series_requires_an_explicit_null_selection() {
+        assert!(serde_json::from_str::<Selection>("{}").is_err());
+        assert!(serde_json::from_str::<Selection>(r#"{"series_id":null}"#)
+            .unwrap()
+            .series_id
+            .is_none());
+        assert!(
+            serde_json::from_str::<Selection>(r#"{"series_id":null,"user_id":"forged"}"#).is_err()
+        );
     }
 }
