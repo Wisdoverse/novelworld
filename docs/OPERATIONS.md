@@ -673,23 +673,30 @@ service-backed measurement.
 
 A local Linux comparison timed the shipped `repair_evidence` routine against
 baseline `b555a467` on one pinned AMD EPYC 7763 logical CPU. Both sides used the
-same optimized Rust 1.95.0 build. The timer recorded thread CPU across 11
-alternating pairs per fixture. Each call received fresh inputs, and the runner
-checked the excerpt bytes and confidence outside timing.
+same optimized Rust 1.95.0 build. Each of three runs recorded thread CPU across
+11 alternating pairs per fixture. Each call received fresh inputs, and the
+runner checked the excerpt bytes and confidence outside timing.
 
-| Fixture | Baseline median (µs) | Run-start scan median (µs) |
+Each cell lists the three medians in run order.
+
+| Fixture | Baseline medians (µs) | Final medians (µs) |
 | --- | ---: | ---: |
-| Exact excerpt | 0.422 | 0.440 |
-| Punctuation-normalized full match | 5.142 | 4.978 |
-| Ordinary partial match | 40.344 | 8.039 |
-| Invented excerpt | 25.758 | 14.897 |
-| Synthetic repetitive partial stress | 68,112.009 | 24.555 |
+| Exact excerpt | 0.455 · 0.508 · 0.451 | 0.438 · 0.453 · 0.431 |
+| Punctuation-normalized full match | 4.612 · 5.245 · 4.951 | 4.650 · 5.133 · 5.073 |
+| Ordinary partial match | 37.416 · 42.368 · 37.553 | 8.070 · 8.894 · 7.708 |
+| Invented excerpt | 23.415 · 23.266 · 23.517 | 14.548 · 14.786 · 14.863 |
+| Synthetic repetitive partial stress | 68,863.556 · 65,388.135 · 76,237.576 | 25.205 · 25.490 · 27.062 |
+
+Two independent comparisons of the first implementation exceeded the 1.10×
+exact-control ceiling at 1.113× each. The final implementation compiles the
+partial matcher separately so its register and stack use stays out of the
+wrapper that handles exact matches. All three final controls met the 1.10×
+ceiling in every run.
 
 The ordinary fixture changes a quote from Chapter 3 of the H1
-`en-utf8` corpus case. The ordinary partial match improved 5.02×, and only the
-repetitive stress fixture exceeded 100×. All three controls met the 1.10×
-ceiling. The production import latency, provider quality, and readiness
-objectives require separate evidence.
+`en-utf8` corpus case. The ordinary partial match improved 4.64× to 4.87×.
+Only the repetitive stress fixture exceeded 100×. Production import latency,
+provider quality, and readiness objectives require separate evidence.
 [Protocol and raw samples](https://github.com/Wisdoverse/novelworld/issues/795)
 
 ## Deferred to H5

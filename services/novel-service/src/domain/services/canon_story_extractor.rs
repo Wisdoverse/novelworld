@@ -876,6 +876,7 @@ fn repair_evidence(evidence: &mut ExtractedEvidence, source: &str) {
     evidence.excerpt = source[start..last.0 + last.1].to_owned();
 }
 
+#[inline(never)]
 fn partial_evidence_match(
     haystack: &[(usize, usize, char)],
     needle: &[char],
