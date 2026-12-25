@@ -469,7 +469,9 @@ Each random fixture repository assumes one writer because Docker has no atomic
 compare-and-remove operation. Cleanup verifies recorded image IDs, removes
 owned tags first, and checks residual digests for other tags in the same
 repository. One full image inventory verifies the final state, including
-possible residual digests after an ambiguous push. Unexpected identities or
+possible residual digests after an ambiguous push. The in-memory lifecycle test
+verifies that cleanup removes a recorded digest after its tag disappears and
+preserves unrelated references to the same image ID. Unexpected identities or
 unrecorded digests are preserved and fail cleanup if they remain. A source
 image ID must already have a tag or digest so cleanup can preserve the image.
 Each call still has a ten-second cap within the shared sixty-second cleanup deadline.
