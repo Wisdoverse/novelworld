@@ -233,7 +233,10 @@ keyword blacklist or a general natural-language rules engine.
 
 Novel and H1 evaluation share Canon's name key for character extraction.
 The key joins whitespace-separated words with one space and uses Unicode lowercase.
-The merge keeps the first profile's display name and preserves distinct source spellings.
+The merge keeps the first profile's display name and the first occurrence of
+each distinct source spelling. ASCII case variants share one spelling.
+Case variants of names containing non-ASCII characters and spellings with
+different internal whitespace remain distinct.
 Canonical names take precedence over aliases.
 A shared alias alone cannot merge two characters, and an ambiguous alias cannot resolve a relationship endpoint.
 

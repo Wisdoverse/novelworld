@@ -734,19 +734,33 @@ fn normalize_character(character: &mut ExtractedCharacter) {
     character.speaking_style = character.speaking_style.trim().to_owned();
     character.appearance = character.appearance.trim().to_owned();
 
+    let name = source_match_case(&character.name, character.name.is_ascii());
     let mut seen = HashSet::new();
     character.aliases = character
         .aliases
         .drain(..)
         .map(|alias| alias.trim().to_owned())
-        .filter(|alias| !alias.is_empty() && alias != &character.name && seen.insert(alias.clone()))
+        .filter(|alias| {
+            let spelling = source_match_case(alias, alias.is_ascii());
+            !spelling.is_empty() && spelling != name && seen.insert(spelling.into_owned())
+        })
         .collect();
 }
 
 fn merge_character(existing: &mut ExtractedCharacter, incoming: ExtractedCharacter) {
     // Distinct spellings can supply different lexical source evidence.
     for alias in std::iter::once(incoming.name).chain(incoming.aliases) {
-        if alias != existing.name && !existing.aliases.contains(&alias) {
+        let ascii = alias.is_ascii();
+        let duplicate = std::iter::once(&existing.name)
+            .chain(&existing.aliases)
+            .any(|spelling| {
+                if ascii {
+                    spelling.eq_ignore_ascii_case(&alias)
+                } else {
+                    spelling == &alias
+                }
+            });
+        if !duplicate {
             existing.aliases.push(alias);
         }
     }
@@ -1213,6 +1227,7 @@ mod tests {
 
         for (first, later) in [
             ("Élodie", "élodie"),
+            ("Élodie", "ÉLODIE"),
             ("Mary  Jane", "Mary Jane"),
             ("林　月", "林 月"),
             ("Ada", "ada"),
@@ -1326,7 +1341,7 @@ mod tests {
                 [(characters[0].id, characters[1].id)]
             );
 
-            if !first.eq_ignore_ascii_case(later) {
+            if !first.is_ascii() || !first.eq_ignore_ascii_case(later) {
                 // The later spelling is source evidence for import, but cannot
                 // prove the display name for a partial reader response.
                 let later_only = &chapters[1..];
@@ -1341,6 +1356,87 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn repeated_ascii_aliases_fit_the_canon_prompt() {
+        use crate::domain::{
+            entities::character::Character,
+            services::canon_story_extractor::{build_prompt, CanonSourceChunk},
+        };
+
+        let mut chunks = Vec::new();
+        let mut chapters = Vec::new();
+        for group in 0..5 {
+            for repeat in [false, true] {
+                let mut characters = Vec::new();
+                let mut source = Vec::new();
+                for index in group * 10..(group + 1) * 10 {
+                    let mut name = format!("Traveler {index}");
+                    let mut aliases = (0..4)
+                        .map(|alias| {
+                            format!("Traveler {index} title {alias} of the Northern Mountain Expedition")
+                        })
+                        .collect::<Vec<_>>();
+                    if repeat {
+                        name.make_ascii_uppercase();
+                        for alias in &mut aliases {
+                            alias.make_ascii_uppercase();
+                        }
+                    } else {
+                        aliases.push(name.to_ascii_uppercase());
+                        aliases.push(aliases[0].to_ascii_uppercase());
+                    }
+                    source.push(format!("{name}. {}.", aliases.join(". ")));
+                    let aliases = aliases.iter().map(String::as_str).collect::<Vec<_>>();
+                    characters.push(character(&name, &aliases, "supporting"));
+                }
+                let chunk = ChunkExtractionResult {
+                    characters,
+                    relationships: vec![],
+                };
+                validate_chunk_extraction(&chunk).unwrap();
+                chunks.push(chunk);
+                chapters.push(chapter(chapters.len() as i32 + 1, &source.join("\n")));
+            }
+        }
+        let merged = merge_extractions(
+            ExtractionResult {
+                characters: vec![],
+                relationships: vec![],
+                world_summary: "The expedition".into(),
+                genre: "fantasy".into(),
+            },
+            chunks,
+        );
+        validate_extraction(&merged).unwrap();
+        let novel_id = Uuid::new_v4();
+        let characters = merged
+            .characters
+            .iter()
+            .map(|extracted| {
+                let mut record = Character::from_extraction(
+                    novel_id,
+                    extracted,
+                    &merged.world_summary,
+                    "The expedition",
+                )
+                .unwrap();
+                record.first_appearance_chapter =
+                    find_first_appearance(extracted, &merged.characters, &chapters);
+                assert!(record.first_appearance_chapter.is_some());
+                record
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(characters.len(), 50);
+        let chunk = CanonSourceChunk {
+            chapter_number: 1,
+            chunk_index: 0,
+            is_final: false,
+            content: chapters[0].content.clone(),
+        };
+        build_prompt("The expedition", &chunk, &characters).unwrap();
+        assert!(characters.iter().all(|record| record.aliases.len() == 4));
     }
 
     #[test]
