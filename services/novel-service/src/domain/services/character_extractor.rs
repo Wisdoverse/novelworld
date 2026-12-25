@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::canon_story_extractor::normalize as name_key;
+use super::canon_story_extractor::normalize;
 use crate::domain::entities::chapter::Chapter;
 
 const SUMMARY_SAMPLE_BYTES: usize = 8_000;
@@ -491,11 +491,11 @@ pub fn validate_extraction(result: &ExtractionResult) -> Result<(), ExtractionVa
         .characters
         .iter()
         .flat_map(|character| std::iter::once(&character.name).chain(&character.aliases))
-        .map(|name| name_key(name))
+        .map(|name| normalize(name))
         .collect::<HashSet<_>>();
     for relationship in &result.relationships {
-        if !names.contains(&name_key(&relationship.from_character))
-            || !names.contains(&name_key(&relationship.to_character))
+        if !names.contains(&normalize(&relationship.from_character))
+            || !names.contains(&normalize(&relationship.to_character))
         {
             return invalid("relationship endpoints must occur in characters names or aliases");
         }
@@ -647,11 +647,11 @@ pub fn merge_extractions(
     for batch in batches {
         for mut character in batch {
             normalize_character(&mut character);
-            let key = name_key(&character.name);
+            let key = normalize(&character.name);
             let alias_keys = character
                 .aliases
                 .iter()
-                .map(|alias| name_key(alias))
+                .map(|alias| normalize(alias))
                 .collect();
             if let Some(index) = resolve_candidate(&key, Some(&alias_keys), &merged) {
                 let existing = &mut merged[index];
@@ -693,8 +693,8 @@ pub fn merge_extractions(
     base.relationships = relationships
         .into_iter()
         .filter_map(|mut relationship| {
-            let from = resolve_candidate(&name_key(&relationship.from_character), None, &merged)?;
-            let to = resolve_candidate(&name_key(&relationship.to_character), None, &merged)?;
+            let from = resolve_candidate(&normalize(&relationship.from_character), None, &merged)?;
+            let to = resolve_candidate(&normalize(&relationship.to_character), None, &merged)?;
             if from == to {
                 return None;
             }
