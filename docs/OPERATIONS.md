@@ -669,6 +669,29 @@ settlement. Live Gateway authorization and database latency require a separate
 service-backed measurement.
 [Reader timing and settled traces](https://github.com/Wisdoverse/novelworld/issues/760)
 
+### Canon excerpt repair CPU
+
+A local Linux comparison timed the shipped `repair_evidence` routine against
+baseline `b555a467` on one pinned AMD EPYC 7763 logical CPU. Both sides used the
+same optimized Rust 1.95.0 build. The timer recorded thread CPU across 11
+alternating pairs per fixture. Each call received fresh inputs, and the runner
+checked the excerpt bytes and confidence outside timing.
+
+| Fixture | Baseline median (µs) | Run-start scan median (µs) |
+| --- | ---: | ---: |
+| Exact excerpt | 0.422 | 0.440 |
+| Punctuation-normalized full match | 5.142 | 4.978 |
+| Ordinary partial match | 40.344 | 8.039 |
+| Invented excerpt | 25.758 | 14.897 |
+| Synthetic repetitive partial stress | 68,112.009 | 24.555 |
+
+The ordinary fixture changes a quote from Chapter 3 of the H1
+`en-utf8` corpus case. The ordinary partial match improved 5.02×, and only the
+repetitive stress fixture exceeded 100×. All three controls met the 1.10×
+ceiling. The production import latency, provider quality, and readiness
+objectives require separate evidence.
+[Protocol and raw samples](https://github.com/Wisdoverse/novelworld/issues/795)
+
 ## Deferred to H5
 
 The `novelworld_durable_commit_acknowledgements_total` counter records
