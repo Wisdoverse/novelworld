@@ -1,3 +1,5 @@
+use std::{collections::HashSet, hash::Hash};
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -90,28 +92,33 @@ fn bounded_sources(chapters: &[i32], upper: i32) -> bool {
         && chapters.windows(2).all(|pair| pair[0] < pair[1])
 }
 
-fn append<T: Clone>(
+fn append<T: Clone, K: Eq + Hash + ?Sized>(
     existing: &mut Vec<T>,
     candidates: &[SourceDefinition<T>],
     upper: i32,
-    identity: impl Fn(&T) -> String,
+    identity: impl Fn(&T) -> &K,
 ) -> Result<(), WorldStateError> {
     if candidates.len() > 256 {
         return Err(WorldStateError::InvalidWorldSession(
             "oversized source delta".into(),
         ));
     }
-    let mut seen = std::collections::HashSet::new();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let admitted: HashSet<_> = existing.iter().map(&identity).collect();
+    let mut seen = HashSet::with_capacity(candidates.len());
+    let mut additions = Vec::new();
     for candidate in candidates {
         let id = identity(&candidate.definition);
-        if !seen.insert(id.clone()) {
+        if !seen.insert(id) {
             return Err(WorldStateError::InvalidWorldSession(
                 "duplicate source identity".into(),
             ));
         }
         // Already admitted definitions retain exact authority even if a newer
         // source read returns changed text or unadmitted future citations.
-        if existing.iter().any(|old| identity(old) == id) {
+        if admitted.contains(id) {
             continue;
         }
         if !bounded_sources(&candidate.source_chapters, upper) {
@@ -119,8 +126,9 @@ fn append<T: Clone>(
                 "invalid complete source authority".into(),
             ));
         }
-        existing.push(candidate.definition.clone());
+        additions.push(&candidate.definition);
     }
+    existing.extend(additions.into_iter().cloned());
     Ok(())
 }
 
@@ -154,37 +162,37 @@ impl WorldState {
             &mut context.characters,
             &delta.characters,
             command.target_chapter,
-            |v| v.id.to_string(),
+            |v| &v.id,
         )?;
         append(
             &mut context.locations,
             &delta.locations,
             command.target_chapter,
-            |v| v.id.clone(),
+            |v| v.id.as_str(),
         )?;
         append(
             &mut context.factions,
             &delta.factions,
             command.target_chapter,
-            |v| v.id.clone(),
+            |v| v.id.as_str(),
         )?;
         append(
             &mut context.hard_rules,
             &delta.hard_rules,
             command.target_chapter,
-            |v| v.id.clone(),
+            |v| v.id.as_str(),
         )?;
         append(
             &mut context.threads,
             &delta.threads,
             command.target_chapter,
-            |v| v.id.clone(),
+            |v| v.id.as_str(),
         )?;
         append(
             &mut context.character_goals,
             &delta.character_goals,
             command.target_chapter,
-            |v| v.id.clone(),
+            |v| v.id.as_str(),
         )?;
         let last_advanced_sequence = session
             .canonical_events
@@ -231,29 +239,23 @@ impl WorldState {
                 .into());
             }
         }
-        let old_ids = context
-            .scheduled_events
-            .iter()
-            .map(|event| event.id.clone())
-            .collect::<std::collections::HashSet<_>>();
+        let prior_event_count = context.scheduled_events.len();
         append(
             &mut context.scheduled_events,
             &delta.scheduled_events,
             command.target_chapter,
-            |v| v.id.clone(),
+            |v| v.id.as_str(),
         )?;
-        for event in &context.scheduled_events {
-            if !old_ids.contains(&event.id) {
-                if event.sequence <= last_advanced_sequence {
-                    return Err(WorldSourceError::OrderConflict.into());
-                }
-                session.canonical_events.push(CanonicalEventState {
-                    event: event.clone(),
-                    status: CanonicalEventStatus::Scheduled,
-                    reason: None,
-                    advanced_at_world_time: None,
-                });
+        for event in &context.scheduled_events[prior_event_count..] {
+            if event.sequence <= last_advanced_sequence {
+                return Err(WorldSourceError::OrderConflict.into());
             }
+            session.canonical_events.push(CanonicalEventState {
+                event: event.clone(),
+                status: CanonicalEventStatus::Scheduled,
+                reason: None,
+                advanced_at_world_time: None,
+            });
         }
         context.scheduled_events.sort_by_key(|event| event.sequence);
         session
@@ -518,6 +520,104 @@ mod tests {
         };
         assert!(candidate.extend_world_source(&stale, &delta(1)).is_err());
         assert_eq!(candidate, state);
+    }
+
+    #[test]
+    fn source_admission_keeps_prior_locations_and_appends_new_locations_in_delta_order() {
+        let mut state = world(255, vec![]);
+        let mut first = delta(255);
+        first.locations = ["west", "east"]
+            .map(|id| location(id, id, vec![256]))
+            .into();
+        let command = |from| WorldSourceCommand {
+            expected_turn_number: 0,
+            expected_source_chapter: from,
+            target_chapter: from + 1,
+        };
+        state.extend_world_source(&command(255), &first).unwrap();
+
+        let prior = state.open_world().unwrap().unwrap();
+        let known = [
+            location("east", "Changed east", vec![258]),
+            location("west", "Changed west", vec![]),
+        ];
+        let new = [
+            location("south", "South bank", (1..=256).collect()),
+            location("north", "North bank", vec![257]),
+        ];
+        let mut source = delta(256);
+        let mut known_event = first.scheduled_events[0].clone();
+        known_event.definition.sequence = 300;
+        known_event.definition.summary = "Changed event".into();
+        known_event.source_chapters = vec![258];
+        source.scheduled_events.push(known_event);
+
+        for (incoming, added) in [
+            ([&known[0], &new[0], &known[1], &new[1]], [&new[0], &new[1]]),
+            ([&new[1], &known[1], &new[0], &known[0]], [&new[1], &new[0]]),
+        ] {
+            source.locations = incoming.map(Clone::clone).into();
+            let mut candidate = state.clone();
+            candidate
+                .extend_world_source(&command(256), &source)
+                .unwrap();
+            let session = candidate.open_world().unwrap().unwrap();
+            let mut expected = prior.context().locations.clone();
+            expected.extend(added.map(|entry| entry.definition.clone()));
+            assert_eq!(session.context().locations, expected);
+            assert_eq!(session.entry_context, prior.entry_context);
+            assert_eq!(session.canonical_events[0], prior.canonical_events[0]);
+            assert_eq!(session.canonical_events.len(), 2);
+        }
+
+        let reject = |source: &WorldSourceDelta, reason| {
+            let mut candidate = state.clone();
+            let error = candidate
+                .extend_world_source(&command(256), source)
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(candidate, state);
+        };
+        for repeated in [&known[0], &new[0]] {
+            source.locations = vec![new[1].clone(), repeated.clone(), repeated.clone()];
+            reject(&source, "duplicate source identity");
+        }
+        for citations in [
+            vec![],
+            vec![0],
+            vec![258],
+            vec![2, 1],
+            vec![2, 2],
+            (1..=257).collect(),
+        ] {
+            source.locations = vec![new[0].clone(), location("late", "Late", citations)];
+            reject(&source, "invalid complete source authority");
+        }
+
+        source.locations = (0..257)
+            .map(|index| location(&format!("location-{index}"), "New place", vec![257]))
+            .collect();
+        reject(&source, "oversized source delta");
+        source.locations.pop();
+        reject(&source, "locations exceeds 256 items");
+
+        source.locations = new.into();
+        source.scheduled_events[0].source_chapters = vec![256];
+        reject(&source, "event authority omits own provenance");
+    }
+
+    fn location(
+        id: &str,
+        name: &str,
+        source_chapters: Vec<i32>,
+    ) -> SourceDefinition<WorldEntityRef> {
+        SourceDefinition {
+            definition: WorldEntityRef {
+                id: id.into(),
+                name: name.into(),
+            },
+            source_chapters,
+        }
     }
 
     #[test]
