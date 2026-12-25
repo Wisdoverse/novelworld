@@ -74,8 +74,13 @@ and an atomic self-identity/chapter guard. Another tab's rewind or identity
 switch cannot be overwritten between that read and the progress write.
 Novel advances reading progress monotonically and reads the exact pinned Canon;
 Narrative admits fully evidenced new definitions and events under the same
-world authority. The original entry, rules, character and committed history
-remain intact. Admission itself performs no generation or dice roll. Subsequent
+world authority. Prior definitions keep their original content, even when a
+later extract repeats an identity with changed text or future citations.
+Narrative rejects duplicate identities within one definition type, including
+duplicates of prior identities. New definitions need complete source citations
+within the target chapter limit. A validation failure leaves the world
+unchanged. The original entry, rules, character and committed history remain
+intact. Admission itself performs no generation or dice roll. Subsequent
 ordinary actions consume the effective source context; the extract may contain
 no newly eligible event, and failed dice checks retain their usual meaning.
 If the admission response is lost, the reader automatically checks the original
