@@ -178,11 +178,8 @@ vi.mock('@/entities/reading-progress', () => ({
   }),
 }));
 
-vi.mock('@/features/chapter-translation', () => ({
-  MAX_CHAPTER_TRANSLATION_BYTES: 48_000,
-  chapterTranslationByteLength: (content: string) => new TextEncoder().encode(content).byteLength,
-  isChapterTranslationSupported: (content: string) => new TextEncoder().encode(content).byteLength <= 48_000,
-  isPredominantlyChinese: (content: string) => content.startsWith('第一章'),
+vi.mock('@/features/chapter-translation', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/chapter-translation')>(),
   useChapterTranslation: (
     _novelId: string,
     _chapterNumber: number,
@@ -549,13 +546,26 @@ describe('ReaderPage progress gate', () => {
     expect(screen.getByText('Chapter two')).toBeTruthy();
   });
 
-  it('does not offer or request translation for an already Chinese chapter', () => {
+  it('enables translation on selection for mixed-script text below the Han threshold', () => {
     mocks.progressError = false;
     mocks.progressChapter = 2;
-    mocks.effectiveContent = '第一章：旅人来到城门。';
+    mocks.effectiveContent = '中Ⅰ';
     render(<ReaderPage />);
 
-    expect(screen.getByText('第一章：旅人来到城门。')).toBeTruthy();
+    expect(screen.getByText('中Ⅰ')).toBeTruthy();
+    expect(mocks.translationQueryEnabled).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '翻译成中文' }));
+    expect(mocks.translationQueryEnabled).toBe(true);
+    expect(screen.getByText('第二章')).toBeTruthy();
+  });
+
+  it.each(['第一章：旅人来到城门。', '中中Ⅰ'])('keeps predominantly Chinese text in source mode (%s)', (source) => {
+    mocks.progressError = false;
+    mocks.progressChapter = 2;
+    mocks.effectiveContent = source;
+    render(<ReaderPage />);
+
+    expect(screen.getByText(source)).toBeTruthy();
     expect(screen.queryByRole('button', { name: '翻译成中文' })).toBeNull();
     expect(mocks.translationQueryEnabled).toBe(false);
   });
