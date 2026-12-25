@@ -247,6 +247,12 @@ database grants, complete timeout/drain behavior, recovery drills, alerting,
 capacity, multi-replica safety, horizontal scaling, or public deployment.
 Those claims require their own runtime or migration evidence.
 
+Run the Agent memory manager tests to check reader prompt selection and memory projection.
+
+```bash
+cargo test --locked -p agent-service --lib domain::services::memory_manager::tests::
+```
+
 For monitoring configuration or notification changes, run:
 
 ```bash
