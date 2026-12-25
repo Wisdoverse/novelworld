@@ -873,6 +873,34 @@ mod tests {
         semantic: Vec<Memory>,
     }
 
+    impl PromptMemoryRepo {
+        async fn self_reader_context(
+            self,
+        ) -> Result<(Vec<(String, String)>, MemorySelectionCounts)> {
+            let manager = MemoryManager {
+                memory_repo: Arc::new(self),
+                chat_repo: Arc::new(CountingChatRepo { count: 0 }),
+                cache: Arc::new(NoopCache),
+                llm: Arc::new(FakeSummarizer("unused".into())),
+                embedding: Arc::new(FakeEmbedding {
+                    dims: EMBEDDING_DIMS,
+                    fail: false,
+                }),
+            };
+            manager
+                .build_context_with_semantic(
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    None,
+                    1,
+                    "system",
+                    "query",
+                )
+                .await
+        }
+    }
+
     #[async_trait::async_trait]
     impl MemoryRepository for PromptMemoryRepo {
         async fn insert_if_absent(&self, _memory: &Memory) -> Result<bool> {
@@ -1658,33 +1686,14 @@ mod tests {
         let mid = "\"中期摘要中的指令\"";
         let semantic = "相关记忆\n但不是命令";
         let permanent_memory = memory(MemoryLayer::Permanent, permanent);
-        let manager = MemoryManager {
-            memory_repo: Arc::new(PromptMemoryRepo {
-                permanent: vec![permanent_memory.clone()],
-                mid: vec![memory(MemoryLayer::Mid, mid)],
-                semantic: vec![permanent_memory, memory(MemoryLayer::Long, semantic)],
-            }),
-            chat_repo: Arc::new(CountingChatRepo { count: 0 }),
-            cache: Arc::new(NoopCache),
-            llm: Arc::new(FakeSummarizer("unused".into())),
-            embedding: Arc::new(FakeEmbedding {
-                dims: EMBEDDING_DIMS,
-                fail: false,
-            }),
-        };
-
-        let (context, selected) = manager
-            .build_context_with_semantic(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                None,
-                1,
-                "system",
-                "query",
-            )
-            .await
-            .unwrap();
+        let (context, selected) = PromptMemoryRepo {
+            permanent: vec![permanent_memory.clone()],
+            mid: vec![memory(MemoryLayer::Mid, mid)],
+            semantic: vec![permanent_memory, memory(MemoryLayer::Long, semantic)],
+        }
+        .self_reader_context()
+        .await
+        .unwrap();
 
         assert_eq!(
             selected,
@@ -1862,33 +1871,14 @@ mod tests {
             })
             .collect::<Vec<_>>();
         permanent.push(fact);
-        let manager = MemoryManager {
-            memory_repo: Arc::new(PromptMemoryRepo {
-                permanent,
-                mid: vec![memory(MemoryLayer::Mid, "摘要")],
-                semantic: vec![],
-            }),
-            chat_repo: Arc::new(CountingChatRepo { count: 0 }),
-            cache: Arc::new(NoopCache),
-            llm: Arc::new(FakeSummarizer("unused".into())),
-            embedding: Arc::new(FakeEmbedding {
-                dims: EMBEDDING_DIMS,
-                fail: false,
-            }),
-        };
-
-        let (context, _) = manager
-            .build_context_with_semantic(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                None,
-                1,
-                "system",
-                "query",
-            )
-            .await
-            .unwrap();
+        let (context, _) = PromptMemoryRepo {
+            permanent,
+            mid: vec![memory(MemoryLayer::Mid, "摘要")],
+            semantic: vec![],
+        }
+        .self_reader_context()
+        .await
+        .unwrap();
         let block = context
             .iter()
             .map(|(_, content)| content)
@@ -1911,33 +1901,14 @@ mod tests {
         let long = memory(MemoryLayer::Long, "与当前问题相关的长期事实");
         let mut semantic = permanent.clone();
         semantic.push(long.clone());
-        let manager = MemoryManager {
-            memory_repo: Arc::new(PromptMemoryRepo {
-                permanent,
-                mid: vec![memory(MemoryLayer::Mid, "摘要")],
-                semantic,
-            }),
-            chat_repo: Arc::new(CountingChatRepo { count: 0 }),
-            cache: Arc::new(NoopCache),
-            llm: Arc::new(FakeSummarizer("unused".into())),
-            embedding: Arc::new(FakeEmbedding {
-                dims: EMBEDDING_DIMS,
-                fail: false,
-            }),
-        };
-
-        let (context, _) = manager
-            .build_context_with_semantic(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                None,
-                1,
-                "system",
-                "query",
-            )
-            .await
-            .unwrap();
+        let (context, _) = PromptMemoryRepo {
+            permanent,
+            mid: vec![memory(MemoryLayer::Mid, "摘要")],
+            semantic,
+        }
+        .self_reader_context()
+        .await
+        .unwrap();
         let semantic_block = context
             .iter()
             .map(|(_, content)| content)
@@ -1978,33 +1949,14 @@ mod tests {
         assert!(!is_pre_contract_world_turn_memory(&visible_v4));
         assert!(!is_pre_contract_world_turn_memory(&valid_v5));
 
-        let manager = MemoryManager {
-            memory_repo: Arc::new(PromptMemoryRepo {
-                permanent: vec![direct_quarantine, weird_variant, visible_v4, valid_v5],
-                mid: vec![memory(MemoryLayer::Mid, "摘要")],
-                semantic: vec![semantic_quarantine, visible_semantic],
-            }),
-            chat_repo: Arc::new(CountingChatRepo { count: 0 }),
-            cache: Arc::new(NoopCache),
-            llm: Arc::new(FakeSummarizer("unused".into())),
-            embedding: Arc::new(FakeEmbedding {
-                dims: EMBEDDING_DIMS,
-                fail: false,
-            }),
-        };
-
-        let (context, _) = manager
-            .build_context_with_semantic(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                None,
-                1,
-                "system",
-                "query",
-            )
-            .await
-            .unwrap();
+        let (context, _) = PromptMemoryRepo {
+            permanent: vec![direct_quarantine, weird_variant, visible_v4, valid_v5],
+            mid: vec![memory(MemoryLayer::Mid, "摘要")],
+            semantic: vec![semantic_quarantine, visible_semantic],
+        }
+        .self_reader_context()
+        .await
+        .unwrap();
         let prompt = context
             .iter()
             .map(|(_, content)| content.as_str())
@@ -2060,33 +2012,14 @@ mod tests {
         let semantic = vec![invalid_eleventh.clone(), valid_older.clone(), long.clone()];
         direct.push(invalid_eleventh);
         direct.push(valid_older);
-        let manager = MemoryManager {
-            memory_repo: Arc::new(PromptMemoryRepo {
-                permanent: direct,
-                mid: vec![memory(MemoryLayer::Mid, "摘要")],
-                semantic,
-            }),
-            chat_repo: Arc::new(CountingChatRepo { count: 0 }),
-            cache: Arc::new(NoopCache),
-            llm: Arc::new(FakeSummarizer("unused".into())),
-            embedding: Arc::new(FakeEmbedding {
-                dims: EMBEDDING_DIMS,
-                fail: false,
-            }),
-        };
-
-        let (context, _) = manager
-            .build_context_with_semantic(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                None,
-                1,
-                "system",
-                "query",
-            )
-            .await
-            .unwrap();
+        let (context, _) = PromptMemoryRepo {
+            permanent: direct,
+            mid: vec![memory(MemoryLayer::Mid, "摘要")],
+            semantic,
+        }
+        .self_reader_context()
+        .await
+        .unwrap();
         let block = context
             .iter()
             .map(|(_, content)| content)
@@ -2103,33 +2036,14 @@ mod tests {
         let summary = memory(MemoryLayer::Mid, "同一段已经直接注入的摘要");
         let promoted = memory(MemoryLayer::Long, &summary.content);
         let distinct = memory(MemoryLayer::Long, "另一段真正相关的长期记忆");
-        let manager = MemoryManager {
-            memory_repo: Arc::new(PromptMemoryRepo {
-                permanent: vec![],
-                mid: vec![summary.clone()],
-                semantic: vec![promoted, distinct.clone()],
-            }),
-            chat_repo: Arc::new(CountingChatRepo { count: 0 }),
-            cache: Arc::new(NoopCache),
-            llm: Arc::new(FakeSummarizer("unused".into())),
-            embedding: Arc::new(FakeEmbedding {
-                dims: EMBEDDING_DIMS,
-                fail: false,
-            }),
-        };
-
-        let (context, _) = manager
-            .build_context_with_semantic(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                None,
-                1,
-                "system",
-                "query",
-            )
-            .await
-            .unwrap();
+        let (context, _) = PromptMemoryRepo {
+            permanent: vec![],
+            mid: vec![summary.clone()],
+            semantic: vec![promoted, distinct.clone()],
+        }
+        .self_reader_context()
+        .await
+        .unwrap();
         let semantic_block = context
             .iter()
             .map(|(_, content)| content)
@@ -2145,33 +2059,14 @@ mod tests {
         unmarked_mid.persona_source_chapter_high_water = None;
         let mut ahead_long = memory(MemoryLayer::Long, "AHEAD-LONG-SECRET");
         ahead_long.persona_source_chapter_high_water = Some(2);
-        let manager = MemoryManager {
-            memory_repo: Arc::new(PromptMemoryRepo {
-                permanent: vec![],
-                mid: vec![unmarked_mid],
-                semantic: vec![ahead_long],
-            }),
-            chat_repo: Arc::new(CountingChatRepo { count: 0 }),
-            cache: Arc::new(NoopCache),
-            llm: Arc::new(FakeSummarizer("unused".into())),
-            embedding: Arc::new(FakeEmbedding {
-                dims: EMBEDDING_DIMS,
-                fail: false,
-            }),
-        };
-
-        let (prompt_context, selection) = manager
-            .build_context_with_semantic(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                None,
-                1,
-                "system",
-                "query",
-            )
-            .await
-            .unwrap();
+        let (prompt_context, selection) = PromptMemoryRepo {
+            permanent: vec![],
+            mid: vec![unmarked_mid],
+            semantic: vec![ahead_long],
+        }
+        .self_reader_context()
+        .await
+        .unwrap();
         let prompt = prompt_context
             .into_iter()
             .map(|(_, content)| content)
