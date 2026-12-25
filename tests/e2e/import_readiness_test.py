@@ -288,7 +288,8 @@ class NativePostgresTest(unittest.TestCase):
     @classmethod
     def sql(cls, sql):
         return cls.command(["docker", "exec", "-i", cls.container, "psql", "-X", "-qAt",
-                            "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "readiness"], sql)
+                            "-h", "127.0.0.1", "-v", "ON_ERROR_STOP=1",
+                            "-U", "postgres", "-d", "readiness"], sql)
 
     @classmethod
     def setUpClass(cls):
@@ -337,6 +338,7 @@ class NativePostgresTest(unittest.TestCase):
         return observer.observe(self.reg_path, self.evidence_path, self.container, "postgres")
 
     def test_actual_schema_clock_statuses_retry_regression_and_missing_rows(self):
+        self.assertEqual(self.sql("SELECT host(inet_server_addr())"), "127.0.0.1")
         before = observer.timestamp(json.loads(self.sql("SELECT to_json(clock_timestamp())")))
         result = self.observe()
         after = observer.timestamp(json.loads(self.sql("SELECT to_json(clock_timestamp())")))

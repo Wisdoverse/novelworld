@@ -756,6 +756,15 @@ access, and `psql` inside the PostgreSQL container. The database role must read
 `novel_import_jobs` and `novels`, and call `pg_control_system()`.
 The tool makes no provider request and changes no application data.
 
+To verify the observer with a disposable PostgreSQL container, run the native tests.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/e2e/import_readiness_test.py --native
+```
+
+The fixture waits for the final PostgreSQL server on container loopback before
+it initializes the schema.
+
 Register the complete selected cohort after its jobs commit and before their
 cutoffs. Use unique novel IDs and the exact job `created_at` values.
 Read timestamps as JSON to retain a supported timezone representation:
