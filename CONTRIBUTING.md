@@ -282,6 +282,28 @@ with its three-claim limit, one summary window with up to three claims, and
 with two accounts and up to two attempts. The check exhausts each bounded model
 and requires named traces for reachable scenarios and deliberate changes that
 break an invariant.
+
+The world model assumes a consistent choice projection and explicit source
+coordinates. It allows one authorized, adjacent advance for the same reader
+and novel. Admission abstracts the checks that authorize the next chapter.
+Both writers take the same world-state row lock before deciding. The model
+treats those authority decisions as atomic and omits network liveness.
+Rust and PostgreSQL behavior require the integration tests below.
+
+No row holds authority at initialization. A grant checks the current source
+and can supersede an expired row. Expiry and renewal keep the source.
+Completion checks it and moves the row to projection-pending. Failure and
+terminal projections release authority. Admission advances the source only
+when no live, expired, or projection-pending row exists. Exact replay returns
+the original journal result even after admission. The model also reaches a
+first grant at the new source.
+
+Every request shape is available for an absent key. For an existing key, all
+unequal requests give the same conflict and preserve durable state. The model
+takes one representative of that outcome. A reply is cleared before the next
+transaction because no transaction reads it. Clearing preserves durable state,
+and all reply values remain observable for the invariants and witnesses.
+
 The world model includes a change in protagonist visibility between two
 projection attempts. A lost acknowledgement and a reader rewind can leave one
 stored fact on a turn whose projection ends as `skipped`.
