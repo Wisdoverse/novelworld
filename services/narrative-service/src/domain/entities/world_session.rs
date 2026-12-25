@@ -2771,208 +2771,194 @@ mod tests {
     }
 
     #[test]
-    fn action_targets_are_bounded_and_the_player_is_always_the_actor() {
-        let character_id = Uuid::new_v4();
+    fn action_targets_are_bounded_by_the_committed_context() {
+        use super::WorldActionKind::*;
+
+        let character_id = Uuid::from_u128(1);
+        let character = character_id.to_string();
+        let unknown_actor = Uuid::from_u128(2).to_string();
         let context = context(character_id);
-
-        WorldAction {
-            kind: WorldActionKind::Travel,
-            target_id: Some("gate".into()),
-            intent: "赶到城门".into(),
-        }
-        .validate(&context)
-        .unwrap();
-        WorldAction {
-            kind: WorldActionKind::Converse,
-            target_id: Some(character_id.to_string()),
-            intent: "询问守城计划".into(),
-        }
-        .validate(&context)
-        .unwrap();
-        assert!(WorldAction {
-            kind: WorldActionKind::Travel,
-            target_id: Some("future-palace".into()),
-            intent: "越过边界".into(),
-        }
-        .validate(&context)
-        .is_err());
-
         let mut dead = context.clone();
         dead.dead_character_ids.push(character_id);
-        assert!(WorldAction {
-            kind: WorldActionKind::Ally,
-            target_id: Some(character_id.to_string()),
-            intent: "与死者结盟".into(),
+        let validate = |kind, target: Option<&str>, source: &WorldEntryContext| {
+            WorldAction {
+                kind,
+                target_id: target.map(str::to_owned),
+                intent: "尝试行动".into(),
+            }
+            .validate(source)
+        };
+
+        for (kind, visible, unknown, allows_missing) in [
+            (Travel, "gate", "future-palace", false),
+            (Investigate, "spy", "phantom-target", false),
+            (Converse, character.as_str(), unknown_actor.as_str(), false),
+            (Ally, character.as_str(), unknown_actor.as_str(), false),
+            (Oppose, character.as_str(), unknown_actor.as_str(), false),
+            (AdvanceThread, "spy", "phantom-thread", false),
+            (ResolveThread, "spy", "phantom-thread", false),
+            (PursueGoal, "hold-gate", "phantom-goal", true),
+        ] {
+            assert_eq!(validate(kind, Some(visible), &context), Ok(()), "{kind:?}");
+            assert!(validate(kind, Some(unknown), &context).is_err(), "{kind:?}");
+            assert_eq!(
+                validate(kind, None, &context).is_ok(),
+                allows_missing,
+                "{kind:?} without a target"
+            );
         }
-        .validate(&dead)
-        .is_err());
+        for kind in [Converse, Ally, Oppose] {
+            assert!(
+                validate(kind, Some("not-a-uuid"), &context).is_err(),
+                "{kind:?}"
+            );
+            assert!(validate(kind, Some(&character), &dead).is_err(), "{kind:?}");
+        }
+        for visible in ["gate", "siege"] {
+            assert_eq!(validate(Investigate, Some(visible), &context), Ok(()));
+        }
     }
 
     #[test]
-    fn normalization_strips_a_drifting_location_from_non_travel_actions() {
-        let session = WorldSession::from_context(&context(Uuid::new_v4())).unwrap();
-        let mut transition = WorldTurnTransition {
-            schema_version: WORLD_TURN_SCHEMA_VERSION,
-            prompt_version: WORLD_TURN_PROMPT_VERSION.into(),
-            canon_model_version: 1,
-            canonical_checkpoint_chapter: 1,
-            rendered_narrative: "你按下决心，沿着旧地图继续前行。".into(),
-            events: vec![],
-            relationship_changes: vec![],
-            location_changes: vec![],
-            thread_changes: vec![],
-            player_location_id: Some("north-tower".into()),
-            inventory_additions: vec![],
-            inventory_removals: vec![],
-            knowledge_discoveries: vec![],
-            faction_changes: vec![],
-            attribute_changes: vec![],
-            canonical_event_change: None,
-        };
-        // A drifting non-travel action that set the player location is corrected.
-        normalize_transition(
-            &mut transition,
-            &WorldAction {
-                kind: WorldActionKind::PursueGoal,
-                target_id: None,
-                intent: "绘制地下回廊".into(),
-            },
-            &session,
-            None,
-        );
-        assert!(transition.player_location_id.is_none());
-        // A travel action keeps its destination (reset the drift first).
-        transition.player_location_id = Some("north-tower".into());
-        normalize_transition(
-            &mut transition,
-            &WorldAction {
-                kind: WorldActionKind::Travel,
-                target_id: Some("north-tower".into()),
-                intent: "前往北塔".into(),
-            },
-            &session,
-            None,
-        );
-        assert_eq!(
-            transition.player_location_id.as_deref(),
-            Some("north-tower")
-        );
-    }
+    fn only_successful_travel_commits_the_requested_destination() {
+        use super::WorldActionKind::*;
 
-    #[test]
-    fn travel_transition_carries_the_destination_and_others_carry_none() {
-        let character_id = Uuid::new_v4();
-        let context = context(character_id);
-        let session = state(&context).open_world().unwrap().unwrap();
-        let travel = WorldAction {
-            kind: WorldActionKind::Travel,
-            target_id: Some("gate".into()),
-            intent: "赶到城门".into(),
-        };
-        let mut transition = WorldTurnTransition {
-            schema_version: WORLD_TURN_SCHEMA_VERSION,
-            prompt_version: WORLD_TURN_PROMPT_VERSION.into(),
-            canon_model_version: context.model_version,
-            canonical_checkpoint_chapter: context.checkpoint_chapter,
-            rendered_narrative: "你赶到城门。".into(),
-            events: vec![
-                TransitionEvent {
-                    summary: "你赶到城门".into(),
-                    actor_character_ids: vec![],
-                    location_id: Some("gate".into()),
-                },
-                TransitionEvent {
-                    summary: "守门人继续布防".into(),
-                    actor_character_ids: vec![character_id],
-                    location_id: Some("gate".into()),
-                },
-            ],
-            relationship_changes: vec![],
-            location_changes: vec![],
-            thread_changes: vec![],
-            player_location_id: None,
-            inventory_additions: vec![],
-            inventory_removals: vec![],
-            knowledge_discoveries: vec![],
-            faction_changes: vec![],
-            attribute_changes: vec![],
-            canonical_event_change: None,
-        };
-        // Travel without the destination is rejected.
-        assert!(transition
-            .validate_against(&travel, &context, &session)
-            .is_err());
-        // Regression (H4 contract tests): a travel transition naming the
-        // destination must pass — the location guard used to reject it.
-        transition.player_location_id = Some("gate".into());
-        assert!(transition
-            .validate_against(&travel, &context, &session)
-            .is_ok());
-        // A non-travel action must not carry a destination.
-        transition.player_location_id = None;
-        let investigate = WorldAction {
-            kind: WorldActionKind::Investigate,
-            target_id: Some("spy".into()),
-            intent: "调查内应".into(),
-        };
-        assert!(transition
-            .validate_against(&investigate, &context, &session)
-            .is_ok());
-        transition.player_location_id = Some("gate".into());
-        assert!(transition
-            .validate_against(&investigate, &context, &session)
-            .is_err());
-    }
+        let character_id = Uuid::from_u128(1);
+        let character = character_id.to_string();
+        let mut context = context(character_id);
+        for (id, name) in [("north-tower", "北塔"), ("market", "市集")] {
+            context.locations.push(WorldEntityRef {
+                id: id.into(),
+                name: name.into(),
+            });
+        }
+        let narrative = state(&context);
+        let (advanced, template) = advanced_state(&context);
+        let rules = advanced.player_entity().unwrap().unwrap().rules;
+        let turn_id = Uuid::from_u128(2);
 
-    #[test]
-    fn action_rejects_unknown_targets_for_every_kind() {
-        let character_id = Uuid::new_v4();
-        let context = context(character_id);
-        // Unknown location, thread, investigate target, and goal are all
-        // rejected against the committed entry context.
-        assert!(WorldAction {
-            kind: WorldActionKind::Travel,
-            target_id: Some("nowhere".into()),
-            intent: "前往不存在的地点".into(),
+        for (kind, target, successful_destination) in [
+            (Travel, Some("north-tower"), Some("north-tower")),
+            (PursueGoal, None, None),
+            (Investigate, Some("spy"), None),
+            (Converse, Some(character.as_str()), None),
+            (Ally, Some(character.as_str()), None),
+            (Oppose, Some(character.as_str()), None),
+            (AdvanceThread, Some("spy"), None),
+            (ResolveThread, Some("spy"), None),
+        ] {
+            let action = WorldAction {
+                kind,
+                target_id: target.map(str::to_owned),
+                intent: "尝试推进计划".into(),
+            };
+            let mut proposal = serde_json::json!({
+                "schema_version": 1,
+                "rendered_narrative": "你在城门尝试推进计划。",
+                "events": [
+                    {"summary": "玩家开始行动", "actor_character_ids": [], "location_id": "gate"},
+                    {"summary": "守门人继续布防", "actor_character_ids": [character_id], "location_id": "gate"}
+                ]
+            });
+            match kind {
+                Ally | Oppose => {
+                    let delta = if kind == Ally { 1 } else { -1 };
+                    proposal["relationship_changes"] = serde_json::json!([
+                        {"character_id": character_id, "delta": delta, "reason": "守门人回应计划"}
+                    ]);
+                }
+                AdvanceThread | ResolveThread => {
+                    let status = if kind == AdvanceThread {
+                        "open"
+                    } else {
+                        "resolved"
+                    };
+                    proposal["thread_changes"] = serde_json::json!([
+                        {"thread_id": "spy", "status": status, "description": "已经取得新线索"}
+                    ]);
+                }
+                _ => {}
+            }
+
+            let success = resolve_action_check(&template, &rules, kind, 20).unwrap();
+            let failure = resolve_action_check(&template, &rules, kind, 1).unwrap();
+            for (initial, resolution, succeeds) in [
+                (&narrative, None, true),
+                (&advanced, Some(&success), true),
+                (&advanced, Some(&failure), false),
+            ] {
+                let session = initial.open_world().unwrap().unwrap();
+                let parse = |destination: Option<&str>| {
+                    let mut raw = proposal.clone();
+                    if let Some(location) = destination {
+                        raw["player_location_id"] = location.into();
+                    }
+                    parse_world_turn_transition_with_check(
+                        &raw.to_string(),
+                        &action,
+                        &context,
+                        &session,
+                        resolution,
+                    )
+                };
+                let expected = successful_destination.filter(|_| succeeds);
+                let stored = parse(expected).unwrap_or_else(|error| {
+                    panic!("{kind:?}, check {resolution:?}: valid destination {expected:?} rejected: {error}")
+                });
+                for proposed in [None, Some("north-tower"), Some("market"), Some("nowhere")] {
+                    let case = format!(
+                        "{kind:?}, check {:?}, destination {proposed:?}",
+                        resolution.map(|check| check.succeeded)
+                    );
+                    let travel_rejection = "travel must move the player to the requested location";
+                    let parsed = parse(proposed);
+                    if expected.is_some() && proposed != expected {
+                        assert_eq!(parsed.unwrap_err().0, travel_rejection, "{case}");
+                    } else {
+                        let transition = parsed.unwrap_or_else(|error| panic!("{case}: {error}"));
+                        assert_eq!(transition.player_location_id.as_deref(), expected, "{case}");
+                        let mut world = initial.clone();
+                        world
+                            .apply_world_turn_with_check(
+                                turn_id,
+                                &action,
+                                &transition,
+                                &context,
+                                resolution,
+                            )
+                            .unwrap_or_else(|error| panic!("{case}: {error}"));
+                        let player = world.player_entity().unwrap().unwrap();
+                        assert_eq!(
+                            player.location_id.as_deref(),
+                            expected.or(Some("gate")),
+                            "{case}"
+                        );
+                    }
+
+                    if proposed != expected {
+                        let rejection = if !succeeds {
+                            "failed action must not change player state"
+                        } else if successful_destination.is_some() {
+                            travel_rejection
+                        } else {
+                            "only travel may change the player location"
+                        };
+                        let mut forged = stored.clone();
+                        forged.player_location_id = proposed.map(str::to_owned);
+                        let mut replay = initial.clone();
+                        let result = replay.apply_world_turn_with_check(
+                            turn_id, &action, &forged, &context, resolution,
+                        );
+                        assert!(
+                            matches!(&result, Err(WorldStateError::InvalidWorldSession(message))
+                                if *message == WorldSessionError(rejection.into()).to_string()),
+                            "{case}: expected {rejection}, got {result:?}"
+                        );
+                        assert_eq!(&replay, initial, "{case}: rejected replay changed state");
+                    }
+                }
+            }
         }
-        .validate(&context)
-        .is_err());
-        assert!(WorldAction {
-            kind: WorldActionKind::ResolveThread,
-            target_id: Some("phantom-thread".into()),
-            intent: "处理不存在的线索".into(),
-        }
-        .validate(&context)
-        .is_err());
-        assert!(WorldAction {
-            kind: WorldActionKind::Investigate,
-            target_id: Some("phantom-target".into()),
-            intent: "调查不存在的对象".into(),
-        }
-        .validate(&context)
-        .is_err());
-        assert!(WorldAction {
-            kind: WorldActionKind::PursueGoal,
-            target_id: Some("phantom-goal".into()),
-            intent: "追求不存在的目标".into(),
-        }
-        .validate(&context)
-        .is_err());
-        // Character targets must be UUIDs that exist and live in the context.
-        assert!(WorldAction {
-            kind: WorldActionKind::Converse,
-            target_id: Some("not-a-uuid".into()),
-            intent: "与不存在的人交谈".into(),
-        }
-        .validate(&context)
-        .is_err());
-        assert!(WorldAction {
-            kind: WorldActionKind::Converse,
-            target_id: Some(Uuid::new_v4().to_string()),
-            intent: "与未知角色交谈".into(),
-        }
-        .validate(&context)
-        .is_err());
     }
 
     #[test]
