@@ -166,6 +166,35 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
         lifecycle.docker = mock.Mock(side_effect=docker)
         return lifecycle, present
 
+    def test_image_cleanup_removes_exact_owned_references_across_registry_sizes(self):
+        repository = "registry/nwq-abcdef1234/service"
+        image_id = "shared-id"
+        aliases = {"source/service:release": image_id, "source/service@sha256:" + "b" * 64: image_id}
+        for size in (0, 1, 2, 8, 48):
+            with self.subTest(size=size):
+                if size == 2:
+                    digest = repository + "@sha256:" + "a" * 64
+                    removable = {digest: image_id}
+                    refs = {repository + ":fixture": image_id, **removable}
+                else:
+                    removable = {f"{repository}-{index}:fixture": image_id for index in range(size)}
+                    refs = removable
+                lifecycle, present = self.image_cleanup(refs, {**aliases, **removable})
+                lifecycle.source_images = aliases
+
+                self.assertEqual(lifecycle.cleanup_images(), [])
+                self.assertEqual(present, aliases)
+                calls = lifecycle.docker.call_args_list
+                self.assertCountEqual([call.args[-1] for call in calls if call.args[:2] == ("image", "rm")], removable)
+                if size == 0:
+                    lifecycle.docker.assert_not_called()
+                else:
+                    self.assertEqual(
+                        [call.args for call in calls if call.args[:2] == ("image", "ls")],
+                        [("image", "ls", "--all", "--digests", "--format",
+                          "{{.Repository}}:{{.Tag}} {{.Repository}}@{{.Digest}}")],
+                    )
+
     def test_image_cleanup_checks_remaining_refs_and_verifies_applied_timeout(self):
         tag = "registry/nwq-abcdef1234/service-a:fixture"
         digest = tag.rsplit(":", 1)[0] + "@sha256:" + "a" * 64
