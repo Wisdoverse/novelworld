@@ -235,7 +235,7 @@ cargo run --locked -p architecture-check -- self-test
 cargo run --locked -p architecture-check -- check
 cargo check --workspace --exclude integration-tests
 cargo test --workspace --exclude integration-tests
-cargo clippy --workspace --exclude integration-tests --all-targets -- -D warnings
+cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -D warnings
 ```
 
 The backend architecture gate is static source evidence. It does not prove
