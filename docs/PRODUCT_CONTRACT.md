@@ -231,6 +231,12 @@ qualified through the frozen H3 plus independent-human corpus, not claimed as
 general server-side natural-language enforcement. NovelWorld does not claim a
 keyword blacklist or a general natural-language rules engine.
 
+Novel and H1 evaluation share Canon's name key for character extraction.
+The key joins whitespace-separated words with one space and uses Unicode lowercase.
+The merge keeps the first profile's display name and preserves distinct source spellings.
+Canonical names take precedence over aliases.
+A shared alias alone cannot merge two characters, and an ambiguous alias cannot resolve a relationship endpoint.
+
 A partial character response identifies the character with
 `id`, `novel_id`, a canonical `name` proven in its first-appearance source
 chapter, and `first_appearance_chapter`. Alias-only evidence does not authorize

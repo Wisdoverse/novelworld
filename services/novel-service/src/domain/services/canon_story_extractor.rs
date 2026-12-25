@@ -1589,7 +1589,7 @@ fn text(name: &str, value: &str) -> Result<(), CanonExtractionError> {
     Ok(())
 }
 
-fn normalize(value: &str) -> String {
+pub(super) fn normalize(value: &str) -> String {
     value
         .split_whitespace()
         .collect::<Vec<_>>()

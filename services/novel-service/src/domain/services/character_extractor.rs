@@ -2,6 +2,7 @@ use std::{borrow::Cow, collections::HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::canon_story_extractor::normalize as name_key;
 use crate::domain::entities::chapter::Chapter;
 
 const SUMMARY_SAMPLE_BYTES: usize = 8_000;
@@ -490,11 +491,11 @@ pub fn validate_extraction(result: &ExtractionResult) -> Result<(), ExtractionVa
         .characters
         .iter()
         .flat_map(|character| std::iter::once(&character.name).chain(&character.aliases))
-        .map(|name| name.trim().to_lowercase())
+        .map(|name| name_key(name))
         .collect::<HashSet<_>>();
     for relationship in &result.relationships {
-        if !names.contains(&relationship.from_character.trim().to_lowercase())
-            || !names.contains(&relationship.to_character.trim().to_lowercase())
+        if !names.contains(&name_key(&relationship.from_character))
+            || !names.contains(&name_key(&relationship.to_character))
         {
             return invalid("relationship endpoints must occur in characters names or aliases");
         }
@@ -607,16 +608,34 @@ fn invalid<T>(message: impl Into<String>) -> Result<T, ExtractionValidationError
     Err(ExtractionValidationError(message.into()))
 }
 
+struct MergeCandidate {
+    character: ExtractedCharacter,
+    key: String,
+    alias_keys: HashSet<String>,
+    mentions: usize,
+}
+
+fn resolve_candidate(
+    key: &str,
+    incoming_aliases: Option<&HashSet<String>>,
+    candidates: &[MergeCandidate],
+) -> Option<usize> {
+    if let Some(index) = candidates.iter().position(|candidate| candidate.key == key) {
+        return Some(index);
+    }
+    let mut matches = candidates.iter().enumerate().filter(|(_, candidate)| {
+        candidate.alias_keys.contains(key)
+            || incoming_aliases.is_some_and(|aliases| aliases.contains(&candidate.key))
+    });
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
 pub fn merge_extractions(
     mut base: ExtractionResult,
     chunks: Vec<ChunkExtractionResult>,
 ) -> ExtractionResult {
-    struct Candidate {
-        character: ExtractedCharacter,
-        mentions: usize,
-    }
-
-    let mut merged: Vec<Candidate> = Vec::new();
+    let mut merged = Vec::new();
     let mut relationships = std::mem::take(&mut base.relationships);
     let batches = std::iter::once(std::mem::take(&mut base.characters)).chain(
         chunks.into_iter().map(|chunk| {
@@ -628,15 +647,23 @@ pub fn merge_extractions(
     for batch in batches {
         for mut character in batch {
             normalize_character(&mut character);
-            if let Some(existing) = merged
-                .iter_mut()
-                .find(|candidate| same_character(&candidate.character, &character))
-            {
+            let key = name_key(&character.name);
+            let alias_keys = character
+                .aliases
+                .iter()
+                .map(|alias| name_key(alias))
+                .collect();
+            if let Some(index) = resolve_candidate(&key, Some(&alias_keys), &merged) {
+                let existing = &mut merged[index];
+                existing.alias_keys.insert(key);
+                existing.alias_keys.extend(alias_keys);
                 merge_character(&mut existing.character, character);
                 existing.mentions += 1;
             } else {
-                merged.push(Candidate {
+                merged.push(MergeCandidate {
                     character,
+                    key,
+                    alias_keys,
                     mentions: 1,
                 });
             }
@@ -662,34 +689,36 @@ pub fn merge_extractions(
     // uncapped character in canon output fails the existing fail-closed
     // validation with a bounded retryable error.
     merged.truncate(MAX_EXTRACTED_CHARACTERS);
-    base.characters = merged
-        .into_iter()
-        .map(|candidate| candidate.character)
-        .collect();
-
     let mut seen = HashSet::new();
     base.relationships = relationships
         .into_iter()
         .filter_map(|mut relationship| {
-            relationship.from_character =
-                canonical_name(&relationship.from_character, &base.characters)?;
-            relationship.to_character =
-                canonical_name(&relationship.to_character, &base.characters)?;
-            relationship.relationship_type = relationship.relationship_type.trim().to_owned();
-            relationship.description = relationship.description.trim().to_owned();
-            if relationship.from_character == relationship.to_character {
+            let from = resolve_candidate(&name_key(&relationship.from_character), None, &merged)?;
+            let to = resolve_candidate(&name_key(&relationship.to_character), None, &merged)?;
+            if from == to {
                 return None;
             }
+            relationship.relationship_type = relationship.relationship_type.trim().to_owned();
+            relationship.description = relationship.description.trim().to_owned();
             // Only an identical statement is a duplicate: a same-type change in
             // authority or obligation carries a different description.
             let key = (
-                relationship.from_character.to_lowercase(),
-                relationship.to_character.to_lowercase(),
+                from,
+                to,
                 relationship.relationship_type.to_lowercase(),
                 relationship.description.clone(),
             );
-            seen.insert(key).then_some(relationship)
+            if !seen.insert(key) {
+                return None;
+            }
+            relationship.from_character = merged[from].character.name.clone();
+            relationship.to_character = merged[to].character.name.clone();
+            Some(relationship)
         })
+        .collect();
+    base.characters = merged
+        .into_iter()
+        .map(|candidate| candidate.character)
         .collect();
     base.world_summary = base.world_summary.trim().to_owned();
     base.genre = base.genre.trim().to_owned();
@@ -710,20 +739,14 @@ fn normalize_character(character: &mut ExtractedCharacter) {
         .aliases
         .drain(..)
         .map(|alias| alias.trim().to_owned())
-        .filter(|alias| {
-            !alias.is_empty() && alias != &character.name && seen.insert(alias.to_lowercase())
-        })
+        .filter(|alias| !alias.is_empty() && alias != &character.name && seen.insert(alias.clone()))
         .collect();
 }
 
 fn merge_character(existing: &mut ExtractedCharacter, incoming: ExtractedCharacter) {
-    for alias in std::iter::once(incoming.name.clone()).chain(incoming.aliases) {
-        if alias != existing.name
-            && !existing
-                .aliases
-                .iter()
-                .any(|current| current.eq_ignore_ascii_case(&alias))
-        {
+    // Distinct spellings can supply different lexical source evidence.
+    for alias in std::iter::once(incoming.name).chain(incoming.aliases) {
+        if alias != existing.name && !existing.aliases.contains(&alias) {
             existing.aliases.push(alias);
         }
     }
@@ -757,36 +780,6 @@ fn role_rank(role: &str) -> u8 {
         "supporting" => 2,
         _ => 1,
     }
-}
-
-fn same_character(left: &ExtractedCharacter, right: &ExtractedCharacter) -> bool {
-    left.name.eq_ignore_ascii_case(&right.name)
-        || left
-            .aliases
-            .iter()
-            .any(|alias| alias.eq_ignore_ascii_case(&right.name))
-        || right
-            .aliases
-            .iter()
-            .any(|alias| alias.eq_ignore_ascii_case(&left.name))
-}
-
-fn canonical_name(name: &str, characters: &[ExtractedCharacter]) -> Option<String> {
-    let key = name.trim().to_lowercase();
-    if let Some(character) = characters
-        .iter()
-        .find(|character| character.name.to_lowercase() == key)
-    {
-        return Some(character.name.clone());
-    }
-    let mut matches = characters.iter().filter(|character| {
-        character
-            .aliases
-            .iter()
-            .any(|alias| alias.trim().to_lowercase() == key)
-    });
-    let character = matches.next()?;
-    matches.next().is_none().then(|| character.name.clone())
 }
 
 pub fn find_first_appearance(
@@ -1209,27 +1202,182 @@ mod tests {
     }
 
     #[test]
-    fn merge_uses_aliases_without_replacing_an_earlier_profile() {
-        let mut brief = character("姑娘", &["沈知微"], "supporting");
-        brief.description = "short".into();
-        let mut detailed = character("沈知微", &["姑娘"], "protagonist");
-        detailed.description = "a much richer description".into();
-        let result = merge_extractions(
-            ExtractionResult {
-                characters: vec![brief],
-                world_summary: "world".into(),
-                genre: "fantasy".into(),
-                relationships: vec![],
+    fn merged_name_variants_resolve_to_one_character_in_canon() {
+        use crate::domain::{
+            entities::character::Character,
+            services::canon_story_extractor::{
+                assemble_model, canonicalize_character_references, parse_chunk, CanonSourceChunk,
             },
-            vec![ChunkExtractionResult {
-                characters: vec![detailed],
-                relationships: vec![],
-            }],
-        );
+        };
+        use serde_json::json;
 
-        assert_eq!(result.characters.len(), 1);
-        assert_eq!(result.characters[0].role, "protagonist");
-        assert_eq!(result.characters[0].description, "short");
+        for (one, other) in [
+            ("Élodie", "élodie"),
+            ("Mary  Jane", "Mary Jane"),
+            ("林　月", "林 月"),
+            ("Ada", "ada"),
+        ] {
+            for (first, later) in [(one, other), (other, one)] {
+                let chunks = vec![
+                    ChunkExtractionResult {
+                        characters: vec![
+                            character(first, &["The  Captain"], "supporting"),
+                            character("Bob", &["THE CAPTAIN"], "minor"),
+                        ],
+                        relationships: vec![],
+                    },
+                    ChunkExtractionResult {
+                        characters: vec![character(later, &[], "protagonist")],
+                        relationships: vec![],
+                    },
+                ];
+                for chunk in &chunks {
+                    validate_chunk_extraction(chunk).unwrap();
+                }
+                let merged = merge_extractions(
+                    ExtractionResult {
+                        characters: vec![],
+                        relationships: vec![],
+                        world_summary: "The crossing".into(),
+                        genre: "fantasy".into(),
+                    },
+                    chunks,
+                );
+                validate_extraction(&merged).unwrap();
+                let novel_id = Uuid::new_v4();
+                let source = format!("{later} and Bob returned together.");
+                let chapters = [chapter(1, &format!("{first} left.")), chapter(2, &source)];
+                let characters = merged
+                    .characters
+                    .iter()
+                    .map(|extracted| {
+                        let mut record = Character::from_extraction(
+                            novel_id,
+                            extracted,
+                            &merged.world_summary,
+                            "The crossing",
+                        )
+                        .unwrap();
+                        record.first_appearance_chapter =
+                            find_first_appearance(extracted, &merged.characters, &chapters);
+                        assert!(record.first_appearance_chapter.is_some());
+                        record
+                    })
+                    .collect::<Vec<_>>();
+                let chunk = CanonSourceChunk {
+                    chapter_number: 2,
+                    chunk_index: 0,
+                    is_final: true,
+                    content: source.clone(),
+                };
+                let evidence = json!({"excerpt": source, "confidence": 0.9});
+                let mut facts = parse_chunk(
+                    &json!({
+                        "arc": {
+                            "key": "crossing", "title": "Crossing",
+                            "summary": "A crossing", "evidence": evidence
+                        },
+                        "events": [{
+                            "summary": "The traveler returns.",
+                            "characters": [later, "BOB", "the Captain"],
+                            "evidence": evidence
+                        }],
+                        "relationships": [
+                            {
+                                "from_character": later, "to_character": "BOB", "kind": "ally",
+                                "description": "They returned together.", "evidence": evidence
+                            },
+                            {
+                                "from_character": "the Captain", "to_character": "BOB", "kind": "ally",
+                                "description": "Ambiguous title.", "evidence": evidence
+                            }
+                        ],
+                        "ending": {"summary": "The travelers are home.", "evidence": evidence}
+                    })
+                    .to_string(),
+                    &chunk,
+                )
+                .unwrap();
+                canonicalize_character_references(&mut facts, &characters)
+                    .unwrap_or_else(|error| panic!("{first:?} then {later:?}: {error}"));
+                assert_eq!(characters.len(), 2);
+                assert_eq!(characters[0].name, first);
+                assert_eq!(characters[1].name, "Bob");
+                assert_eq!(characters[0].first_appearance_chapter, Some(1));
+                assert_eq!(merged.characters[0].role, "protagonist");
+                assert_eq!(facts.events[0].characters, [first, "Bob"]);
+                let model = assemble_model(novel_id, 1, &[(chunk, facts)], &characters).unwrap();
+                assert_eq!(
+                    model.content.events[0].character_ids,
+                    [characters[0].id, characters[1].id]
+                );
+                assert_eq!(model.content.relationships.len(), 1);
+                assert_eq!(
+                    model.content.relationships[0].from_character_id,
+                    characters[0].id
+                );
+                assert_eq!(
+                    model.content.relationships[0].to_character_id,
+                    characters[1].id
+                );
+
+                if !first.eq_ignore_ascii_case(later) {
+                    // The later spelling is source evidence for import, but cannot
+                    // prove the display name for a partial reader response.
+                    let later_only = &chapters[1..];
+                    assert_eq!(
+                        find_first_appearance(
+                            &merged.characters[0],
+                            &merged.characters,
+                            later_only
+                        ),
+                        Some(2)
+                    );
+                    assert!(!text_contains_name(
+                        &later_only[0].content,
+                        first,
+                        &HashSet::from([first, later]),
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merge_uses_aliases_without_replacing_an_earlier_profile() {
+        for reverse in [false, true] {
+            let mut first = character("Élodie  Laurent", &[], "supporting");
+            first.description = "early profile".into();
+            first.speaking_style.clear();
+            let mut later = character("The Scout", &[], "protagonist");
+            if reverse {
+                later.aliases.push("élodie Laurent".into());
+            } else {
+                first.aliases.push("the  Scout".into());
+            }
+            later.first_appearance_chapter = Some(1);
+            let result = merge_extractions(
+                ExtractionResult {
+                    characters: vec![first],
+                    world_summary: "world".into(),
+                    genre: "fantasy".into(),
+                    relationships: vec![],
+                },
+                vec![ChunkExtractionResult {
+                    characters: vec![later],
+                    relationships: vec![],
+                }],
+            );
+
+            assert_eq!(result.characters.len(), 1);
+            let merged = &result.characters[0];
+            assert_eq!(merged.name, "Élodie  Laurent");
+            assert!(merged.aliases.iter().any(|alias| alias == "The Scout"));
+            assert_eq!(merged.description, "early profile");
+            assert_eq!(merged.speaking_style, "speaking style");
+            assert_eq!(merged.first_appearance_chapter, Some(1));
+            assert_eq!(merged.role, "protagonist");
+        }
     }
 
     #[test]
@@ -1258,24 +1406,46 @@ mod tests {
     }
 
     #[test]
-    fn merge_fills_a_missing_optional_profile_field() {
-        let mut first = character("沈知微", &[], "protagonist");
-        first.speaking_style.clear();
-        let later = character("沈知微", &[], "protagonist");
-        let result = merge_extractions(
+    fn normalized_relationship_endpoints_prefer_canonical_names_and_unique_aliases() {
+        let relationship = |from: &str, to: &str, description: &str| CharacterRelationship {
+            from_character: from.into(),
+            to_character: to.into(),
+            relationship_type: "ally".into(),
+            description: description.into(),
+            strength: 50,
+            first_appearance_chapter: Some(2),
+        };
+        let merged = merge_extractions(
             ExtractionResult {
-                characters: vec![first],
+                characters: vec![
+                    character("何进", &["The  General", "North  Gate"], "minor"),
+                    character("曹爽", &["the General"], "minor"),
+                    character("Élodie", &[], "minor"),
+                ],
                 world_summary: "world".into(),
                 genre: "fantasy".into(),
                 relationships: vec![],
             },
             vec![ChunkExtractionResult {
-                characters: vec![later],
-                relationships: vec![],
+                characters: vec![
+                    character("何进", &["élodie"], "minor"),
+                    character("ÉLODIE", &[], "protagonist"),
+                ],
+                relationships: vec![
+                    relationship("THE GENERAL", "Élodie", "ambiguous title"),
+                    relationship("NORTH GATE", "ÉLODIE", "the alliance"),
+                    relationship("何进", "élodie", "the alliance"),
+                    relationship("North Gate", "何进", "self relationship"),
+                ],
             }],
         );
-
-        assert_eq!(result.characters[0].speaking_style, "speaking style");
+        assert_eq!(merged.characters.len(), 3);
+        assert_eq!(merged.characters[0].name, "Élodie");
+        assert_eq!(merged.characters[0].role, "protagonist");
+        assert_eq!(merged.relationships.len(), 1);
+        assert_eq!(merged.relationships[0].from_character, "何进");
+        assert_eq!(merged.relationships[0].to_character, "Élodie");
+        assert_eq!(merged.relationships[0].description, "the alliance");
     }
 
     #[test]
@@ -1662,13 +1832,13 @@ mod tests {
     fn complete_relationship_references_are_closed_without_restricting_chunks() {
         let complete = ExtractionResult {
             characters: vec![
-                character(" Alice ", &[" Ally "], "protagonist"),
+                character(" Alice ", &[" Ally  Oak "], "protagonist"),
                 character("Bob", &[], "supporting"),
             ],
             world_summary: "world".into(),
             genre: "fantasy".into(),
             relationships: vec![CharacterRelationship {
-                from_character: " ally ".into(),
+                from_character: " ALLY OAK ".into(),
                 to_character: " BOB ".into(),
                 relationship_type: "friend".into(),
                 description: "source-backed friendship".into(),

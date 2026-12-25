@@ -81,9 +81,9 @@ state in two places.
 | §5.2 — chapter-boundary repair checks the full planned import budget before replacing chapters and lore chunks | Verified | H1 | E1 and E2. The [PostgreSQL import regression](../tests/integration/tests/repository_contracts.rs) exercises the production handler with synthetic boundary responses. An over-budget candidate preserves the accepted chapter and chunk rows and records `processing_budget_exceeded`. An in-budget candidate replaces them |
 | §5.2 — provider calls across attempts stay inside the approved `import-provider-budget-v1` policy; ceiling jobs terminate with `budget_exhausted` and are never reclaimed | Verified | H1 | E1, E2; `claim_import` refuses the (ceiling+1)-th claim and terminally marks the job in one transaction, recovery excludes it, the retry endpoint surfaces the re-upload guidance without a provider call, and the kill drill asserts its forced attempts stay inside the ceiling (#129) |
 | §5.3 — non-empty, sequential chapters | Verified | H1 | E2 |
-| §5.4 — structured character output validation and case-insensitive merge | Verified | H1 | E2 |
+| §5.4 — structured character output validation and Canon name identity | Verified | H1 | E2 covers Unicode case, whitespace variants, alias ambiguity, and Canon assembly after source-ordered merge |
 | §5.4 — at most 50 characters per novel | Verified | H1 | E2; the merged extraction truncates to the 50 most prominent characters with deterministic ordering, and unit tests cover the cap and prominence retention |
-| §5.4 — extract at least all characters who appear in more than one chapter | Intended gap | H1 | E2 covers the full-text chunk scan and case-insensitive alias merge; whether live extraction actually recovers every multi-chapter character remains quality-gated |
+| §5.4 — extract at least all characters who appear in more than one chapter | Intended gap | H1 | E2 covers the full-text chunk scan and Canon name identity; whether live extraction actually recovers every multi-chapter character remains quality-gated |
 | §5.5 — world-summary persistence and non-empty validation | Verified | H1 | E2; enrichment commits the summary atomically with the chapter count |
 | §5.5 — world summary covers setting, major factions, core conflict, and unique world rules | Intended gap | H1, H3 | E2; the base prompt requests source-supported dimensions and preservation of attribution, conditions, negation and uncertainty. Live coverage and summary faithfulness remain unverified. Prompt tests prove request wiring only |
 | §5.5 — 2,000-character world-summary maximum | Verified | H1 | E2; validate_extraction rejects longer summaries and unit tests cover the exact boundary |
@@ -165,8 +165,8 @@ state in two places.
 ## Implementation-defined selections
 
 - Character extraction uses a representative first/middle/last sample and a
-  bounded overlapping full-text chunk scan; successful chunk results are merged
-  case-insensitively.
+  bounded overlapping full-text chunk scan. Successful chunk results are merged
+  by Canon name identity.
   The default character output mode remains `legacy-json`. The experimental
   `strict-json-v1` opt-in shares versioned domain response schemas with H1 V6
   and forces a response function on the official DeepSeek Beta endpoint.
