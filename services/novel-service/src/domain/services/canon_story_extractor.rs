@@ -876,43 +876,53 @@ fn repair_evidence(evidence: &mut ExtractedEvidence, source: &str) {
     evidence.excerpt = source[start..last.0 + last.1].to_owned();
 }
 
+#[inline(never)]
 fn partial_evidence_match(
     haystack: &[(usize, usize, char)],
     needle: &[char],
 ) -> Option<(usize, usize)> {
-    const MIN_ANCHOR_CHARS: usize = 12;
-    if needle.len() < MIN_ANCHOR_CHARS || haystack.len() < MIN_ANCHOR_CHARS {
+    const MIN_MATCH_CHARS: usize = 12;
+    if haystack.len() < MIN_MATCH_CHARS {
         return None;
     }
-    let required = MIN_ANCHOR_CHARS;
+    // Excerpt-first, source-second order lets the first run win ties.
+    let mut best_length = MIN_MATCH_CHARS - 1;
     let mut best = None;
-    for needle_start in 0..=needle.len() - MIN_ANCHOR_CHARS {
-        let anchor = &needle[needle_start..needle_start + MIN_ANCHOR_CHARS];
-        for haystack_start in 0..=haystack.len() - MIN_ANCHOR_CHARS {
-            if !haystack[haystack_start..haystack_start + MIN_ANCHOR_CHARS]
-                .iter()
-                .map(|entry| entry.2)
-                .eq(anchor.iter().copied())
+    for needle_start in 0..needle.len() {
+        let needle_tail = &needle[needle_start..];
+        if needle_tail.len() <= best_length {
+            break;
+        }
+        for haystack_start in 0..haystack.len() {
+            let haystack_tail = &haystack[haystack_start..];
+            if haystack_tail.len() <= best_length {
+                break;
+            }
+            if haystack_tail[0].2 != needle_tail[0] {
+                continue;
+            }
+            // An equal preceding scalar puts this position inside a run already visited.
+            if needle_start > 0
+                && haystack_start > 0
+                && needle[needle_start - 1] == haystack[haystack_start - 1].2
             {
                 continue;
             }
-            let mut left = 0;
-            while needle_start > left
-                && haystack_start > left
-                && needle[needle_start - left - 1] == haystack[haystack_start - left - 1].2
-            {
-                left += 1;
+            if haystack_tail[best_length].2 != needle_tail[best_length] {
+                continue;
             }
-            let mut right = MIN_ANCHOR_CHARS;
-            while needle_start + right < needle.len()
-                && haystack_start + right < haystack.len()
-                && needle[needle_start + right] == haystack[haystack_start + right].2
-            {
-                right += 1;
-            }
-            let length = left + right;
-            if length >= required && best.is_none_or(|(_, best_length)| length > best_length) {
-                best = Some((haystack_start - left, length));
+            let length = haystack_tail
+                .iter()
+                .zip(needle_tail)
+                .take_while(|(source, excerpt)| source.2 == **excerpt)
+                .count();
+            if length > best_length {
+                best_length = length;
+                best = Some((haystack_start, length));
+                // Later candidates cannot improve a match that reaches the end of the excerpt.
+                if length == needle_tail.len() {
+                    return best;
+                }
             }
         }
     }
@@ -1972,6 +1982,131 @@ mod tests {
         let mut unknown = serde_json::to_value(valid).unwrap();
         unknown["unexpected"] = true.into();
         assert!(parse_chunk(&serde_json::to_string(&unknown).unwrap(), &chunk).is_err());
+    }
+
+    #[test]
+    fn evidence_repair_preserves_boundaries_and_match_order() {
+        let cases = [
+            ("猫—狗。猫-狗", "猫-狗", "猫-狗"),
+            ("猫，狗。猫、狗", "猫 狗", "猫，狗"),
+            ("猫，狗", "?!", "?!"),
+            (
+                "x一二三四五六，七八九十甲y",
+                "z一二三四五六七八九十甲",
+                "z一二三四五六七八九十甲",
+            ),
+            (
+                "x一二三四五六，七八九十甲乙y",
+                "z一二三四五六七八九十甲乙",
+                "一二三四五六，七八九十甲乙",
+            ),
+            (
+                "x一二三四五六，七八九十甲乙😀y",
+                "z一二三四五六七八九十甲乙😀",
+                "一二三四五六，七八九十甲乙😀",
+            ),
+            (
+                "A，BCDEFGHIJKL。缺😀🦀甲乙丙丁，戊己庚辛壬癸！",
+                "x😀🦀甲乙丙丁戊己庚辛壬癸yABCDEFGHIJKLz",
+                "😀🦀甲乙丙丁，戊己庚辛壬癸",
+            ),
+            (
+                "A，BCDEFGHIJKL。缺😀🦀甲乙丙丁，戊己庚辛壬癸子！",
+                "xABCDEFGHIJKLy😀🦀甲乙丙丁戊己庚辛壬癸子z",
+                "😀🦀甲乙丙丁，戊己庚辛壬癸子",
+            ),
+            (
+                "😀🦀甲乙丙丁，戊己庚辛壬癸！缺😀🦀甲乙丙丁、戊己庚辛壬癸",
+                "x😀🦀甲乙丙丁戊己庚辛壬癸y",
+                "😀🦀甲乙丙丁，戊己庚辛壬癸",
+            ),
+            ("aaaaaa，aaaaaa、a", "xaaaaaaaaaaaay", "aaaaaa，aaaaaa"),
+            (
+                "abcdefghijkl gaps abcdefghijkl tail",
+                "Zabcdefghijkl",
+                "abcdefghijkl",
+            ),
+        ];
+        for (source, excerpt, expected) in cases {
+            assert_repaired_evidence(source, excerpt, expected);
+        }
+    }
+
+    #[test]
+    fn evidence_repair_agrees_with_bounded_oracle() {
+        let render = |seed: usize, length: usize, punctuation| {
+            let alphabet = ['ä', '乙', '🦀'];
+            let mut text = String::new();
+            for index in 0..length {
+                text.push(alphabet[(index + seed + (index / 5) * (seed / 3)) % alphabet.len()]);
+                if index % 4 == 2 {
+                    text.push(punctuation);
+                }
+            }
+            text
+        };
+        for source_seed in 0..12 {
+            let source = format!(
+                "源{}尾{}",
+                render(source_seed, 24, '，'),
+                render(source_seed + 1, 19, '、'),
+            );
+            for excerpt_seed in 0..12 {
+                let end = if excerpt_seed % 2 == 0 { "末" } else { "" };
+                let excerpt = format!(
+                    "前{}错{}{end}",
+                    render(excerpt_seed, 11 + excerpt_seed % 3, ' '),
+                    render(excerpt_seed + 1, 11 + (source_seed + 1) % 3, '!'),
+                );
+                let expected = evidence_repair_oracle(&source, &excerpt);
+                assert_repaired_evidence(&source, &excerpt, expected);
+            }
+        }
+    }
+
+    fn assert_repaired_evidence(source: &str, excerpt: &str, expected: &str) {
+        let mut evidence = ExtractedEvidence {
+            excerpt: excerpt.into(),
+            confidence: 0.625,
+        };
+        repair_evidence(&mut evidence, source);
+        assert_eq!(evidence.excerpt, expected, "{source:?} / {excerpt:?}");
+        assert_eq!(evidence.confidence.to_bits(), 0.625_f32.to_bits());
+    }
+
+    fn evidence_repair_oracle<'a>(source: &'a str, excerpt: &'a str) -> &'a str {
+        if source.contains(excerpt) {
+            return excerpt;
+        }
+        let keep = |character: char| {
+            !(character.is_whitespace()
+                || character.is_ascii_punctuation()
+                || "，。、；：？！“”‘’（）【】《》〈〉…—".contains(character))
+        };
+        let needle: Vec<_> = excerpt
+            .chars()
+            .filter(|&character| keep(character))
+            .collect();
+        if needle.is_empty() {
+            return excerpt;
+        }
+        let (offsets, haystack): (Vec<_>, Vec<_>) = source
+            .char_indices()
+            .filter(|&(_, character)| keep(character))
+            .unzip();
+        // Try all windows in descending length, then excerpt and source order.
+        for length in std::iter::once(needle.len()).chain((12..needle.len()).rev()) {
+            for needle_window in needle.windows(length) {
+                if let Some(start) = haystack
+                    .windows(length)
+                    .position(|window| window == needle_window)
+                {
+                    let end = start + length - 1;
+                    return &source[offsets[start]..offsets[end] + haystack[end].len_utf8()];
+                }
+            }
+        }
+        excerpt
     }
 
     #[test]
