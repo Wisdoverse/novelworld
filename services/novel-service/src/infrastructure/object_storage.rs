@@ -357,8 +357,7 @@ mod tests {
             let replay = storage.get(key).await;
             if size > REPLAY_LIMIT {
                 let error = replay
-                    .err()
-                    .expect("an oversized object must fail")
+                    .expect_err("an oversized object must fail")
                     .to_string();
                 assert!(
                     error.contains("bounded replay limit"),
