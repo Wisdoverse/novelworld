@@ -208,8 +208,15 @@ pub fn build_representative_sample(chapters: &[Chapter]) -> String {
 }
 
 pub fn build_representative_sample_with_limit(chapters: &[Chapter], max_bytes: usize) -> String {
+    build_representative_sample_and_source_bytes(chapters, max_bytes).0
+}
+
+pub(crate) fn build_representative_sample_and_source_bytes(
+    chapters: &[Chapter],
+    max_bytes: usize,
+) -> (String, usize) {
     if chapters.is_empty() {
-        return String::new();
+        return (String::new(), 0);
     }
 
     let indexes = if !needs_chunk_scan(chapters) || chapters.len() <= 3 {
@@ -219,7 +226,8 @@ pub fn build_representative_sample_with_limit(chapters: &[Chapter], max_bytes: u
     };
     let per_chapter = max_bytes / indexes.len();
 
-    indexes
+    let mut source_bytes = 0;
+    let sample = indexes
         .into_iter()
         .map(|index| {
             let chapter = &chapters[index];
@@ -228,10 +236,12 @@ pub fn build_representative_sample_with_limit(chapters: &[Chapter], max_bytes: u
                 &chapter.content,
                 per_chapter.saturating_sub(header.len() + 2),
             );
+            source_bytes += content.len();
             format!("{header}{content}")
         })
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join("\n\n");
+    (sample, source_bytes)
 }
 
 pub fn needs_chunk_scan(chapters: &[Chapter]) -> bool {

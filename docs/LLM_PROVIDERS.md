@@ -197,6 +197,12 @@ separately below.
    consumed immediately before every port dispatch, including JSON/schema/
    evidence retries and chapter-boundary repair, so concurrency cannot exceed
    the 610 ceiling. The avatar cap reserves the other 30 slots.
+   After a typed output-limit error, representative character extraction checks
+   the 4,000-byte and 2,000-byte sample limits in that order. The initial limit
+   is 8,000 bytes. A retry must retain some chapter text and fewer UTF-8 bytes
+   of chapter text than the previous dispatch. Novel skips candidates that fail
+   this check without spending a dispatch slot. If no smaller candidate
+   remains, Novel returns the last output-limit error.
    `ensure_import_budget` also rejects a source whose deterministic baseline
    scan plan cannot fit. For the gate's single-chapter 5 MiB boundary fixture,
    that forecast is **4 fixed + 221 character scans + 328 canon scans + 30
