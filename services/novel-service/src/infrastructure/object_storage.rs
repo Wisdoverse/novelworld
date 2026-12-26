@@ -356,9 +356,10 @@ mod tests {
             state.objects.lock().await.insert(key.into(), bytes.clone());
             let replay = storage.get(key).await;
             if size > REPLAY_LIMIT {
-                let error = replay
-                    .expect_err("an oversized object must fail")
-                    .to_string();
+                let Err(error) = replay else {
+                    panic!("an oversized object must fail");
+                };
+                let error = error.to_string();
                 assert!(
                     error.contains("bounded replay limit"),
                     "unexpected error for {size} bytes: {error}"
