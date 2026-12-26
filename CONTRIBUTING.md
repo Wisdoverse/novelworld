@@ -242,6 +242,11 @@ Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
 
+Run the branch retry property with
+`cargo test --locked -p narrative-service --lib branch_generation_retry_boundaries`.
+It checks bounded response histories and reader authority before each retry.
+It uses local fixtures. PostgreSQL linearization and provider quality require separate evidence.
+
 The backend architecture gate is static source evidence. It does not prove
 database grants, complete timeout/drain behavior, recovery drills, alerting,
 capacity, multi-replica safety, horizontal scaling, or public deployment.
