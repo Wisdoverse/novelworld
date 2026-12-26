@@ -18,6 +18,8 @@ WITNESSES = {
         "FactReplayedBeforeAck",
         "SkippedAfterLostFactAck",
         "SkippedWithEvidenceBeforeFact",
+        "PreviousSourceReplayed",
+        "NewSourceGranted",
     ],
     "Import": ["RecoveredImportPublished", "ExpiredFinalImportExhausted"],
     "ErasureRestore": [
@@ -51,6 +53,10 @@ MUTATIONS = {
     "WorldTurn": [
         ('ELSE IF Pending = {} THEN "granted"', 'ELSE IF TRUE THEN "granted"',
          "SingleAuthoritySlot"),
+        ("request.source # source", "request.source > source", "SourceAuthority"),
+        ("Live \\cup Expired \\cup Pending = {}", "Expired \\cup Pending = {}", "SourceAuthority"),
+        ("Live \\cup Expired \\cup Pending = {}", "Live \\cup Pending = {}", "SourceAuthority"),
+        ("Live \\cup Expired \\cup Pending = {}", "Live \\cup Expired = {}", "SourceAuthority"),
         ("worldTime' = worldTime + 1", "worldTime' = worldTime + 2",
          "ClockJournalAtomicity"),
         ("IF key \\in Live /\\ rows[key].attempt = attempt /\\ rows[key].request.turn",

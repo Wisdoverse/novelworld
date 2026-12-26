@@ -74,8 +74,13 @@ and an atomic self-identity/chapter guard. Another tab's rewind or identity
 switch cannot be overwritten between that read and the progress write.
 Novel advances reading progress monotonically and reads the exact pinned Canon;
 Narrative admits fully evidenced new definitions and events under the same
-world authority. The original entry, rules, character and committed history
-remain intact. Admission itself performs no generation or dice roll. Subsequent
+world authority. Prior definitions keep their original content, even when a
+later extract repeats an identity with changed text or future citations.
+Narrative rejects duplicate identities within one definition type, including
+duplicates of prior identities. New definitions need complete source citations
+within the target chapter limit. A validation failure leaves the world
+unchanged. The original entry, rules, character and committed history remain
+intact. Admission itself performs no generation or dice roll. Subsequent
 ordinary actions consume the effective source context; the extract may contain
 no newly eligible event, and failed dice checks retain their usual meaning.
 If the admission response is lost, the reader automatically checks the original
@@ -174,6 +179,14 @@ The turn journal returns up to 100 committed turns in order. Within one source
 chapter, replay from the preceding world checkpoint uses each stored action,
 transition and dice check, if present. To cross a chapter admission during
 replay, use the admitted source at that point or resume from a later checkpoint.
+
+Only successful Travel moves the player, and its destination must match the
+visible place that the action targets. Narrative clears proposed destinations
+for non-travel actions and failed checks. Replay rejects invalid stored
+destinations before any world state changes. The domain tests cover target
+eligibility, proposal normalization, and stored destinations for all eight
+action kinds with fixed proposals and in-memory world state.
+[Narrative domain tests](../services/narrative-service/src/domain/entities/world_session.rs)
 
 The [failed targeted D20 check property](https://github.com/Wisdoverse/novelworld/issues/762)
 extends the fixed examples from [#457](https://github.com/Wisdoverse/novelworld/pull/457).
