@@ -238,6 +238,13 @@ cargo test --workspace --exclude integration-tests
 cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -D warnings
 ```
 
+Run `cargo test --locked -p llm-client retry_delay_cannot_outlive_the_total_deadline`
+to check chat and embedding backoff over loopback HTTP. The paused Tokio clock
+advances after each route accepts a retry. A separate zero-delay retry confirms
+that loopback I/O can progress while the clock is paused. These tests check the
+250 ms test deadline and dispatch count. Production latency requires separate
+evidence.
+
 Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon_chunk`.
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.

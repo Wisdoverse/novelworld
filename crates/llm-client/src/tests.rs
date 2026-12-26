@@ -798,38 +798,118 @@ fn redirects_are_not_followed_or_observed_as_target_responses() {
     }
 }
 
-#[test]
-fn retry_delay_cannot_outlive_the_total_deadline() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        let mut request = [0; 8192];
-        assert!(socket.read(&mut request).unwrap() > 0);
-        socket
-            .write_all(&http_response(
-                "429 Too Many Requests",
-                "application/json",
-                "{}",
-                "Retry-After: 1\r\n",
-            ))
-            .unwrap();
-    });
+#[tokio::test(start_paused = true)]
+async fn retry_delay_cannot_outlive_the_total_deadline() {
+    check_retry_deadline(false).await;
+}
 
-    let started = Instant::now();
-    let error = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        LlmClient::new()
-            .with_openai_compatible("test", "key", format!("http://{address}"))
+async fn check_retry_deadline(embedding: bool) {
+    use crate::diagnostic_transport_tests::LocalHttp;
+    use tokio::time::{advance, timeout, Instant as TestInstant};
+
+    let (path, retry_metric) = if embedding {
+        ("/v1/embeddings", "novelworld_embedding_retries_total")
+    } else {
+        ("/v1/chat/completions", "novelworld_llm_retries_total")
+    };
+    for (status, reason) in [(429, "rate_limited"), (503, "provider_error")] {
+        let reply = move |route: &str, _: &serde_json::Value| {
+            assert_eq!(route, path);
+            Some((status, "application/json", b"{}".to_vec()))
+        };
+        let server = LocalHttp::start_with_delay_and_retry_after(Duration::ZERO, 1, reply).await;
+        let control = LocalHttp::start_with_delay_and_retry_after(Duration::ZERO, 0, reply).await;
+        let client = LlmClient::new().with_openai_compatible("test", "key", &server.origin);
+        let control_client =
+            LlmClient::new().with_openai_compatible("control", "key", &control.origin);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let mut request = std::pin::pin!(retry_deadline_request(&client, "test", embedding));
+        let mut immediate = std::pin::pin!(retry_deadline_request(
+            &control_client,
+            "control",
+            embedding
+        ));
+        let started = TestInstant::now();
+        let setup_guard = Instant::now();
+        let retry_count = |provider| {
+            metric_value(
+                &handle.render(),
+                retry_metric,
+                &[("provider", provider), ("reason", reason)],
+            )
+        };
+
+        // Keep the runtime runnable while loopback I/O proves both retries were accepted.
+        let mut reached_backoff = false;
+        while control.count() < 2 {
+            assert!(
+                futures::poll!(&mut request).is_pending(),
+                "{path} {status} completed before the backoff deadline"
+            );
+            reached_backoff = reached_backoff || retry_count("test") == 1.0;
+            if reached_backoff {
+                assert!(futures::poll!(&mut immediate).is_pending());
+                // Tokio's zero-delay sleep still needs a timer tick.
+                if started.elapsed().is_zero() && retry_count("control") == 1.0 {
+                    advance(Duration::from_millis(1)).await;
+                }
+            }
+            assert!(
+                setup_guard.elapsed() < Duration::from_secs(5),
+                "{path} {status} did not reach backoff or the zero-delay control stalled"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            server.count(),
+            1,
+            "{path} {status} sent a second request during backoff"
+        );
+        assert_eq!(started.elapsed(), Duration::from_millis(1));
+
+        advance(Duration::from_millis(248)).await;
+        assert!(
+            futures::poll!(&mut request).is_pending(),
+            "{path} {status} completed before 250 ms"
+        );
+        advance(Duration::from_millis(1)).await;
+        let error = timeout(Duration::from_millis(1), &mut request)
+            .await
+            .expect("request must finish at the test deadline")
+            .unwrap_err();
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(250),
+            "{path} {status} deadline observation must occur at 250 ms"
+        );
+        assert_eq!(error.to_string(), "LLM request exceeded the total deadline");
+        assert_eq!(server.count(), 1, "{path} {status} sent a second request");
+    }
+}
+
+async fn retry_deadline_request(client: &LlmClient, provider: &str, embedding: bool) -> Result<()> {
+    if embedding {
+        client
+            .embed(EmbeddingRequest {
+                model: format!("{provider}/embedding-model"),
+                input: "remember this".into(),
+            })
+            .await
+            .map(drop)
+    } else {
+        client
             .chat(
-                ChatRequest::new(crate::LlmOperation::CharacterExtraction, "test/model")
-                    .max_tokens(4_096),
+                ChatRequest::new(
+                    crate::LlmOperation::CharacterExtraction,
+                    format!("{provider}/model"),
+                )
+                .max_tokens(4_096),
             )
             .await
-            .unwrap_err()
-    });
-    assert!(error.to_string().contains("total deadline"));
-    assert!(started.elapsed() < Duration::from_secs(1));
-    server.join().unwrap();
+            .map(drop)
+    }
 }
 
 #[test]
@@ -1094,38 +1174,9 @@ fn embedding_authentication_is_optional_without_sending_an_empty_bearer() {
     }
 }
 
-#[test]
-fn embedding_retry_delay_cannot_outlive_the_total_deadline() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        let mut request = [0; 8192];
-        assert!(socket.read(&mut request).unwrap() > 0);
-        socket
-            .write_all(&http_response(
-                "503 Service Unavailable",
-                "application/json",
-                "{}",
-                "Retry-After: 1\r\n",
-            ))
-            .unwrap();
-    });
-
-    let started = Instant::now();
-    let error = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        LlmClient::new()
-            .with_openai_compatible("test", "key", format!("http://{address}"))
-            .embed(EmbeddingRequest {
-                model: "test/embedding-model".into(),
-                input: "remember this".into(),
-            })
-            .await
-            .unwrap_err()
-    });
-    server.join().unwrap();
-    assert!(error.to_string().contains("total deadline"));
-    assert!(started.elapsed() < Duration::from_secs(1));
+#[tokio::test(start_paused = true)]
+async fn embedding_retry_delay_cannot_outlive_the_total_deadline() {
+    check_retry_deadline(true).await;
 }
 
 #[test]
