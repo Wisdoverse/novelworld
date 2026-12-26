@@ -515,6 +515,22 @@ For a narrower capability-only diagnostic, `--capability-images <json-file>`
 does not provision a database or start the product. Neither mode proves a
 successful different-version upgrade/rollback journey; that remains #230.
 
+### Import recovery guidance
+
+Run both suites after changes to persisted import failure guidance or shelf actions.
+
+```bash
+cargo test --locked -p novel-service --lib import_failure_guidance_tests
+cargo test --locked -p novel-service --lib public_serialization
+cd frontend
+pnpm test ShelfPage.test.tsx
+```
+
+Novel checks reader responses for typed failures across attempt counts. The shelf
+checks the corresponding guidance and click behavior in both supported languages.
+The tests use scripted failures. They provide no evidence for successful re-import,
+recovery time, or live model quality.
+
 ### Frontend
 
 ```bash
