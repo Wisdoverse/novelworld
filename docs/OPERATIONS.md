@@ -805,6 +805,40 @@ in five, six, and six of eight pairs, respectively. The runs measure synthetic
 lookup CPU. Scheduling contention limits elapsed-time conclusions.
 [Protocol, ranges, and reproduction archive](https://github.com/Wisdoverse/novelworld/issues/823)
 
+### Scanned character profile merge CPU
+
+Import merges character profiles in source order before it ranks and retains
+up to 50 profiles. The resolver uses linear lookup through 50 candidates.
+If the cast grows beyond 50, it builds a temporary index for the rest of the
+profile merge. Exact canonical names take precedence. An alias link must
+identify exactly one distinct owner across both lookup directions.
+
+Relationship endpoints resolve after the cap. A shared alias can become unique
+when its other owners fall outside the retained cast. The index adds transient
+memory for normalized names and aliases. Ranking still sorts the full cast.
+A profile still keeps its lexical spellings in source order for source checks.
+
+Nine alternating pairs of optimized complete merge calls used matching inputs
+and produced matching serialized output hashes. For 9,600 distinct profiles
+with one alias each, median thread CPU fell from 3,491.814 to 29.637 ms.
+The median paired speedup was 127.161×, with a range of 95.573× to 146.344×.
+Allocation requests increased from 144,017 to 163,243 per call. Cumulative
+requested bytes increased from 21,585,335 to 24,163,887 per call.
+
+| Fixture | Median paired CPU speedup |
+| --- | ---: |
+| 9,600 distinct profiles without aliases | 29.380× |
+| 320 distinct profiles with aliases | 6.401× |
+| Ordinary cast, 64 mentions and 22 retained profiles | 1.038× |
+| Repeated cast, 288 mentions and 12 retained profiles | 0.914× |
+| Repeated cast, 6,400 mentions and 32 retained profiles | 1.013× |
+
+The 12-profile repeat took 9.37% more CPU in the median paired comparison.
+The results support the large-cast optimization and measure CPU for one merge
+call. Import elapsed time, readiness, and provider quality require separate
+evidence. Revert the resolver, its differential tests, and this section together.
+[Comparison protocol](https://github.com/Wisdoverse/novelworld/issues/844)
+
 ## Deferred to H5
 
 The `novelworld_durable_commit_acknowledgements_total` counter records
