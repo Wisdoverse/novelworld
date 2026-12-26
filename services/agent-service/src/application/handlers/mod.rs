@@ -3836,7 +3836,6 @@ mod tests {
             Unavailable,
             Stale { byte: usize, changed_facts: bool },
         }
-        use FinalRead::*;
         let revision = [4; 32];
         let old_fact = "provider 只应看到旧分支";
         let new_fact = "提交前已经出现的新分支";
@@ -3846,12 +3845,15 @@ mod tests {
 
         for streaming in [false, true] {
             let stale_reads = (0..revision.len()).flat_map(|byte| {
-                [false, true].map(|changed_facts| Stale {
+                [false, true].map(|changed_facts| FinalRead::Stale {
                     byte,
                     changed_facts,
                 })
             });
-            for final_read in [Stable, Unavailable].into_iter().chain(stale_reads) {
+            for final_read in [FinalRead::Stable, FinalRead::Unavailable]
+                .into_iter()
+                .chain(stale_reads)
+            {
                 let history = format!("streaming={streaming}, final_read={final_read:?}");
                 let repo = Arc::new(RecordingChatRepository::default());
                 let llm = Arc::new(RecordingLlm::default());
@@ -3859,8 +3861,8 @@ mod tests {
                     test_handler(repo.clone(), llm.clone());
                 let has_branch = matches!(
                     final_read,
-                    Stable
-                        | Stale {
+                    FinalRead::Stable
+                        | FinalRead::Stale {
                             changed_facts: true,
                             ..
                         }
@@ -3877,9 +3879,9 @@ mod tests {
                 let mut current = captured.clone();
                 let mut retry = false;
                 let failure = match final_read {
-                    Stable => None,
-                    Unavailable => Some("world_revision_unavailable"),
-                    Stale { byte, .. } => {
+                    FinalRead::Stable => None,
+                    FinalRead::Unavailable => Some("world_revision_unavailable"),
+                    FinalRead::Stale { byte, .. } => {
                         current.world_revision[byte] ^= 1;
                         if let Some(branch) = &mut current.branch_context {
                             branch.events[0].summary = new_fact.into();
@@ -3890,7 +3892,7 @@ mod tests {
                 };
                 let mut reads = VecDeque::from([
                     Some(captured),
-                    (!matches!(final_read, Unavailable)).then(|| current.clone()),
+                    (!matches!(final_read, FinalRead::Unavailable)).then(|| current.clone()),
                 ]);
                 if retry {
                     reads.extend([Some(current.clone()), Some(current.clone())]);
