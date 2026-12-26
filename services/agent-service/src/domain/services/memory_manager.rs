@@ -570,14 +570,17 @@ impl MemoryManager {
                         .take(SEMANTIC_SEARCH_LIMIT)
                         .collect::<Vec<_>>();
                     if !similar.is_empty() {
-                        selected.long = similar
-                            .iter()
-                            .filter(|(layer, _)| *layer == MemoryLayer::Long)
-                            .count();
-                        let semantic_context = encode_untrusted_memory_data(
+                        let selected_semantic = bounded_untrusted_memory_values(
                             similar.iter().map(|(_, content)| content.as_str()),
                             SEMANTIC_SEARCH_LIMIT,
                         );
+                        selected.long = similar
+                            .iter()
+                            .take(selected_semantic.len())
+                            .filter(|(layer, _)| *layer == MemoryLayer::Long)
+                            .count();
+                        let semantic_context = serde_json::to_string(&selected_semantic)
+                            .unwrap_or_else(|_| "[]".into());
                         messages.push((
                             "system".into(),
                             format!(
@@ -1763,6 +1766,157 @@ mod tests {
 
         assert_eq!(selection.mid, selected.len());
         assert!(selection.mid < 5);
+    }
+
+    #[tokio::test]
+    async fn selected_long_count_matches_only_the_retained_semantic_entries() {
+        let direct = memory(MemoryLayer::Permanent, "已直接注入的永久记忆");
+        let direct_duplicate = memory(MemoryLayer::Long, &direct.content);
+        let mut invisible = memory(MemoryLayer::Long, "读者尚不可见的记忆");
+        invisible.chapter_number = Some(2);
+        invisible.persona_source_chapter_high_water = Some(2);
+
+        let full = "记".repeat(3_996);
+        let small = "忆";
+        let memory_of_key = "读者答应把钥匙交给守门人";
+        let reader_fact = "读者已经把药交给了医生";
+        let escaped = "\"\\\n";
+        let exact_pair = "实".repeat(3_987);
+        let oversized = format!("{escaped}{}", "长".repeat(3_997));
+        let truncated = format!("{escaped}{}", "长".repeat(1_997));
+
+        let json = |values: &[&str]| serde_json::to_string(values).unwrap();
+        assert_eq!(json(&[&full]).chars().count(), 4_000);
+        assert_eq!(json(&[&full, small]).chars().count(), 4_004);
+        assert_eq!(json(&[escaped, &exact_pair]).chars().count(), 4_000);
+        assert_eq!(json(&[&oversized]).chars().count(), 4_007);
+
+        use MemoryLayer::{Long, Permanent};
+        for (case, input, retained, expected_long) in [
+            (
+                "permanent fills the budget",
+                vec![(Permanent, full.as_str()), (Long, small)],
+                vec![full.as_str()],
+                0,
+            ),
+            (
+                "long fills the budget",
+                vec![(Long, full.as_str()), (Permanent, small)],
+                vec![full.as_str()],
+                1,
+            ),
+            (
+                "permanent then long at the exact limit",
+                vec![
+                    (Permanent, escaped),
+                    (Long, exact_pair.as_str()),
+                    (Long, small),
+                ],
+                vec![escaped, exact_pair.as_str()],
+                1,
+            ),
+            (
+                "long then permanent at the exact limit",
+                vec![
+                    (Long, exact_pair.as_str()),
+                    (Permanent, escaped),
+                    (Long, small),
+                ],
+                vec![exact_pair.as_str(), escaped],
+                1,
+            ),
+            (
+                "truncated first long retains its layer",
+                vec![(Long, oversized.as_str()), (Permanent, small)],
+                vec![truncated.as_str()],
+                1,
+            ),
+            (
+                "truncated first permanent retains its layer",
+                vec![(Permanent, oversized.as_str()), (Long, small)],
+                vec![truncated.as_str()],
+                0,
+            ),
+            (
+                "mixed layers with a duplicate long candidate",
+                vec![
+                    (Permanent, reader_fact),
+                    (Long, reader_fact),
+                    (Long, memory_of_key),
+                ],
+                vec![reader_fact, memory_of_key],
+                1,
+            ),
+            ("all candidates pre-filtered", vec![], vec![], 0),
+        ] {
+            let semantic = [invisible.clone(), direct.clone(), direct_duplicate.clone()]
+                .into_iter()
+                .chain(
+                    input
+                        .into_iter()
+                        .map(|(layer, content)| memory(layer, content)),
+                )
+                .collect();
+            let (context, selection) = PromptMemoryRepo {
+                permanent: vec![direct.clone()],
+                mid: vec![memory(MemoryLayer::Mid, "先前的对话摘要")],
+                semantic,
+            }
+            .self_reader_context()
+            .await
+            .unwrap();
+            let expected_json = (!retained.is_empty()).then(|| json(&retained));
+            let actual_json = context
+                .iter()
+                .find(|(_, content)| content.starts_with("## 相关记忆（语义检索）"))
+                .and_then(|(_, content)| content.lines().last());
+            assert_eq!(actual_json, expected_json.as_deref(), "{case}");
+            assert_eq!(selection.long, expected_long, "{case}");
+            assert_eq!(selection.permanent, 1, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_long_count_covers_every_layer_assignment() {
+        let contents = ["钥匙", "客栈", "承诺", "药箱", "渡口"];
+        let expected_json = serde_json::to_string(&contents).unwrap();
+        for long_mask in 0_u32..(1 << contents.len()) {
+            let semantic = contents
+                .iter()
+                .enumerate()
+                .map(|(index, content)| {
+                    let layer = if long_mask & (1 << index) != 0 {
+                        MemoryLayer::Long
+                    } else {
+                        MemoryLayer::Permanent
+                    };
+                    memory(layer, content)
+                })
+                .collect();
+            let (context, selection) = PromptMemoryRepo {
+                permanent: vec![],
+                mid: vec![],
+                semantic,
+            }
+            .self_reader_context()
+            .await
+            .unwrap();
+            let actual_json = context
+                .iter()
+                .find(|(_, content)| content.starts_with("## 相关记忆（语义检索）"))
+                .and_then(|(_, content)| content.lines().last());
+            assert_eq!(
+                actual_json,
+                Some(expected_json.as_str()),
+                "mask {long_mask}"
+            );
+            assert_eq!(
+                selection.long,
+                long_mask.count_ones() as usize,
+                "mask {long_mask}"
+            );
+            assert_eq!(selection.permanent, 0, "mask {long_mask}");
+        }
     }
 
     #[tokio::test]
