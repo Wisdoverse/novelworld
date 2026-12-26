@@ -2520,81 +2520,59 @@ async fn seed_failed_source_import(pool: &PgPool, user_id: Uuid, novel: &Novel) 
 }
 
 #[tokio::test]
-async fn source_stage_missing_object_fails_with_reupload_guidance() {
+async fn source_stage_retry_stores_distinct_recovery_guidance() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(&db_url())
         .await
         .unwrap();
-    let user_id = insert_test_user(&pool, "source-missing").await;
-    let mut novel = Novel::create(user_id, "Missing source".into(), None);
-    novel.retain_source_file(format!("source-files/{user_id}/{}", novel.id));
-    seed_failed_source_import(&pool, user_id, &novel).await;
-
-    let storage = Arc::new(FakeSourceStorage::with_bytes(None));
-    let handler = blocking_import_handler(&pool, Some(storage));
-    handler.retry_import(user_id, novel.id).await.unwrap();
-    let state = poll_import_state(&pool, novel.id, |state| state.2 == "failed").await;
-    assert_eq!(
-        state,
+    let user_id = insert_test_user(&pool, "source-retry-guidance").await;
+    for (storage, code, guidance) in [
         (
-            "error".into(),
-            "source".into(),
-            "failed".into(),
-            Some("source_missing".into()),
-            0,
-        )
-    );
-    let parse_error: Option<String> =
-        sqlx::query_scalar("SELECT parse_error FROM novels WHERE id = $1")
-            .bind(novel.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        parse_error.as_deref(),
-        Some("The retained source file is missing; re-upload the source")
-    );
-}
-
-#[tokio::test]
-async fn source_stage_storage_failure_marks_a_retryable_error() {
-    let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
-    let user_id = insert_test_user(&pool, "source-storage-down").await;
-    let mut novel = Novel::create(user_id, "Storage down".into(), None);
-    novel.retain_source_file(format!("source-files/{user_id}/{}", novel.id));
-    seed_failed_source_import(&pool, user_id, &novel).await;
-
-    let storage = Arc::new(FakeSourceStorage::failing());
-    let handler = blocking_import_handler(&pool, Some(storage));
-    handler.retry_import(user_id, novel.id).await.unwrap();
-    let state = poll_import_state(&pool, novel.id, |state| state.2 == "failed").await;
-    assert_eq!(
-        state,
+            FakeSourceStorage::with_bytes(None),
+            "source_missing",
+            "The retained source file is missing; re-upload the source",
+        ),
         (
-            "error".into(),
-            "source".into(),
-            "failed".into(),
-            Some("source_storage_unavailable".into()),
-            0,
-        )
-    );
-    let parse_error: Option<String> =
-        sqlx::query_scalar("SELECT parse_error FROM novels WHERE id = $1")
-            .bind(novel.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        parse_error.as_deref(),
-        Some("Source storage is unavailable; retry the import")
-    );
+            FakeSourceStorage::failing(),
+            "source_storage_unavailable",
+            "Source storage is unavailable; retry the import",
+        ),
+        (
+            FakeSourceStorage::with_bytes(Some(bytes::Bytes::from_static(b"PK\x03\x04"))),
+            "source_invalid",
+            "The retained source file cannot be parsed; re-upload the source",
+        ),
+    ] {
+        let mut novel = Novel::create(user_id, code.into(), None);
+        novel.retain_source_file(format!("source-files/{user_id}/{}", novel.id));
+        seed_failed_source_import(&pool, user_id, &novel).await;
+
+        let handler = blocking_import_handler(&pool, Some(Arc::new(storage)));
+        handler.retry_import(user_id, novel.id).await.unwrap();
+        let state = poll_import_state(&pool, novel.id, |state| {
+            state.2 == "failed" && state.3.as_deref() != Some("seeded_failure")
+        })
+        .await;
+        assert_eq!(
+            state,
+            (
+                "error".into(),
+                "source".into(),
+                "failed".into(),
+                Some(code.into()),
+                0,
+            )
+        );
+        let parse_error: Option<String> =
+            sqlx::query_scalar("SELECT parse_error FROM novels WHERE id = $1")
+                .bind(novel.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(parse_error.as_deref(), Some(guidance), "{code}");
+    }
 }
 
 #[tokio::test]
@@ -4618,31 +4596,49 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
     }
 
     let chat_repo = PgChatRepository::new(pool.clone());
-    let shared_created_at = chrono::Utc::now();
-    for (index, reader_character_id, chapter_context, marker) in [
-        (1_u8, None, 1, "SELF-HISTORY-MARKER"),
-        (2, Some(reader_a), 1, "CHARACTER-A-FIRST-MARKER"),
-        (3, Some(reader_b), 1, "CHARACTER-B-MARKER"),
-        (4, Some(reader_a), 1, "CHARACTER-A-CONTINUITY-MARKER"),
-        (5, None, 2, "SELF-FUTURE-CHAPTER-MARKER"),
+    let shared_created_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let mut committed = Vec::new();
+    // Oldest to newest. The chapter chat is later but has a smaller turn ID.
+    for (turn_suffix, reader_character_id, chapter_context, persona_source, chapter_chat, marker) in [
+        (2_u8, None, 1, 1, false, "SELF-HISTORY-MARKER"),
+        (3, Some(reader_a), 1, 1, false, "CHARACTER-A-FIRST-MARKER"),
+        (4, Some(reader_b), 1, 1, false, "CHARACTER-B-MARKER"),
+        (
+            5,
+            Some(reader_a),
+            1,
+            1,
+            false,
+            "CHARACTER-A-CONTINUITY-MARKER",
+        ),
+        (
+            6,
+            Some(reader_b),
+            2,
+            1,
+            false,
+            "CHARACTER-B-CHAPTER-TWO-MARKER",
+        ),
+        (1, None, 2, 2, true, "SELF-FUTURE-CHAPTER-MARKER"),
     ] {
+        let created_at = shared_created_at + chrono::Duration::seconds(i64::from(chapter_chat));
         let message_digest: Vec<u8> = sqlx::query_scalar("SELECT sha256(convert_to($1, 'UTF8'))")
             .bind(marker)
             .fetch_one(&pool)
             .await
             .unwrap();
         let claim = ChatTurnClaim {
-            id: Uuid::new_v4(),
+            id: Uuid::from_u128((novel_id.as_u128() & !0xff) | u128::from(turn_suffix)),
             user_id,
             character_id: conversation_character_id,
             novel_id,
-            request_fingerprint: if index == 5 {
+            request_fingerprint: if chapter_chat {
                 chapter_chat_fingerprint(&message_digest)
             } else {
                 message_digest.clone()
             },
             chapter_context,
-            persona_source_chapter_high_water: Some(chapter_context),
+            persona_source_chapter_high_water: Some(persona_source),
             reader_identity: Some(match reader_character_id {
                 Some(id) if id == reader_a => "Reader A".into(),
                 Some(_) => "Reader B".into(),
@@ -4655,7 +4651,7 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             },
             reader_character_id,
             deviation_mode: "canon".into(),
-            world_revision: [index; 32],
+            world_revision: [turn_suffix; 32],
         };
         let attempt = match chat_repo.begin_turn(&claim).await.unwrap() {
             BeginChatTurn::Acquired { attempt, .. } => attempt,
@@ -4665,7 +4661,7 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
         full_request.request_fingerprint = message_digest;
         full_request.chapter_context = 3;
         full_request.persona_source_chapter_high_water = Some(3);
-        if index == 5 {
+        if chapter_chat {
             assert_ne!(full_request.request_fingerprint, claim.request_fingerprint);
             assert!(matches!(
                 chat_repo.begin_turn(&full_request).await.unwrap(),
@@ -4682,7 +4678,7 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             Some(chapter_context),
         )
         .with_turn_id(claim.id);
-        user_message.created_at = shared_created_at;
+        user_message.created_at = created_at;
         let mut character_message = ChatMessage::new(
             user_id,
             conversation_character_id,
@@ -4693,12 +4689,15 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             Some(chapter_context),
         )
         .with_turn_id(claim.id);
-        character_message.created_at = shared_created_at;
+        character_message.created_at = created_at;
         chat_repo
             .complete_turn(&claim, attempt, &user_message, &character_message)
             .await
             .unwrap();
-        if index == 5 {
+        user_message.persona_source_chapter_high_water = claim.persona_source_chapter_high_water;
+        character_message.persona_source_chapter_high_water =
+            claim.persona_source_chapter_high_water;
+        if chapter_chat {
             full_request.reader_identity = Some("Updated display name".into());
             full_request.deviation_mode = "creative".into();
             for request in [&claim, &full_request] {
@@ -4745,30 +4744,12 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
                 .await
                 .unwrap());
         }
-    }
-    for chapter in [2, 3] {
-        for (include_chapter_chat, count) in [(false, 2), (true, 4)] {
-            let history = chat_repo
-                .find_by_character_user(
-                    conversation_character_id,
-                    user_id,
-                    novel_id,
-                    None,
-                    chapter,
-                    20,
-                    0,
-                    include_chapter_chat,
-                )
-                .await
-                .unwrap();
-            assert_eq!(history.len(), count);
-            assert_eq!(
-                history
-                    .iter()
-                    .any(|message| message.chapter_context == Some(2)),
-                include_chapter_chat
-            );
-        }
+        committed.push((
+            reader_character_id,
+            chapter_context,
+            chapter_chat,
+            [character_message, user_message],
+        ));
     }
     sqlx::query(
         "INSERT INTO chat_messages (character_id, user_id, novel_id, role, content, chapter_context) VALUES ($1, $2, $3, 'user', $4, 1)",
@@ -4865,173 +4846,114 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
     .await
     .unwrap();
 
-    let self_history = chat_repo
-        .find_recent(conversation_character_id, user_id, novel_id, None, 1, 20)
-        .await
-        .unwrap();
-    let self_prompt = self_history
-        .iter()
-        .map(|message| message.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(self_prompt.contains("SELF-HISTORY-MARKER"));
-    assert!(!self_prompt.contains("LEGACY-NULL-TURN-MARKER"));
-    assert!(!self_prompt.contains("LEGACY-UNPROVEN-TURN-MARKER"));
-    assert!(!self_prompt.contains("LEGACY-UNPROVEN-RESPONSE-MARKER"));
-    assert!(!self_prompt.contains("SELF-FUTURE-CHAPTER-MARKER"));
-    assert!(!self_prompt.contains("MISMATCHED-FUTURE-TURN-MARKER"));
-    assert!(!self_prompt.contains("MISMATCHED-FUTURE-RESPONSE-MARKER"));
-    assert!(!self_prompt.contains("LEGACY-NULL-CHAPTER-MARKER"));
-    assert!(!self_prompt.contains("CHARACTER-A-FIRST-MARKER"));
-    assert!(!self_prompt.contains("CHARACTER-B-MARKER"));
-    let self_direct_history = chat_repo
-        .find_by_character_user(
-            conversation_character_id,
-            user_id,
-            novel_id,
-            None,
-            1,
-            20,
-            0,
-            true,
-        )
-        .await
-        .unwrap();
-    assert!(self_direct_history
-        .iter()
-        .all(|message| !message.content.contains("LEGACY-")
-            && !message.content.contains("MISMATCHED-FUTURE-")));
-
-    let character_a_history = chat_repo
-        .find_recent(
-            conversation_character_id,
-            user_id,
-            novel_id,
-            Some(reader_a),
-            1,
-            20,
-        )
-        .await
-        .unwrap();
-    let character_a_prompt = character_a_history
-        .iter()
-        .map(|message| message.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(character_a_prompt.contains("CHARACTER-A-FIRST-MARKER"));
-    assert!(character_a_prompt.contains("CHARACTER-A-CONTINUITY-MARKER"));
-    assert!(!character_a_prompt.contains("SELF-HISTORY-MARKER"));
-    assert!(!character_a_prompt.contains("CHARACTER-B-MARKER"));
-    assert!(!character_a_prompt.contains("LEGACY-NULL-TURN-MARKER"));
-    assert_eq!(character_a_history.len(), 4);
-    assert!(character_a_history.chunks_exact(2).all(|turn| {
-        turn[0].turn_id == turn[1].turn_id && turn[0].role == "user" && turn[1].role == "character"
-    }));
-    let character_a_latest = chat_repo
-        .find_recent(
-            conversation_character_id,
-            user_id,
-            novel_id,
-            Some(reader_a),
-            1,
-            2,
-        )
-        .await
-        .unwrap();
-    assert_eq!(character_a_latest.len(), 2);
-    assert_eq!(character_a_latest[0].role, "user");
-    assert_eq!(character_a_latest[1].role, "character");
-    assert_eq!(character_a_latest[0].turn_id, character_a_latest[1].turn_id);
-
-    let history_page = chat_repo
-        .find_by_character_user(
-            conversation_character_id,
-            user_id,
-            novel_id,
-            Some(reader_a),
-            1,
-            2,
-            0,
-            true,
-        )
-        .await
-        .unwrap();
-    let repeated_page = chat_repo
-        .find_by_character_user(
-            conversation_character_id,
-            user_id,
-            novel_id,
-            Some(reader_a),
-            1,
-            2,
-            0,
-            true,
-        )
-        .await
-        .unwrap();
-    let second_page = chat_repo
-        .find_by_character_user(
-            conversation_character_id,
-            user_id,
-            novel_id,
-            Some(reader_a),
-            1,
-            2,
-            2,
-            true,
-        )
-        .await
-        .unwrap();
-    assert_eq!(history_page.len(), 2);
-    assert_eq!(second_page.len(), 2);
-    assert_eq!(
-        history_page
-            .iter()
-            .map(|message| message.id)
-            .collect::<Vec<_>>(),
-        repeated_page
-            .iter()
-            .map(|message| message.id)
-            .collect::<Vec<_>>()
-    );
-    assert!(history_page
-        .iter()
-        .all(|message| second_page.iter().all(|other| other.id != message.id)));
-    assert_eq!(history_page[0].role, "character");
-    assert_eq!(history_page[1].role, "user");
-    assert_eq!(history_page[0].turn_id, history_page[1].turn_id);
-    assert_eq!(
-        history_page
-            .iter()
-            .rev()
-            .map(|message| message.role.as_str())
-            .collect::<Vec<_>>(),
-        vec!["user", "character"]
-    );
-    assert_eq!(second_page[0].role, "character");
-    assert_eq!(second_page[1].role, "user");
-    assert_eq!(second_page[0].turn_id, second_page[1].turn_id);
-
-    assert_eq!(
-        chat_repo
-            .count(
-                conversation_character_id,
-                user_id,
-                novel_id,
-                Some(reader_b),
-                1,
-            )
-            .await
-            .unwrap(),
-        2
-    );
-    assert_eq!(
-        chat_repo
-            .count(conversation_character_id, user_id, novel_id, None, 1)
-            .await
-            .unwrap(),
-        2
-    );
+    let assert_messages = |actual: Vec<ChatMessage>, expected: Vec<&ChatMessage>, case: &str| {
+        assert_eq!(actual.len(), expected.len(), "{case}");
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                (
+                    actual.id,
+                    actual.turn_id,
+                    &actual.role,
+                    &actual.content,
+                    &actual.reader_identity,
+                    actual.chapter_context,
+                    actual.persona_source_chapter_high_water,
+                    actual.created_at,
+                    actual.user_id,
+                    actual.character_id,
+                    actual.novel_id,
+                ),
+                (
+                    expected.id,
+                    expected.turn_id,
+                    &expected.role,
+                    &expected.content,
+                    &expected.reader_identity,
+                    expected.chapter_context,
+                    expected.persona_source_chapter_high_water,
+                    expected.created_at,
+                    expected.user_id,
+                    expected.character_id,
+                    expected.novel_id,
+                ),
+                "{case}, message {index}"
+            );
+        }
+    };
+    for (reader, progress) in [
+        (None, 2),
+        (None, 1),
+        (None, 3),
+        (Some(reader_a), 1),
+        (Some(reader_b), 1),
+        (Some(reader_b), 2),
+        (Some(conversation_character_id), 3),
+    ] {
+        let eligible = |include_chapter_chat| {
+            committed
+                .iter()
+                .rev()
+                .filter(move |(identity, chapter, chapter_chat, _)| {
+                    *identity == reader
+                        && *chapter <= progress
+                        && (include_chapter_chat || !chapter_chat)
+                })
+                .flat_map(|(_, _, _, messages)| messages)
+        };
+        let scope = format!("reader {reader:?}, progress {progress}");
+        assert_eq!(
+            chat_repo
+                .count(
+                    conversation_character_id,
+                    user_id,
+                    novel_id,
+                    reader,
+                    progress
+                )
+                .await
+                .unwrap(),
+            eligible(true).count(),
+            "{scope}"
+        );
+        for limit in [1, 2, 3, 20] {
+            let recent = chat_repo
+                .find_recent(
+                    conversation_character_id,
+                    user_id,
+                    novel_id,
+                    reader,
+                    progress,
+                    limit,
+                )
+                .await
+                .unwrap();
+            let mut expected = eligible(true).take(limit).collect::<Vec<_>>();
+            expected.reverse();
+            assert_messages(recent, expected, &format!("{scope}, recent limit {limit}"));
+        }
+        for include_chapter_chat in [true, false] {
+            for (limit, offset) in [(20, 0), (2, 0), (2, 0), (2, 2), (3, 0), (3, 3), (3, 6)] {
+                let page = chat_repo
+                    .find_by_character_user(
+                        conversation_character_id,
+                        user_id,
+                        novel_id,
+                        reader,
+                        progress,
+                        limit,
+                        offset,
+                        include_chapter_chat,
+                    )
+                    .await
+                    .unwrap();
+                assert_messages(
+                    page,
+                    eligible(include_chapter_chat).skip(offset as usize).take(limit as usize).collect(),
+                    &format!("{scope}, page limit {limit}, offset {offset}, chapter chat {include_chapter_chat}"),
+                );
+            }
+        }
+    }
 
     let legacy_replay = chat_repo
         .begin_turn(&ChatTurnClaim {

@@ -264,7 +264,12 @@ state in two places.
   E1/E3/E4 deterministic tests cover fact-first insertion,
   concurrency, restart, scope, zero-call independence from embedding
   availability/latency, terminal replay, and
-  explicit-witness skipping. Rollback must preserve existing nullable-
+  explicit-witness skipping. Agent replay tests independently vary the stored
+  layer, character, reader, novel, chapter, importance, and canonical content.
+  They verify that equivalent JSON replays despite changes to stored creation
+  time and embeddings. The in-memory repository proves conflict handling.
+  The PostgreSQL contract separately checks competing inserts for one ID.
+  Rollback must preserve existing nullable-
   embedding facts and cannot promote legacy prose into authoritative facts.
 - The current character-visibility selection is explicit-ID-only: an action is
   visible only when its kind is `converse`, `ally`, or `oppose` and its target

@@ -232,7 +232,6 @@ fn validate_endpoint(value: String) -> Result<String> {
 mod tests {
     use super::*;
     use axum::{
-        body::Bytes as RequestBytes,
         extract::{Path, State},
         http::{header, StatusCode},
         response::IntoResponse,
@@ -260,13 +259,13 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct FakeS3 {
-        objects: Arc<Mutex<HashMap<String, RequestBytes>>>,
+        objects: Arc<Mutex<HashMap<String, Bytes>>>,
     }
 
     async fn put_object(
         State(state): State<FakeS3>,
         Path((_bucket, key)): Path<(String, String)>,
-        body: RequestBytes,
+        body: Bytes,
     ) -> StatusCode {
         state.objects.lock().await.insert(key, body);
         StatusCode::OK
@@ -276,22 +275,20 @@ mod tests {
         State(state): State<FakeS3>,
         Path((_bucket, key)): Path<(String, String)>,
     ) -> impl IntoResponse {
-        match state.objects.lock().await.get(&key).cloned() {
-            Some(bytes) => (StatusCode::OK, bytes).into_response(),
-            None => (
-                StatusCode::NOT_FOUND,
-                [(
-                    header::CONTENT_TYPE,
-                    axum::http::HeaderValue::from_static("application/xml"),
-                )],
-                concat!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-                    "<Error><Code>NoSuchKey</Code>",
-                    "<Message>The specified key does not exist.</Message></Error>"
-                ),
-            )
-                .into_response(),
+        if let Some(bytes) = state.objects.lock().await.get(&key).cloned() {
+            return (StatusCode::OK, bytes).into_response();
         }
+        let (status, code) = match key.as_str() {
+            "source-files/user/missing-bucket" => (StatusCode::NOT_FOUND, "NoSuchBucket"),
+            "source-files/user/denied" => (StatusCode::FORBIDDEN, "AccessDenied"),
+            _ => (StatusCode::NOT_FOUND, "NoSuchKey"),
+        };
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/xml")],
+            format!("<Error><Code>{code}</Code><Message>{code}</Message></Error>"),
+        )
+            .into_response()
     }
 
     async fn delete_object(
@@ -303,7 +300,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adapter_puts_checks_and_deletes_private_objects() {
+    async fn adapter_preserves_source_objects_and_replay_boundaries() {
         let state = FakeS3::default();
         let app = Router::new()
             .route("/{bucket}", head(|| async { StatusCode::OK }))
@@ -329,109 +326,50 @@ mod tests {
         .unwrap();
 
         assert!(storage.is_ready().await);
-        storage
-            .put("source-files/user/novel", Bytes::from_static(b"novel"))
-            .await
-            .unwrap();
-        assert_eq!(
-            state
-                .objects
-                .lock()
-                .await
-                .get("source-files/user/novel")
-                .map(RequestBytes::as_ref),
-            Some(b"novel".as_slice())
-        );
-        storage.delete("source-files/user/novel").await.unwrap();
-        assert!(state.objects.lock().await.is_empty());
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn get_replays_stored_bytes_and_maps_missing_keys_to_none() {
-        let state = FakeS3::default();
-        let app = Router::new()
-            .route("/{bucket}", head(|| async { StatusCode::OK }))
-            .route("/{bucket}/", head(|| async { StatusCode::OK }))
-            .route(
-                "/{bucket}/{*key}",
-                put(put_object).get(get_object).delete(delete_object),
-            )
-            .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let storage = S3SourceFileStorage::new(S3StorageConfig {
-            bucket: "source-bucket".into(),
-            region: "us-east-1".into(),
-            endpoint: Some(format!("http://{address}")),
-            force_path_style: true,
-            access_key: Some("test-access".into()),
-            secret_key: Some("test-secret".into()),
-            session_token: None,
-        })
-        .await
-        .unwrap();
-
         assert_eq!(
             storage.get("source-files/user/missing").await.unwrap(),
             None
         );
-        storage
-            .put(
-                "source-files/user/novel",
-                Bytes::from_static(b"retained upload bytes"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            storage.get("source-files/user/novel").await.unwrap(),
-            Some(Bytes::from_static(b"retained upload bytes"))
-        );
-        storage.delete("source-files/user/novel").await.unwrap();
-        assert_eq!(storage.get("source-files/user/novel").await.unwrap(), None);
-        server.abort();
-    }
+        for key in [
+            "source-files/user/missing-bucket",
+            "source-files/user/denied",
+        ] {
+            storage.get(key).await.expect_err(key);
+        }
 
-    #[tokio::test]
-    async fn get_fails_closed_when_the_object_exceeds_the_replay_bound() {
-        let state = FakeS3::default();
-        state.objects.lock().await.insert(
-            "source-files/user/oversize".into(),
-            RequestBytes::from(vec![b'x'; MAX_RETAINED_SOURCE_BYTES + 1]),
-        );
-        let app = Router::new()
-            .route("/{bucket}", head(|| async { StatusCode::OK }))
-            .route("/{bucket}/", head(|| async { StatusCode::OK }))
-            .route(
-                "/{bucket}/{*key}",
-                put(put_object).get(get_object).delete(delete_object),
-            )
-            .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let storage = S3SourceFileStorage::new(S3StorageConfig {
-            bucket: "source-bucket".into(),
-            region: "us-east-1".into(),
-            endpoint: Some(format!("http://{address}")),
-            force_path_style: true,
-            access_key: Some("test-access".into()),
-            secret_key: Some("test-secret".into()),
-            session_token: None,
-        })
-        .await
-        .unwrap();
+        let key = "source-files/user/novel";
+        let upload = Bytes::from_static(b"retained upload bytes");
+        storage.put(key, upload.clone()).await.unwrap();
+        assert_eq!(state.objects.lock().await.get(key), Some(&upload));
+        assert_eq!(storage.get(key).await.unwrap(), Some(upload));
+        storage.delete(key).await.unwrap();
+        assert!(state.objects.lock().await.is_empty());
+        assert_eq!(storage.get(key).await.unwrap(), None);
 
-        let error = storage
-            .get("source-files/user/oversize")
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("bounded replay limit"),
-            "unexpected error: {error}"
-        );
+        const REPLAY_LIMIT: usize = 32 * 1024 * 1024;
+        for size in [0, 1, REPLAY_LIMIT, REPLAY_LIMIT + 1] {
+            let bytes = Bytes::from(
+                (0..size)
+                    .map(|index| (index % 251) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            state.objects.lock().await.insert(key.into(), bytes.clone());
+            let replay = storage.get(key).await;
+            if size > REPLAY_LIMIT {
+                let Err(error) = replay else {
+                    panic!("an oversized object must fail");
+                };
+                let error = error.to_string();
+                assert!(
+                    error.contains("bounded replay limit"),
+                    "unexpected error for {size} bytes: {error}"
+                );
+            } else {
+                let replay = replay.unwrap().expect("the object exists");
+                assert_eq!(replay.len(), size);
+                assert!(replay == bytes, "replay changed the {size}-byte object");
+            }
+        }
         server.abort();
     }
 }
