@@ -124,10 +124,10 @@ describe('useAuthStore', () => {
     expect(queryClient.getQueryData(['principal-b'])).toBe('private-b');
   });
 
-  it('clears private pending actions after authentication becomes invalid', async () => {
+  it.each([401, 403])('clears private pending actions when session verification returns %i', async status => {
     const request = vi.spyOn(apiClient, 'get').mockRejectedValueOnce({
       isAxiosError: true,
-      response: { status: 401 },
+      response: { status },
     });
     localStorage.setItem('auth_token', 'expired');
     localStorage.setItem('refresh_token', 'expired-refresh');
