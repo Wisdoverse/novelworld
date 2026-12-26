@@ -409,10 +409,10 @@ fn encode_permanent_memory_data<'a>(
     serde_json::to_string(&selected_legacy).unwrap_or_else(|_| "[]".into())
 }
 
-fn build_summary_input(messages: &[ChatMessage]) -> String {
+fn build_summary_input<'a>(messages: impl DoubleEndedIterator<Item = &'a ChatMessage>) -> String {
     let mut remaining = MAX_SUMMARY_INPUT_CHARS;
     let mut lines = Vec::new();
-    for message in messages.iter().rev() {
+    for message in messages.rev() {
         let prefix = format!("{}: ", message.role);
         let separator = usize::from(!lines.is_empty());
         let prefix_chars = prefix.chars().count() + separator;
@@ -702,15 +702,11 @@ impl MemoryManager {
         sources: &[crate::domain::repositories::SummarySource],
     ) -> Result<String> {
         window.validate_sources(sources)?;
-        let messages = sources
-            .iter()
-            .map(|source| source.message.clone())
-            .collect::<Vec<_>>();
         self.llm
             .summarize(
                 window.user_id,
                 "你是一个对话摘要助手。请将以下对话压缩为2-3句话的摘要，保留关键信息和情感变化。",
-                &build_summary_input(&messages),
+                &build_summary_input(sources.iter().map(|source| &source.message)),
             )
             .await
     }
@@ -1331,7 +1327,7 @@ mod tests {
             ),
         ];
 
-        let input = build_summary_input(&messages);
+        let input = build_summary_input(messages.iter());
         assert!(input.chars().count() <= MAX_SUMMARY_INPUT_CHARS);
         assert!(input.contains("最新内容"));
     }
