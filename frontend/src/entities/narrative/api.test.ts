@@ -130,30 +130,34 @@ describe('narrative error recovery', () => {
   });
 
   it.each([
-    { order: 'foreground first', replacement: false },
-    { order: 'foreground first', replacement: true },
-    { order: 'confirmation first', replacement: false },
-    { order: 'confirmation first', replacement: true },
-  ])('preserves active recovery with $order and replacement=$replacement', async ({ order, replacement }) => {
+    { order: 'foreground first', replacement: false, snapshot: 'new active' },
+    { order: 'foreground first', replacement: true, snapshot: 'new active' },
+    { order: 'confirmation first', replacement: false, snapshot: 'new active' },
+    { order: 'confirmation first', replacement: true, snapshot: 'new active' },
+    { order: 'foreground first', replacement: false, snapshot: 'same active' },
+    { order: 'foreground first', replacement: false, snapshot: 'same idle' },
+  ])('resolves $order, replacement=$replacement, snapshot=$snapshot', async ({ order, replacement, snapshot }) => {
     vi.useFakeTimers();
     const key = narrativeKeys.openWorld('novel');
     const before = worldTurnView(1);
     const turnId = worldTurnRequest.idempotencyKey;
     const activeId = replacement ? 'ed3f5292-9492-4537-afcf-468657f1d8c7' : turnId;
-    const current = {
+    const repeatedIdle = snapshot === 'same idle';
+    const current = repeatedIdle ? worldTurnView(1) : {
       ...before,
       recoverable_turn: { turn_id: activeId, action: worldTurnRequest.action, expected_turn_number: 1 },
     };
     const terminal = worldTurnView(2);
-    queryClient.setQueryData(key, before);
+    const initiallyCached = queryClient.setQueryData(key, snapshot === 'same active' ? structuredClone(current) : before);
     const confirmationWorld = deferred<{ data: typeof before }>();
     const foregroundWorld = deferred<{ data: typeof current }>();
     const failure = { turn_id: turnId, status: 'failed' };
     const get = vi.spyOn(apiClient, 'get')
       .mockResolvedValueOnce({ data: failure })
       .mockReturnValueOnce(confirmationWorld.promise)
-      .mockReturnValueOnce(foregroundWorld.promise)
-      .mockResolvedValueOnce({ data: { turn_id: activeId, status: 'completed', memory_projection_status: 'saved' } })
+      .mockReturnValueOnce(foregroundWorld.promise);
+    if (repeatedIdle) get.mockResolvedValueOnce({ data: structuredClone(current) });
+    get.mockResolvedValueOnce({ data: { turn_id: activeId, status: 'completed', memory_projection_status: 'saved' } })
       .mockResolvedValueOnce({ data: terminal });
     const post = vi.spyOn(apiClient, 'post');
     const { result, rerender } = renderHook(({ pendingId }) => ({
@@ -172,9 +176,19 @@ describe('narrative error recovery', () => {
       foregroundWorld.resolve({ data: current });
       await tick(1);
       expect(queryClient.getQueryData(key)).toEqual(current);
+      if (repeatedIdle) {
+        act(() => { void result.current.foreground.refetch(); });
+        await tick(1);
+      }
+      if (snapshot !== 'new active') {
+        expect(current).not.toBe(initiallyCached);
+        expect(queryClient.getQueryData(key)).toBe(initiallyCached);
+      }
       confirmationWorld.resolve({ data: before });
       await tick(1);
-      expect(result.current.check.data).toEqual({ confirmation: failure });
+      expect(result.current.check.data).toEqual(repeatedIdle
+        ? { confirmation: failure, refreshedWorld: before }
+        : { confirmation: failure });
     } else {
       confirmationWorld.resolve({ data: before });
       await tick(1);
@@ -183,7 +197,7 @@ describe('narrative error recovery', () => {
       await tick(1);
     }
     expect(queryClient.getQueryData(key)).toEqual(current);
-    expect(get).toHaveBeenCalledTimes(3);
+    expect(get).toHaveBeenCalledTimes(repeatedIdle ? 4 : 3);
     expect(post).not.toHaveBeenCalled();
 
     if (replacement) rerender({ pendingId: activeId });
@@ -192,6 +206,7 @@ describe('narrative error recovery', () => {
       `/narrative/novel/world/turns/${turnId}`,
       '/narrative/novel/world',
       '/narrative/novel/world',
+      ...(repeatedIdle ? ['/narrative/novel/world'] : []),
       `/narrative/novel/world/turns/${activeId}`,
       '/narrative/novel/world',
     ]);
