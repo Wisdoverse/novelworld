@@ -148,6 +148,7 @@ fn history(fillers: usize, seed: usize) -> (ExtractionResult, Vec<ChunkExtractio
         profile("New  Title", &[" Aide "], "supporting"),
         profile("Fresh  Key", &["何进"], "supporting"),
         profile("fresh key", &[], "supporting"),
+        profile("The General", &[], "minor"),
         profile("The General", &["何进"], "minor"),
         profile("Conflicting aliases", &["何进", "曹爽"], "minor"),
         profile("Aide", &["曹爽"], "minor"),
