@@ -1302,34 +1302,106 @@ mod tests {
     }
 
     #[test]
-    fn summary_input_keeps_recent_unicode_within_budget() {
-        let user_id = Uuid::new_v4();
-        let character_id = Uuid::new_v4();
-        let novel_id = Uuid::new_v4();
-        let messages = vec![
+    fn summary_input_preserves_exact_unicode_budget() {
+        let limit = 24_000;
+        let message = |role: &str, content| {
             ChatMessage::new(
-                user_id,
-                character_id,
-                novel_id,
-                "user".into(),
-                "旧".repeat(MAX_SUMMARY_INPUT_CHARS),
+                Uuid::nil(),
+                Uuid::nil(),
+                Uuid::nil(),
+                role.into(),
+                content,
                 None,
                 Some(1),
-            ),
-            ChatMessage::new(
-                user_id,
-                character_id,
-                novel_id,
-                "character".into(),
-                "最新内容".into(),
-                None,
-                Some(1),
-            ),
-        ];
+            )
+        };
+        let prefix = |item: &ChatMessage| match item.role.as_str() {
+            "user" => "user: ",
+            "character" => "character: ",
+            role => panic!("unexpected summary role {role}"),
+        };
+        let check = |case: &str, messages: &[ChatMessage]| {
+            let lines = messages
+                .iter()
+                .map(|item| {
+                    let prefix = prefix(item);
+                    let chars = prefix
+                        .chars()
+                        .chain(item.content.chars())
+                        .collect::<Vec<_>>();
+                    (prefix.len(), chars)
+                })
+                .collect::<Vec<_>>();
+            // Count the complete newer lines, including a separator for each one.
+            let mut newer: usize = lines.iter().map(|(_, line)| line.len() + 1).sum();
+            let expected = lines
+                .into_iter()
+                .filter_map(|(prefix_width, line)| {
+                    newer -= line.len() + 1;
+                    (newer + prefix_width < limit)
+                        .then(|| line.into_iter().take(limit - newer).collect::<String>())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let actual = build_summary_input(messages.iter());
+            assert!(
+                actual == expected,
+                "{case}: expected {} bytes, got {}",
+                expected.len(),
+                actual.len()
+            );
+        };
 
-        let input = build_summary_input(messages.iter());
-        assert!(input.chars().count() <= MAX_SUMMARY_INPUT_CHARS);
-        assert!(input.contains("最新内容"));
+        let varied = (0..20)
+            .map(|index| {
+                let role = if index % 2 == 0 { "user" } else { "character" };
+                let content = ["", "短句", "é🧭e\u{301}", "一\n\n二", "line\n"][index % 5];
+                message(role, content.repeat(index + 1))
+            })
+            .collect::<Vec<_>>();
+        for end in 0..=varied.len() {
+            check(
+                &format!("ordinary prefix of {end} messages"),
+                &varied[..end],
+            );
+        }
+
+        let mut padded = varied.clone();
+        for boundary in 0..varied.len() - 1 {
+            let newer: usize = varied[boundary + 1..]
+                .iter()
+                .map(|item| prefix(item).len() + item.content.chars().count() + 1)
+                .sum();
+            let exact = limit - newer - prefix(&varied[boundary]).len();
+            for padding in [exact - 1, exact, exact + 1] {
+                padded.last_mut().unwrap().content =
+                    format!("{}{}", varied.last().unwrap().content, "🧭".repeat(padding));
+                check(
+                    &format!("prefix boundary {boundary}, padding {padding}"),
+                    &padded,
+                );
+            }
+        }
+
+        let chinese = [
+            message("user", "旧".repeat(limit)),
+            message("character", "最新内容".into()),
+        ];
+        let original = format!("user: {}\ncharacter: 最新内容", "旧".repeat(23_978));
+        assert!(
+            build_summary_input(chinese.iter()) == original,
+            "Chinese example"
+        );
+
+        let full = (0..10)
+            .flat_map(|_| {
+                [
+                    message("user", "🧭".repeat(4_000)),
+                    message("character", format!("开{}\n尾", "🧭".repeat(31_997))),
+                ]
+            })
+            .collect::<Vec<_>>();
+        check("twenty maximum-length messages", &full);
     }
 
     #[test]
