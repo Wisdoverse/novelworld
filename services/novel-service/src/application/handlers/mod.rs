@@ -1254,6 +1254,10 @@ mod import_failure_guidance_tests {
     fn typed_failures_publish_safe_reader_guidance_across_attempts() {
         const PRIVATE: &str = "private provider detail";
         const EXHAUSTED: &str = "Import provider budget exhausted; re-upload the source";
+        const VALIDATION_RETRY: &str =
+            "AI story model response could not be validated; retry the import";
+        const VALIDATION_EXHAUSTED: &str =
+            "AI story model response could not be validated; re-upload the source";
 
         let cases = [
             (
@@ -1332,13 +1336,19 @@ mod import_failure_guidance_tests {
                 Some(EXHAUSTED),
             ),
             (
+                CanonValidationFailed(anyhow::anyhow!(PRIVATE)).into(),
+                "canon_validation_failed",
+                VALIDATION_RETRY,
+                Some(VALIDATION_EXHAUSTED),
+            ),
+            (
                 ImportAnalysisFailed::StoryModel(
                     CanonValidationFailed(anyhow::anyhow!(PRIVATE)).into(),
                 )
                 .into(),
                 "canon_validation_failed",
-                "AI story model response could not be validated; retry the import",
-                Some("AI story model response could not be validated; re-upload the source"),
+                VALIDATION_RETRY,
+                Some(VALIDATION_EXHAUSTED),
             ),
             (
                 ImportAnalysisFailed::StoryModel(
