@@ -4700,6 +4700,7 @@ async fn post_commit_identity_flip_is_outcome_unknown_and_same_key_replays() {
         attribute_changes: vec![],
         canonical_event_change: None,
     };
+    let entry_context = fixture.entry_context(fixture.source_chapter, None);
     let mut committed_state = fixture.world_state.lock().unwrap().clone();
     committed_state
         .apply_world_turn(turn_id, &action, &transition, &entry_context)
