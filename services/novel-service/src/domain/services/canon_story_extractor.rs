@@ -708,22 +708,44 @@ fn merge_references<'a>(
 }
 
 fn shortest_ordered_source_span<'a>(source: &'a str, excerpts: &[&str]) -> Option<&'a str> {
-    let first = *excerpts.first()?;
+    let (last, prefix) = excerpts.split_last()?;
+    let first = excerpts[0];
+    let minimum_len = excerpts.iter().map(|excerpt| excerpt.len()).sum::<usize>();
     let mut best = None;
-    for (start, _) in source.match_indices(first) {
+    let mut cursor = 0;
+    'search: loop {
+        let Some(relative) = source[cursor..].find(first) else {
+            break;
+        };
+        let mut start = cursor + relative;
         let mut end = start + first.len();
-        let mut valid = true;
         for excerpt in &excerpts[1..] {
-            if let Some(relative) = source[end..].find(excerpt) {
-                end += relative + excerpt.len();
-            } else {
-                valid = false;
-                break;
-            }
+            let Some(relative) = source[end..].find(excerpt) else {
+                break 'search;
+            };
+            end += relative + excerpt.len();
         }
-        if valid && best.is_none_or(|(best_start, best_end)| end - start < best_end - best_start) {
+        if end - start == minimum_len {
+            return Some(&source[start..end]);
+        }
+
+        // Keep the earliest end and tighten the start without overlapping the next excerpt.
+        start = end - last.len();
+        for excerpt in prefix.iter().rev() {
+            start = cursor + source[cursor..start].rfind(excerpt)?;
+        }
+        if best.is_none_or(|(best_start, best_end)| end - start < best_end - best_start) {
             best = Some((start, end));
         }
+        if end - start == minimum_len {
+            break;
+        }
+
+        // Earlier starts cannot finish sooner. A later start can overlap this first match.
+        let Some(character) = source[start..].chars().next() else {
+            break;
+        };
+        cursor = start + character.len_utf8();
     }
     best.map(|(start, end)| &source[start..end])
 }
@@ -2815,6 +2837,137 @@ mod tests {
             characters: vec!["Hero".into()],
             factions: vec![],
             evidence: extracted_evidence(excerpt),
+        }
+    }
+
+    #[test]
+    fn event_grouping_uses_shortest_overlapping_alternative_at_scalar_limit() {
+        for gap in [1_996, 1_997, 1_998] {
+            let excerpt = format!("哈哈{}终", "门".repeat(gap));
+            let chunk = CanonSourceChunk {
+                chapter_number: 1,
+                chunk_index: 0,
+                is_final: true,
+                content: format!("哈{excerpt}"),
+            };
+            let mut extraction = base_extraction("哈哈", true);
+            extraction
+                .events
+                .push(candidate("The gate closed.", "终", vec![0]));
+            let validated =
+                parse_chunk(&serde_json::to_string(&extraction).unwrap(), &chunk).unwrap();
+            let mut chunks = vec![(chunk, validated)];
+            let selection = parse_event_selection("{\"groups\":[[0,1]]}", &chunks).unwrap();
+            apply_event_selection(&mut chunks, &selection).unwrap();
+
+            let events = &chunks[0].1.events;
+            if gap <= 1_997 {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].evidence.excerpt.chars().count(), gap + 3);
+                assert_eq!(events[0].evidence.excerpt, excerpt);
+            } else {
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0].evidence.excerpt, "哈哈");
+                assert_eq!(events[1].evidence.excerpt, "终");
+                assert_eq!(events[1].caused_by, vec![0]);
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_source_span_rejects_overlapping_members() {
+        assert_eq!(shortest_ordered_source_span("aaa", &["aa", "aa"]), None);
+        assert_eq!(
+            shortest_ordered_source_span("aaaX-aa", &["aa", "X", "aa"]),
+            Some("aaX-aa")
+        );
+    }
+
+    #[test]
+    fn ordered_source_span_prefers_earliest_byte_length_tie() {
+        let source = "a1b a2b";
+        assert_eq!(
+            shortest_ordered_source_span(source, &["a", "b"]),
+            Some("a1b")
+        );
+        assert_eq!(
+            shortest_ordered_source_span("a界b--a12b", &["a", "b"]),
+            Some("a12b")
+        );
+    }
+
+    #[test]
+    fn ordered_source_span_matches_exhaustive_oracle() {
+        fn oracle<'a>(source: &'a str, excerpts: &[&str]) -> Option<&'a str> {
+            fn visit(
+                source: &str,
+                excerpts: &[&str],
+                after: usize,
+                first: Option<usize>,
+                best: &mut Option<(usize, usize)>,
+            ) {
+                let Some((excerpt, rest)) = excerpts.split_first() else {
+                    if let Some(start) = first {
+                        let candidate = (after - start, start);
+                        if best.is_none_or(|current| candidate < current) {
+                            *best = Some(candidate);
+                        }
+                    }
+                    return;
+                };
+                for (offset, _) in source[after..].char_indices() {
+                    let start = after + offset;
+                    if source[start..].starts_with(excerpt) {
+                        visit(
+                            source,
+                            rest,
+                            start + excerpt.len(),
+                            first.or(Some(start)),
+                            best,
+                        );
+                    }
+                }
+            }
+
+            let mut best = None;
+            visit(source, excerpts, 0, None, &mut best);
+            best.map(|(length, start)| &source[start..start + length])
+        }
+
+        for alphabet in [['a', 'b'], ['a', '界']] {
+            let patterns = [
+                alphabet[0].to_string(),
+                alphabet[1].to_string(),
+                format!("{0}{0}", alphabet[0]),
+                format!("{0}{1}", alphabet[0], alphabet[1]),
+                format!("{1}{0}", alphabet[0], alphabet[1]),
+                format!("{0}{0}", alphabet[1]),
+            ];
+            for length in 0..=7 {
+                for bits in 0..(1 << length) {
+                    let source = (0..length)
+                        .map(|shift| alphabet[(bits >> shift) & 1])
+                        .collect::<String>();
+                    for count in 1..=4 {
+                        for mut code in 0..patterns.len().pow(count) {
+                            let mut excerpts = [""; 4];
+                            let excerpts = &mut excerpts[..count as usize];
+                            for excerpt in excerpts.iter_mut() {
+                                *excerpt = patterns[code % patterns.len()].as_str();
+                                code /= patterns.len();
+                            }
+                            let actual = shortest_ordered_source_span(&source, excerpts);
+                            let expected = oracle(&source, excerpts);
+                            assert_eq!(actual, expected, "{source:?} with {excerpts:?}");
+                            assert_eq!(
+                                actual.map(str::as_ptr),
+                                expected.map(str::as_ptr),
+                                "{source:?} with {excerpts:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
