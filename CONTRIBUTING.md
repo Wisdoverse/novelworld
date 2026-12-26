@@ -565,6 +565,13 @@ TEST_DATABASE_URL=postgres://test:test@localhost:25432/novelworld_test \
 docker compose -f docker-compose.test.yml down -v
 ```
 
+For committed chat history, run `cargo test --locked -p integration-tests --test
+repository_contracts chat_history_is_scoped_by_the_committed_reader_identity`
+against freshly migrated PostgreSQL. The fixture checks the exact prompt and
+paged history sequences against committed message pairs, including a rewind,
+reader identity, equal timestamps, and chapter-chat visibility for legacy
+and guarded clients. This verifies repository behavior.
+
 The production-shaped development base uses PostgreSQL-backed cache mode and
 does not start Redis. To exercise the optional production Redis projection,
 set `CACHE_MODE=redis`, a strong URL-safe `REDIS_PASSWORD`, and the matching
