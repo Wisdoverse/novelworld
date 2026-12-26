@@ -242,6 +242,11 @@ Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
 
+Run the relationship validation matrix with
+`cargo test --locked -p novel-service relationship_validation_covers_complete_and_chunk_responses`.
+It checks endpoint resolution, descriptions, chapter citations, and a cross-chunk merge.
+It uses synthetic responses and checks structural validation.
+
 The `repository_contracts` suite uses PostgreSQL and a scripted model to check
 Canon checkpoint recovery through the import retry handler. It checks which
 requests are sent for valid and invalid current chunk and event grouping
