@@ -879,6 +879,10 @@ mod translation_tests {
             Ok(Some(chapter))
         }
 
+        async fn find_by_numbers(&self, _: Uuid, _: &[i32]) -> Result<Vec<Chapter>> {
+            unreachable!("translation only looks up a single chapter")
+        }
+
         async fn search_lore(
             &self,
             _novel_id: Uuid,
@@ -3650,17 +3654,25 @@ impl ReadingProgressHandler {
         novel_id: Uuid,
         chapter_numbers: HashSet<i32>,
     ) -> std::result::Result<HashMap<i32, Chapter>, ReadingProgressError> {
-        let mut chapter_numbers = chapter_numbers.into_iter().collect::<Vec<_>>();
-        chapter_numbers.sort_unstable();
-        let mut chapters = HashMap::with_capacity(chapter_numbers.len());
-        for chapter_number in chapter_numbers {
-            if let Some(chapter) = self
-                .chapter_repo
-                .find_by_number(novel_id, chapter_number)
-                .await
-                .map_err(ReadingProgressError::Internal)?
+        if chapter_numbers.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let numbers = chapter_numbers.iter().copied().collect::<Vec<_>>();
+        let rows = self
+            .chapter_repo
+            .find_by_numbers(novel_id, &numbers)
+            .await
+            .map_err(ReadingProgressError::Internal)?;
+        let mut chapters = HashMap::with_capacity(rows.len());
+        for chapter in rows {
+            let number = chapter.chapter_number;
+            if chapter.novel_id != novel_id
+                || !chapter_numbers.contains(&number)
+                || chapters.insert(number, chapter).is_some()
             {
-                chapters.insert(chapter_number, chapter);
+                return Err(ReadingProgressError::Internal(anyhow::anyhow!(
+                    "chapter evidence query returned invalid rows"
+                )));
             }
         }
         Ok(chapters)
@@ -4134,13 +4146,6 @@ impl ReadingProgressHandler {
                 );
             }
             let chapters = self.source_chapters_for(novel_id, chapter_numbers).await?;
-            if chapters.iter().any(|(number, chapter)| {
-                chapter.novel_id != novel_id || chapter.chapter_number != *number
-            }) {
-                return Err(ReadingProgressError::Internal(anyhow::anyhow!(
-                    "source relationship chapter scope is invalid"
-                )));
-            }
             let names = known_character_names(&characters);
             let proven = characters
                 .iter()
@@ -4748,6 +4753,7 @@ mod reading_progress_handler_tests {
 
     struct TestChapterRepository {
         chapters: HashMap<i32, Chapter>,
+        batch_result: Option<Result<Vec<Chapter>, &'static str>>,
         calls: CallLog,
     }
 
@@ -4781,6 +4787,21 @@ mod reading_progress_handler_tests {
                 .get(&number)
                 .filter(|chapter| chapter.novel_id == novel_id)
                 .cloned())
+        }
+
+        async fn find_by_numbers(&self, novel_id: Uuid, numbers: &[i32]) -> Result<Vec<Chapter>> {
+            let mut numbers = numbers.to_vec();
+            numbers.sort_unstable();
+            self.calls.push(format!("evidence:{numbers:?}"));
+            if let Some(result) = &self.batch_result {
+                return result.clone().map_err(anyhow::Error::msg);
+            }
+            Ok(numbers
+                .iter()
+                .filter_map(|number| self.chapters.get(number))
+                .filter(|chapter| chapter.novel_id == novel_id)
+                .cloned()
+                .collect())
         }
 
         async fn search_lore(
@@ -5110,6 +5131,7 @@ mod reading_progress_handler_tests {
                 .into_iter()
                 .map(|chapter| (chapter.chapter_number, chapter))
                 .collect(),
+            batch_result: None,
             calls: calls.clone(),
         });
         let character_repo = Arc::new(TestCharacterRepository {
@@ -5344,7 +5366,7 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:1",
             "chapter:1",
-            "chapter:1",
+            "evidence:[1]",
             "novel",
             "progress:1",
         ]);
@@ -5372,7 +5394,7 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:1",
             "chapter:1",
-            "chapter:1",
+            "evidence:[1]",
             "novel",
             "progress:1",
         ]);
@@ -5500,6 +5522,59 @@ mod reading_progress_handler_tests {
     }
 
     #[tokio::test]
+    async fn source_chapter_batch_omits_missing_rows_and_rejects_bad_results() {
+        let novel_id = Uuid::new_v4();
+        let chapter = Chapter::new(novel_id, 3, None, "Third chapter".into());
+        let (mut handler, calls, _, _, _) = handler(
+            ready_novel(novel_id, 3),
+            &[],
+            vec![],
+            vec![chapter.clone()],
+            vec![],
+        );
+        assert!(handler
+            .source_chapters_for(novel_id, HashSet::new())
+            .await
+            .unwrap()
+            .is_empty());
+        calls.assert_eq(&[]);
+
+        let chapters = handler
+            .source_chapters_for(novel_id, HashSet::from([1, 3]))
+            .await
+            .unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[&3].id, chapter.id);
+        calls.assert_eq(&["evidence:[1, 3]"]);
+
+        for result in [
+            Ok(vec![Chapter::new(
+                Uuid::new_v4(),
+                3,
+                None,
+                "Foreign".into(),
+            )]),
+            Ok(vec![Chapter::new(novel_id, 2, None, "Unexpected".into())]),
+            Ok(vec![chapter.clone(), chapter]),
+            Err("database unavailable"),
+        ] {
+            calls.clear();
+            handler.chapter_repo = Arc::new(TestChapterRepository {
+                chapters: HashMap::new(),
+                batch_result: Some(result),
+                calls: calls.clone(),
+            });
+            assert!(matches!(
+                handler
+                    .source_chapters_for(novel_id, HashSet::from([1, 3]))
+                    .await,
+                Err(ReadingProgressError::Internal(_))
+            ));
+            calls.assert_eq(&["evidence:[1, 3]"]);
+        }
+    }
+
+    #[tokio::test]
     async fn source_relationship_graph_is_scoped_and_rechecks_progress_after_source_io() {
         let novel_id = Uuid::new_v4();
         let partial_user = Uuid::new_v4();
@@ -5562,7 +5637,7 @@ mod reading_progress_handler_tests {
             "chapter:1",
             "canon:1",
             "characters",
-            "chapter:1",
+            "evidence:[1]",
             "novel",
             "progress:1",
         ]);
@@ -5579,8 +5654,7 @@ mod reading_progress_handler_tests {
             "chapter:2",
             "canon:1",
             "characters",
-            "chapter:1",
-            "chapter:2",
+            "evidence:[1, 2]",
             "novel",
             "progress:1",
         ]);
@@ -5791,7 +5865,7 @@ mod reading_progress_handler_tests {
             "progress:1",
             "chapter:1",
             "characters",
-            "chapter:1",
+            "evidence:[1]",
             "progress:1",
         ]);
     }
@@ -5879,6 +5953,7 @@ mod reading_progress_handler_tests {
                         .into_iter()
                         .map(|chapter| (chapter.chapter_number, chapter))
                         .collect(),
+                    batch_result: None,
                     calls: calls.clone(),
                 }),
                 character_repo: Arc::new(TestCharacterRepository {
