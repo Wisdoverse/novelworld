@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::canon_story_extractor::normalize;
 use crate::domain::entities::{
     canon_story_model::{
         validate_evidence, validate_text, validate_token, CanonStoryModel, SourceCitation,
@@ -863,14 +864,6 @@ fn source_chapters_through(evidence: &SourceEvidence, checkpoint_chapter: i32) -
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
-}
-
-fn normalize(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 #[cfg(test)]

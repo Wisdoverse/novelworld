@@ -7495,6 +7495,123 @@ async fn seed_character(pool: &PgPool, novel_id: Uuid) -> Uuid {
 }
 
 #[tokio::test]
+async fn postgres_memory_layer_pages_partition_the_visible_order() {
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&db_url())
+        .await
+        .unwrap();
+    let (reader, book) = seed_ready_novel(&pool, "memory-pages", "Memory pages").await;
+    let (other_reader, other_book) =
+        seed_ready_novel(&pool, "memory-pages-hidden", "Hidden memories").await;
+    let target = seed_character(&pool, book).await;
+    let other_target = seed_character(&pool, book).await;
+    let repo = Arc::new(PgMemoryRepository::new(pool.clone()));
+    let id = |index| Uuid::from_u128((target.as_u128() & !0xff) | index);
+    let summary = |index| format!("Summary {index}");
+    let timestamp =
+        |seconds: i64| chrono::DateTime::from_timestamp(1_700_000_000 + seconds, 0).unwrap();
+    for index in 0..=23 {
+        let (importance, seconds) = match index {
+            0 => (8, 2),
+            22 => (9, 0),
+            23 => (7, 3),
+            _ => (8, 1),
+        };
+        let mut row = Memory::new_permanent(target, reader, book, summary(index), importance, 1);
+        row.layer = MemoryLayer::Mid;
+        row.id = id(index);
+        row.created_at = timestamp(seconds);
+        row.persona_source_chapter_high_water = Some(1);
+        repo.save(&row).await.unwrap();
+    }
+
+    for (reader, book, target, layer, chapter, source) in [
+        (other_reader, book, target, "mid", Some(1), Some(1)),
+        (reader, other_book, target, "mid", Some(1), Some(1)),
+        (reader, book, other_target, "mid", Some(1), Some(1)),
+        (reader, book, target, "long", Some(1), Some(1)),
+        (reader, book, target, "mid", Some(2), Some(1)),
+        (reader, book, target, "mid", None, None),
+        (reader, book, target, "mid", Some(1), None),
+    ] {
+        sqlx::query(
+            "INSERT INTO character_memories
+                 (user_id, novel_id, character_id, layer, chapter_number,
+                  persona_source_chapter_high_water, importance, content)
+             VALUES ($1, $2, $3, $4::memory_layer, $5, $6, 10, 'Hidden memory')",
+        )
+        .bind(reader)
+        .bind(book)
+        .bind(target)
+        .bind(layer)
+        .bind(chapter)
+        .bind(source)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let expected: Vec<_> = [22, 0]
+        .into_iter()
+        .chain((1..=21).rev())
+        .chain([23])
+        .map(|index| (id(index), summary(index)))
+        .collect();
+    let page = async |limit, offset| {
+        repo.find_by_layer(target, reader, book, MemoryLayer::Mid, 1, limit, offset)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.id, row.content))
+            .collect::<Vec<_>>()
+    };
+    let top_five = page(5, 0).await;
+    for size in [1, 2, 3, 5, 7, 24, 30] {
+        let mut rows = Vec::new();
+        for offset in (0..expected.len()).step_by(size) {
+            rows.extend(page(size as i64, offset as i64).await);
+        }
+        assert_eq!(rows, expected, "page size {size}");
+        assert!(page(size as i64, expected.len() as i64).await.is_empty());
+    }
+    assert_eq!(top_five, expected[..5]);
+    assert_eq!(page(5, 0).await, top_five);
+
+    let manager = MemoryManager {
+        memory_repo: repo,
+        chat_repo: Arc::new(PgChatRepository::new(pool.clone())),
+        cache: Arc::new(NoopMessageCache),
+        llm: Arc::new(UnusedChatSummarizer),
+        embedding: Arc::new(NoopEmbeddingGenerator),
+    };
+    let (context, selection) = manager
+        .build_context_with_semantic(target, reader, book, None, 1, "System", "Question")
+        .await
+        .unwrap();
+    let block = context
+        .iter()
+        .find(|(role, content)| role == "system" && content.starts_with("## 之前对话的摘要"))
+        .unwrap();
+    let selected: Vec<String> = serde_json::from_str(block.1.lines().last().unwrap()).unwrap();
+    assert_eq!(selection.mid, 5);
+    assert_eq!(
+        selected,
+        top_five
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+    );
+
+    sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(reader)
+        .bind(other_reader)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn postgres_chat_and_memory_provenance_is_noninterfering() {
     let pool = PgPoolOptions::new()
         .max_connections(2)
