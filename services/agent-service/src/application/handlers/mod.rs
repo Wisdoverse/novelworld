@@ -3857,8 +3857,16 @@ mod tests {
                 let llm = Arc::new(RecordingLlm::default());
                 let (mut handler, _, _, user, novel, character) =
                     test_handler(repo.clone(), llm.clone());
+                let has_branch = matches!(
+                    final_read,
+                    Stable
+                        | Stale {
+                            changed_facts: true,
+                            ..
+                        }
+                );
                 let mut captured = revision_context(user, novel, character, revision);
-                captured.branch_context = Some(CharacterBranchContext {
+                captured.branch_context = has_branch.then(|| CharacterBranchContext {
                     source_chapter_high_water: 3,
                     events: vec![CharacterBranchEvent {
                         chapter_number: 3,
@@ -3871,16 +3879,12 @@ mod tests {
                 let failure = match final_read {
                     Stable => None,
                     Unavailable => Some("world_revision_unavailable"),
-                    Stale {
-                        byte,
-                        changed_facts,
-                    } => {
+                    Stale { byte, .. } => {
                         current.world_revision[byte] ^= 1;
-                        if changed_facts {
-                            current.branch_context.as_mut().unwrap().events[0].summary =
-                                new_fact.into();
+                        if let Some(branch) = &mut current.branch_context {
+                            branch.events[0].summary = new_fact.into();
                         }
-                        retry = byte == revision.len() - 1 && changed_facts;
+                        retry = byte == revision.len() - 1;
                         Some("stale_world_revision")
                     }
                 };
@@ -3958,17 +3962,13 @@ mod tests {
                     let prompts = llm.prompts.lock().unwrap();
                     assert_eq!(prompts.len(), attempt + 1, "{label}");
                     let prompt = &prompts[attempt];
-                    let facts = [old_fact, new_fact];
-                    assert!(
-                        prompt.iter().any(|(_, text)| text.contains(facts[attempt])),
-                        "{label}"
-                    );
-                    assert!(
-                        prompt
-                            .iter()
-                            .all(|(_, text)| !text.contains(facts[1 - attempt])),
-                        "{label}"
-                    );
+                    for (index, fact) in [old_fact, new_fact].into_iter().enumerate() {
+                        assert_eq!(
+                            prompt.iter().any(|(_, text)| text.contains(fact)),
+                            has_branch && index == attempt,
+                            "{label}: {fact}"
+                        );
+                    }
                     let failed = repo.failed.lock().unwrap();
                     assert!(
                         failed.iter().map(String::as_str).eq(failure),
