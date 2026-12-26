@@ -419,8 +419,10 @@ fn build_summary_input<'a>(messages: impl DoubleEndedIterator<Item = &'a ChatMes
         if prefix_chars >= remaining {
             break;
         }
-        let content = truncate_chars(&message.content, remaining - prefix_chars);
-        remaining -= prefix_chars + content.chars().count();
+        let mut chars = message.content.chars();
+        let content_chars = chars.by_ref().take(remaining - prefix_chars).count();
+        let content = &message.content[..message.content.len() - chars.as_str().len()];
+        remaining -= prefix_chars + content_chars;
         lines.push(format!("{prefix}{content}"));
     }
     lines.reverse();
