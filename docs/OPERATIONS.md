@@ -748,10 +748,26 @@ when its other owners fall outside the retained cast. The index adds transient
 memory for normalized names and aliases. Ranking still sorts the full cast.
 A profile still keeps its lexical spellings in source order for source checks.
 
-See [issue #844](https://github.com/Wisdoverse/novelworld/issues/844) for the
-comparison protocol. This scope covers CPU for one merge call. Import latency,
-readiness, and provider quality require separate evidence. Revert the resolver,
-its differential tests, and this section together.
+Nine alternating pairs of optimized complete merge calls used matching inputs
+and produced matching serialized output hashes. For 9,600 distinct profiles
+with one alias each, median thread CPU fell from 3,491.814 to 29.637 ms.
+The median paired speedup was 127.161×, with a range of 95.573× to 146.344×.
+Allocation requests increased from 144,017 to 163,243 per call. Cumulative
+requested bytes increased from 21,585,335 to 24,163,887 per call.
+
+| Fixture | Median paired CPU speedup |
+| --- | ---: |
+| 9,600 distinct profiles without aliases | 29.380× |
+| 320 distinct profiles with aliases | 6.401× |
+| Ordinary cast, 64 mentions and 22 retained profiles | 1.038× |
+| Repeated cast, 288 mentions and 12 retained profiles | 0.914× |
+| Repeated cast, 6,400 mentions and 32 retained profiles | 1.013× |
+
+The 12-profile repeat took 9.37% more CPU in the median paired comparison.
+The results support the large-cast optimization and measure CPU for one merge
+call. Import elapsed time, readiness, and provider quality require separate
+evidence. Revert the resolver, its differential tests, and this section together.
+[Comparison protocol](https://github.com/Wisdoverse/novelworld/issues/844)
 
 ## Deferred to H5
 
