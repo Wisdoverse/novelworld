@@ -735,6 +735,20 @@ Only the repetitive stress fixture exceeded 100×. Production import latency,
 provider quality, and readiness objectives require separate evidence.
 [Protocol and raw samples](https://github.com/Wisdoverse/novelworld/issues/795)
 
+### Early character source match CPU
+
+Keep the source matcher at baseline `e4566869`. All four prefix trials failed
+the control criteria. Each comparison used eight paired release blocks and
+alternated the order of baseline and trial. In the specialized trial, median
+thread CPU for the full early lookup fell from 47.35 to 3.21 µs at 442,375
+bytes and from 637.87 to 3.58 µs at 4,536,007 bytes. The larger result was
+178× by the ratio of medians and 205× by the median of paired speedups.
+Median paired CPU time rose 15% for ordinary English misses, 11% for ordinary
+mixed text, and 12% for late Chinese matches. These full lookups were slower
+in five, six, and six of eight pairs, respectively. The runs measure synthetic
+lookup CPU. Scheduling contention limits elapsed-time conclusions.
+[Protocol, ranges, and reproduction archive](https://github.com/Wisdoverse/novelworld/issues/823)
+
 ## Deferred to H5
 
 The `novelworld_durable_commit_acknowledgements_total` counter records
