@@ -124,6 +124,7 @@ describe('PlayerEntryForm advanced rules', () => {
     });
     const { advanced, form, input, onSubmit, props, rerender, button } = renderEntry();
     fireEvent.click(advanced);
+    expect(mocks.mutate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '生成小说专属规则' }));
     rerender(<PlayerEntryForm {...props} />);
     expect(screen.getByRole('alert').textContent).toBe(message);
@@ -149,7 +150,7 @@ describe('PlayerEntryForm advanced rules', () => {
     ['an integer at each limit', [12, 8], true, true],
     ['out-of-range integers with the exact total', [13, 7], false, false],
     ['fractions with the exact total', [10.5, 9.5], false, false],
-  ] as const)('checks native submission with %s', (_case, scores, nativeValid, accepted) => {
+  ] as const)('checks native submission with %s', (scenario, scores, nativeValid, accepted) => {
     const { advanced, form, input, onSubmit, button } = renderEntry({
       checkpointChapter: 2,
       background: '破庙里的落魄刀客',
@@ -163,7 +164,6 @@ describe('PlayerEntryForm advanced rules', () => {
       screen.getAllByRole('spinbutton').forEach((input, index) => {
         fireEvent.change(input, { target: { value: String(scores[index]) } });
       });
-      if (!accepted) expect(screen.getByRole('alert').textContent).toContain('8–12 的整数');
     }
     expect(form.checkValidity()).toBe(nativeValid);
     // Exercise the same submit guard when native validation blocks the score.
@@ -174,6 +174,22 @@ describe('PlayerEntryForm advanced rules', () => {
       rules: { ...advancedRules, attributes: { qinggong: scores[0], jianghu: scores[1] } },
     }]] : []);
     expect(button.disabled).toBe(!accepted);
+    if (scores && !accepted) expect(screen.getByRole('alert').textContent).toContain('8–12 的整数');
+
+    if (scenario === 'out-of-range integers with the exact total') {
+      form.noValidate = false;
+      const [qinggong, jianghu] = screen.getAllByRole('spinbutton');
+      fireEvent.change(qinggong, { target: { value: '12' } });
+      fireEvent.change(jianghu, { target: { value: '8' } });
+      expect(form.checkValidity()).toBe(true);
+      expect(button.disabled).toBe(false);
+      expect(screen.queryByRole('alert')).toBeNull();
+      fireEvent.click(button);
+      expect(onSubmit.mock.calls).toEqual([[{
+        ...input,
+        rules: { ...advancedRules, attributes: { qinggong: 12, jianghu: 8 } },
+      }]]);
+    }
   });
 
   it.each(['isPending', 'isTimelineLocked'] as const)('blocks native submission when %s', lock => {
