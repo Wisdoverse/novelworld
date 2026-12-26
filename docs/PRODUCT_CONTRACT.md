@@ -244,6 +244,18 @@ qualified through the frozen H3 plus independent-human corpus, not claimed as
 general server-side natural-language enforcement. NovelWorld does not claim a
 keyword blacklist or a general natural-language rules engine.
 
+Novel and H1 evaluation share Canon's name key for character extraction.
+The key joins whitespace-separated words with one space and uses Unicode lowercase.
+The merge keeps the first profile's display name and the first occurrence of
+each distinct source spelling. ASCII case variants share one spelling.
+Case variants of names containing non-ASCII characters and spellings with
+different internal whitespace remain distinct.
+Canon's prompt lists the first spelling of each alias key per character and
+omits aliases that share the display name's key.
+The character list must fit the 16,000-byte limit.
+Canonical names take precedence over aliases.
+A shared alias alone cannot merge two characters, and an ambiguous alias cannot resolve a relationship endpoint.
+
 A partial character response identifies the character with
 `id`, `novel_id`, a canonical `name` proven in its first-appearance source
 chapter, and `first_appearance_chapter`. Alias-only evidence does not authorize
@@ -291,6 +303,13 @@ projection: missing, duplicate, unkeyed, malformed, or field-mismatched entries
 fail closed at Player creation, open-world entry, choice commit/replay, and
 world-turn reservation/completion. No request-path repair is claimed; affected
 legacy data requires an explicit, auditable migration.
+
+After a successful session refresh, the browser's shared HTTP client replays the
+protected request once and returns the replay's result. An ordinary resource
+`403` preserves the renewed credentials, private cache, and pending reader work.
+A replayed `401` can still invalidate the session if it used the current access
+token. The browser treats `401` and `403` from session verification at
+`/api/auth/me` as invalid session responses.
 
 For the private browser-state claims, delayed protected responses are fenced by
 their initiating bearer and, where known, principal. An older `401`, identity
