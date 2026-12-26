@@ -708,30 +708,31 @@ fn merge_references<'a>(
 }
 
 fn shortest_ordered_source_span<'a>(source: &'a str, excerpts: &[&str]) -> Option<&'a str> {
-    let (first, rest) = excerpts.split_first()?;
-    let occurrences = |excerpt: &str| {
-        let first_char = excerpt.chars().next()?;
-        Some(source.match_indices(first_char).map(|(index, _)| index))
-    };
-    let minimum_len = excerpts.iter().map(|excerpt| excerpt.len()).sum::<usize>();
-    let mut members = rest
-        .iter()
-        .map(|&excerpt| Some((excerpt, occurrences(excerpt)?, 0)))
-        .collect::<Option<Vec<_>>>()?;
-    let mut best = None;
-    'search: for start in occurrences(first)? {
-        if !source[start..].starts_with(first) {
-            continue;
+    fn locate(text: &str, word: &str) -> Option<usize> {
+        let first = word.chars().next()?;
+        let at = text.find(first)?;
+        if first.len_utf8() == word.len() || text[at..].starts_with(word) {
+            return Some(at);
         }
+        let next = at + first.len_utf8();
+        text[next..].find(word).map(|offset| next + offset)
+    }
+    let (first, rest) = excerpts.split_first()?;
+    let step = first.chars().next()?.len_utf8();
+    let mut starts = vec![0; rest.len()];
+    let minimum_len = excerpts.iter().map(|excerpt| excerpt.len()).sum::<usize>();
+    let mut best = None;
+    let mut cursor = 0;
+    'search: while let Some(relative) = locate(&source[cursor..], first) {
+        let start = cursor + relative;
         let mut end = start + first.len();
         // Predecessor ends only move forward, so an eligible cached match is still earliest.
-        for (excerpt, matches, cached) in &mut members {
+        for (excerpt, cached) in rest.iter().zip(&mut starts) {
             if *cached < end {
-                let Some(next) = matches.find(|&i| i >= end && source[i..].starts_with(*excerpt))
-                else {
+                let Some(next) = locate(&source[end..], excerpt) else {
                     break 'search;
                 };
-                *cached = next;
+                *cached = end + next;
             }
             end = *cached + excerpt.len();
         }
@@ -741,6 +742,7 @@ fn shortest_ordered_source_span<'a>(source: &'a str, excerpts: &[&str]) -> Optio
         if best.is_none_or(|(best_start, best_end)| end - start < best_end - best_start) {
             best = Some((start, end));
         }
+        cursor = start + step;
     }
     best.map(|(start, end)| &source[start..end])
 }
@@ -2867,6 +2869,18 @@ mod tests {
                 assert_eq!(events[1].caused_by, vec![0]);
             }
         }
+    }
+
+    #[test]
+    fn ordered_source_span_resumes_after_partial_utf8_match() {
+        assert_eq!(
+            shortest_ordered_source_span("哈哈哈终末", &["哈哈终", "末"]),
+            Some("哈哈终末")
+        );
+        assert_eq!(
+            shortest_ordered_source_span("起哈哈哈终末", &["起", "哈哈终", "末"]),
+            Some("起哈哈哈终末")
+        );
     }
 
     #[test]
