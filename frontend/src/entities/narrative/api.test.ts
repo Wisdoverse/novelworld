@@ -10,6 +10,7 @@ import { AxiosError, AxiosHeaders } from 'axios';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { apiClient } from '@/shared/api/client';
+import { worldTurnRecoveryIntervalMs } from '@/shared/lib/worldTurnStorage';
 import {
   advanceWorldSource,
   isNarrativeChoiceConflict,
@@ -129,6 +130,77 @@ describe('narrative error recovery', () => {
   });
 
   it.each([
+    { order: 'foreground first', replacement: false },
+    { order: 'foreground first', replacement: true },
+    { order: 'confirmation first', replacement: false },
+    { order: 'confirmation first', replacement: true },
+  ])('preserves active recovery with $order and replacement=$replacement', async ({ order, replacement }) => {
+    vi.useFakeTimers();
+    const key = narrativeKeys.openWorld('novel');
+    const before = worldTurnView(1);
+    const turnId = worldTurnRequest.idempotencyKey;
+    const activeId = replacement ? 'ed3f5292-9492-4537-afcf-468657f1d8c7' : turnId;
+    const current = {
+      ...before,
+      recoverable_turn: { turn_id: activeId, action: worldTurnRequest.action, expected_turn_number: 1 },
+    };
+    const terminal = worldTurnView(2);
+    queryClient.setQueryData(key, before);
+    const confirmationWorld = deferred<{ data: typeof before }>();
+    const foregroundWorld = deferred<{ data: typeof current }>();
+    const failure = { turn_id: turnId, status: 'failed' };
+    const get = vi.spyOn(apiClient, 'get')
+      .mockResolvedValueOnce({ data: failure })
+      .mockReturnValueOnce(confirmationWorld.promise)
+      .mockReturnValueOnce(foregroundWorld.promise)
+      .mockResolvedValueOnce({ data: { turn_id: activeId, status: 'completed', memory_projection_status: 'saved' } })
+      .mockResolvedValueOnce({ data: terminal });
+    const post = vi.spyOn(apiClient, 'post');
+    const { result, rerender } = renderHook(({ pendingId }) => ({
+      check: useWorldTurnConfirmation('novel', 'user', pendingId, true),
+      foreground: useOpenWorld('novel', 'user', false),
+    }), { wrapper, initialProps: { pendingId: turnId } });
+    const tick = async (ms: number) => {
+      await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    };
+    await tick(1);
+    expect(get).toHaveBeenCalledTimes(2);
+    act(() => { void result.current.foreground.refetch(); });
+    expect(get).toHaveBeenCalledTimes(3);
+
+    if (order === 'foreground first') {
+      foregroundWorld.resolve({ data: current });
+      await tick(1);
+      expect(queryClient.getQueryData(key)).toEqual(current);
+      confirmationWorld.resolve({ data: before });
+      await tick(1);
+      expect(result.current.check.data).toEqual({ confirmation: failure });
+    } else {
+      confirmationWorld.resolve({ data: before });
+      await tick(1);
+      expect(result.current.check.data?.refreshedWorld).toEqual(before);
+      foregroundWorld.resolve({ data: current });
+      await tick(1);
+    }
+    expect(queryClient.getQueryData(key)).toEqual(current);
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(post).not.toHaveBeenCalled();
+
+    if (replacement) rerender({ pendingId: activeId });
+    await tick(replacement ? 1 : worldTurnRecoveryIntervalMs + 1);
+    expect(get.mock.calls.map(([url]) => url)).toEqual([
+      `/narrative/novel/world/turns/${turnId}`,
+      '/narrative/novel/world',
+      '/narrative/novel/world',
+      `/narrative/novel/world/turns/${activeId}`,
+      '/narrative/novel/world',
+    ]);
+    expect(queryClient.getQueryData(key)).toEqual(terminal);
+    expect(result.current.check.data?.refreshedWorld).toEqual(terminal);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([
     { status: 'in_progress' },
     { status: 'completed', memory_projection_status: 'pending' },
   ])('keeps $status confirmation read-only while unresolved', async status => {
@@ -141,14 +213,26 @@ describe('narrative error recovery', () => {
     expect(post).not.toHaveBeenCalled();
   });
 
-  it('retains durable failure metadata when refreshing the world fails', async () => {
-    vi.spyOn(apiClient, 'get')
-      .mockResolvedValueOnce({ data: { turn_id: worldTurnRequest.idempotencyKey, status: 'failed' } })
-      .mockRejectedValueOnce(axiosError(503));
+  it.each(['error', 'older turn', 'older timestamp'] as const)('retains durable failure metadata after a refresh with %s', async mode => {
+    const key = narrativeKeys.openWorld('novel');
+    const before = worldTurnView(2);
+    queryClient.setQueryData(key, before);
+    const get = vi.spyOn(apiClient, 'get')
+      .mockResolvedValueOnce({ data: { turn_id: worldTurnRequest.idempotencyKey, status: 'failed' } });
+    if (mode === 'error') {
+      get.mockRejectedValueOnce(axiosError(503));
+    } else {
+      const stale = mode === 'older turn' ? worldTurnView(1) : {
+        ...before, world_state: { ...before.world_state, updated_at: '2026-08-12T23:59:59Z' },
+      };
+      get.mockResolvedValueOnce({ data: stale });
+    }
     const post = vi.spyOn(apiClient, 'post');
     const { result } = renderHook(() => useWorldTurnConfirmation('novel', 'user', worldTurnRequest.idempotencyKey, true), { wrapper });
     await waitFor(() => expect(result.current.data?.confirmation.status).toBe('failed'));
     expect(result.current.data?.refreshedWorld).toBeUndefined();
+    expect(queryClient.getQueryData(key)).toEqual(before);
+    expect(get).toHaveBeenCalledTimes(2);
     expect(post).not.toHaveBeenCalled();
   });
 

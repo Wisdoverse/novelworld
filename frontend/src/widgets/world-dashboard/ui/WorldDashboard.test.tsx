@@ -173,14 +173,30 @@ describe('WorldDashboard', () => {
     expect(mocks.submit).not.toHaveBeenCalled();
   });
 
-  it('cannot clear a replacement server turn with a late failed confirmation', () => {
+  it.each(['same', 'replacement', 'projection'] as const)('retains the visible %s request when a failure returns', async mode => {
     const oldId = '80470e95-87cf-4c50-a05c-f7743c43c079';
-    const active = { turn_id: 'ed3f5292-9492-4537-afcf-468657f1d8c7', action: { kind: 'travel' as const, target_id: 'gate', intent: '恢复原旅程' }, expected_turn_number: 1 };
-    const fresh = { ...view, recoverable_turn: active };
+    const turnId = mode === 'replacement' ? 'ed3f5292-9492-4537-afcf-468657f1d8c7' : oldId;
+    const action = { kind: 'travel' as const, target_id: 'gate', intent: '恢复原旅程' };
+    const active = { turn_id: turnId, action, expected_turn_number: 1 };
+    const visible: OpenWorldView = mode === 'projection'
+      ? { ...view, journal: [{ ...view.journal[0], turn_id: turnId, action, memory_projection_status: 'pending' }] }
+      : { ...view, recoverable_turn: active };
+    const expectedTurnNumber = mode === 'projection' ? 0 : 1;
+    const recoveryKey = 'novelworld:pending-world-turn:user:novel';
     mocks.confirmation.data = { confirmation: { turn_id: oldId, status: 'failed' }, refreshedWorld: view };
-    render(<WorldDashboard novelId="novel" view={fresh} />);
-    expect(JSON.parse(window.sessionStorage.getItem('novelworld:pending-world-turn:user:novel') ?? '{}').idempotencyKey).toBe(active.turn_id);
+    const page = render(<WorldDashboard novelId="novel" view={visible} />);
+    expect(JSON.parse(window.sessionStorage.getItem(recoveryKey) ?? '{}')).toEqual({
+      idempotencyKey: turnId, action, expectedTurnNumber,
+    });
     expect(screen.getByRole('button', { name: '执行行动' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: '继续确认结果' })).toBeTruthy();
+    expect(mocks.submit).not.toHaveBeenCalled();
+
+    const fresh = { ...view, session: { ...view.session, turn_number: 2 } };
+    mocks.confirmation.data = { confirmation: { turn_id: turnId, status: 'completed', memory_projection_status: 'saved' }, refreshedWorld: fresh };
+    page.rerender(<WorldDashboard novelId="novel" view={fresh} />);
+    await waitFor(() => expect(window.sessionStorage.getItem(recoveryKey)).toBeNull());
+    expect(screen.queryByRole('button', { name: '继续确认结果' })).toBeNull();
     expect(mocks.submit).not.toHaveBeenCalled();
   });
 
