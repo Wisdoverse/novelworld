@@ -709,23 +709,31 @@ fn merge_references<'a>(
 
 fn shortest_ordered_source_span<'a>(source: &'a str, excerpts: &[&str]) -> Option<&'a str> {
     let (first, rest) = excerpts.split_first()?;
-    let step = first.chars().next()?.len_utf8();
+    let occurrences = |excerpt: &str| {
+        let first_char = excerpt.chars().next()?;
+        Some(source.match_indices(first_char).map(|(index, _)| index))
+    };
     let minimum_len = excerpts.iter().map(|excerpt| excerpt.len()).sum::<usize>();
-    let mut starts = vec![0; rest.len()];
+    let mut members = rest
+        .iter()
+        .map(|&excerpt| Some((excerpt, occurrences(excerpt)?, 0)))
+        .collect::<Option<Vec<_>>>()?;
     let mut best = None;
-    let mut cursor = 0;
-    'search: while let Some(relative) = source[cursor..].find(first) {
-        let start = cursor + relative;
+    'search: for start in occurrences(first)? {
+        if !source[start..].starts_with(first) {
+            continue;
+        }
         let mut end = start + first.len();
         // Predecessor ends only move forward, so an eligible cached match is still earliest.
-        for (excerpt, cached_start) in rest.iter().zip(&mut starts) {
-            if *cached_start < end {
-                let Some(relative) = source[end..].find(excerpt) else {
+        for (excerpt, matches, cached) in &mut members {
+            if *cached < end {
+                let Some(next) = matches.find(|&i| i >= end && source[i..].starts_with(*excerpt))
+                else {
                     break 'search;
                 };
-                *cached_start = end + relative;
+                *cached = next;
             }
-            end = *cached_start + excerpt.len();
+            end = *cached + excerpt.len();
         }
         if end - start == minimum_len {
             return Some(&source[start..end]);
@@ -733,7 +741,6 @@ fn shortest_ordered_source_span<'a>(source: &'a str, excerpts: &[&str]) -> Optio
         if best.is_none_or(|(best_start, best_end)| end - start < best_end - best_start) {
             best = Some((start, end));
         }
-        cursor = start + step;
     }
     best.map(|(start, end)| &source[start..end])
 }
