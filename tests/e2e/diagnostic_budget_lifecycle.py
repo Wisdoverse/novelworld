@@ -81,6 +81,10 @@ def report_cold_adoption_status(journey, zero, report_dir=None):
         "diagnostic_command_bounds_invalid", "diagnostic_command_timeout",
         "diagnostic_command_output_oversized", "diagnostic_command_failed",
         "diagnostic_command_stop_unproven", "diagnostic_terminal_unproven",
+        "diagnostic_metrics_receipts_unresolved", "diagnostic_metrics_missing",
+        "diagnostic_metrics_invalid", "diagnostic_metrics_receipt_mismatch",
+        "diagnostic_terminal_not_sealed", "diagnostic_terminal_evidence_failed",
+        "metrics_collection_failed", "llm_metrics_invalid",
     )
     primary_failure_codes = (
         "release_phase_timing_invalid", "gateway_not_ready", "docker_image_failed",

@@ -390,6 +390,62 @@ and latency under a synthetic load. HTTP authorization, application latency,
 production capacity, and long-term write throughput remain outside this
 measurement. [Measurement issue](https://github.com/Wisdoverse/novelworld/issues/756).
 
+## Agent permanent memory query measurement
+
+The self-mode prompt query was measured at `681ff14209d0` on PostgreSQL
+18.6. Two logged copies of the migrated table each held 111,226 synthetic
+rows. They retained the existing indexes, checks, and foreign keys.
+The trial added one partial B-tree for each eligible permanent memory
+class. The keys follow the scope and bucket order, with chapter last.
+
+The prepared repository query used a local connection with forced generic
+and custom plans. Each read case used 11 alternating blocks of 20 measured
+calls per arm after warm-up. An independent oracle matched every returned
+field and its order on full progress, a deep rewind, and empty results.
+The fixture included tied timestamps, foreign scopes, and quarantined
+UUIDv4 importance-7 legacy rows.
+
+The table reports full-progress client times in milliseconds. Each arm
+has 220 calls per case. Pooled p95 uses nearest rank.
+
+| Journey rows | Plan | Baseline p50 | Trial p50 | Baseline p95 | Trial p95 |
+|---:|---|---:|---:|---:|---:|
+| 10,000 | Generic | 16.925 | 0.505 | 35.307 | 9.507 |
+| 10,000 | Custom | 17.543 | 1.176 | 36.004 | 7.343 |
+| 100,000 | Generic | 146.952 | 0.424 | 194.778 | 4.158 |
+| 100,000 | Custom | 149.262 | 1.460 | 216.740 | 13.667 |
+
+At 10,000 rows, full-progress p95 fell by 73% under the generic plan and
+80% under the custom plan. Median paired p95 ratios were 0.106 for both
+plans. The generic ratio ranged from 0.018 to 1.162. The custom ratio
+ranged from 0.050 to 0.572. At 100,000 rows, the pooled p95 speedups were
+47× and 16× against the 100× target. The 50-row rewind had inconsistent
+tails. Its generic pooled p95 rose from 9.126 to 12.150 ms. Its custom
+pooled p95 fell from 3.819 to 2.917 ms. Six paired custom blocks favored
+the baseline by more than 20% and 0.1 ms.
+
+The generic full-progress plan at 10,000 rows recorded 2,057 shared
+buffer hits on the baseline and eight on the trial. Both recorded zero
+shared-block reads. The trial kept the chapter bound in the index
+condition on rewinds. At 10,000 rows, the generic rewind still touched
+136 shared buffers. The later chapter key can still require scanning
+most index pages in scope when the reader rewinds.
+
+The indexes added 11,698,176 bytes. Ordinary builds took 242 ms and
+57 ms on the tmpfs fixture. Across 220 autocommit journey inserts per
+arm, pooled p95 rose from 2.312 to 7.422 ms. The median paired p95 ratio
+was 0.90, and the range was 0.26 to 21.89. The 11 matched insert plan
+pairs had zero full-page images. Median WAL rose from 935 to 1,071
+bytes per sampled insert.
+
+CPU pressure ranged from 74% to 86% on the shared 12-CPU host. The
+10,000-row full-progress read cleared the 30% target in both plan modes.
+Keep the existing schema pending migration review. The 50-row rewind
+and write tails need another measurement under lower CPU contention.
+The study covers local database work on synthetic data. Chat latency,
+production throughput, and concurrent build cost need separate measurements.
+[Protocol, plans, raw samples, and reproduction instructions](https://github.com/Wisdoverse/novelworld/issues/831).
+
 ## First world turn timing
 
 The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
@@ -558,6 +614,42 @@ contention. The timed blocks covered selection and V4 serialization, with full
 response byte consumption. Choice row fetching, validation, world-state
 fingerprinting, and HTTP latency were outside the timed blocks.
 
+### Source chapter evidence measurement
+
+Novel uses one scoped PostgreSQL SELECT for each nonempty chapter evidence set.
+Empty sets skip the query. The batch has a five-second deadline and no retry.
+The relationship graph checks shelf ownership, readiness, chapter count, and
+saved progress after loading evidence. Its progress chapter check executes
+separately.
+
+The [source evidence comparison](https://github.com/Wisdoverse/novelworld/issues/809)
+compared baseline `350ed829` with batching through the Novel Axum router. Both
+arms used native release builds, the same migrated PostgreSQL 18.6 database with
+pgvector, and the same warmed SQLx pool settings on one shared host. Nine
+alternating pairs each scored 30 sequential reads per workload per arm.
+PostgreSQL counted statements for a role dedicated to the route. Every response
+matched its independent status and body oracle. The controls covered
+separate novel scopes, partial and rewound progress, missing chapters, and
+unauthorized requests.
+
+| Cited chapters | Evidence SELECTs per read, baseline / batch | All statements per read, baseline / batch | Median block p50, baseline / batch | Median block p95, baseline / batch |
+| --- | ---: | ---: | ---: | ---: |
+| 128 | 128 / 1 | 137 / 10 | 198.8 / 28.0 ms | 490.7 / 69.5 ms |
+| 16 | 16 / 1 | 25 / 10 | 40.0 / 19.4 ms | 98.6 / 51.2 ms |
+| 1 | 1 / 1 | 10 / 10 | 13.3 / 14.0 ms | 34.3 / 29.9 ms |
+
+Dense paired p50 fell by a median of 83.8%, with reductions from 69.3% to
+93.7%. The dense block p50 ranged from 125.6 to 296.6 ms on the baseline and
+16.5 to 63.6 ms with batching. In a separate dense profile, PostgreSQL execution
+averaged 5.4 ms per baseline read while the route averaged 521.9 ms. The batch
+removes 127 sequential database round trips from that response. Singleton
+block p50 ranged from 8.6 to 23.4 ms on the baseline and 8.7 to 71.9 ms with
+batching. The singleton latency difference is inconclusive.
+
+These results apply to synthetic, sequential, warm-pool Novel route reads on
+one contended host. Production latency and concurrent capacity require separate
+evidence. Revert the batching commit to restore per-chapter evidence reads.
+
 ### Run locally
 
 From an empty test topology:
@@ -698,6 +790,20 @@ The ordinary fixture changes a quote from Chapter 3 of the H1
 Only the repetitive stress fixture exceeded 100×. Production import latency,
 provider quality, and readiness objectives require separate evidence.
 [Protocol and raw samples](https://github.com/Wisdoverse/novelworld/issues/795)
+
+### Early character source match CPU
+
+Keep the source matcher at baseline `e4566869`. All four prefix trials failed
+the control criteria. Each comparison used eight paired release blocks and
+alternated the order of baseline and trial. In the specialized trial, median
+thread CPU for the full early lookup fell from 47.35 to 3.21 µs at 442,375
+bytes and from 637.87 to 3.58 µs at 4,536,007 bytes. The larger result was
+178× by the ratio of medians and 205× by the median of paired speedups.
+Median paired CPU time rose 15% for ordinary English misses, 11% for ordinary
+mixed text, and 12% for late Chinese matches. These full lookups were slower
+in five, six, and six of eight pairs, respectively. The runs measure synthetic
+lookup CPU. Scheduling contention limits elapsed-time conclusions.
+[Protocol, ranges, and reproduction archive](https://github.com/Wisdoverse/novelworld/issues/823)
 
 ## Deferred to H5
 

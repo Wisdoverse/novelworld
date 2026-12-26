@@ -5,8 +5,10 @@ use axum::{
     Router,
 };
 use novel_service::{
-    domain::repositories::ReadingProgressRepository,
-    infrastructure::persistence::pg_progress_repo::PgReadingProgressRepository,
+    domain::repositories::{ChapterRepository, ReadingProgressRepository},
+    infrastructure::persistence::{
+        chapter_pg_repo::ChapterPgRepository, pg_progress_repo::PgReadingProgressRepository,
+    },
     interface::http::router,
 };
 use serde_json::{json, Value};
@@ -103,6 +105,43 @@ async fn source_relationship_routes_use_owned_chapters_and_independent_reader_pr
             .await
             .unwrap();
     }
+    let other_novel = Uuid::new_v4();
+    sqlx::query("INSERT INTO novels (id,user_id,title,total_chapters,status) VALUES ($1,$2,'Other source',4,'ready'::novel_status)")
+        .bind(other_novel).bind(owner).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO chapters (novel_id,chapter_number,content) VALUES ($1,1,'Other first chapter'),($1,4,'Other fourth chapter')",
+    )
+    .bind(other_novel)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let chapter_repo = ChapterPgRepository::new(pool.clone());
+    for (scope, expected) in [
+        (novel, [(1, sources[0]), (3, sources[2])]),
+        (
+            other_novel,
+            [(1, "Other first chapter"), (4, "Other fourth chapter")],
+        ),
+    ] {
+        let mut chapters = chapter_repo
+            .find_by_numbers(scope, &[4, 3, 1])
+            .await
+            .unwrap();
+        chapters.sort_unstable_by_key(|chapter| chapter.chapter_number);
+        assert_eq!(chapters.len(), expected.len());
+        for (chapter, (number, source)) in chapters.iter().zip(expected) {
+            assert_eq!(chapter.novel_id, scope);
+            assert_eq!(chapter.chapter_number, number);
+            assert_eq!(chapter.content, source);
+        }
+    }
+    assert!(chapter_repo
+        .find_by_numbers(novel, &[])
+        .await
+        .unwrap()
+        .is_empty());
+
     let alice = Uuid::new_v4();
     let bob = Uuid::new_v4();
     let cora = Uuid::new_v4();
@@ -332,8 +371,9 @@ async fn source_relationship_routes_use_owned_chapters_and_independent_reader_pr
             .1,
         partial.1
     );
-    sqlx::query("DELETE FROM novels WHERE id=$1")
+    sqlx::query("DELETE FROM novels WHERE id=$1 OR id=$2")
         .bind(novel)
+        .bind(other_novel)
         .execute(&pool)
         .await
         .unwrap();
