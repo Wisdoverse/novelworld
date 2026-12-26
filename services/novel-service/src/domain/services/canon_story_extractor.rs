@@ -708,44 +708,32 @@ fn merge_references<'a>(
 }
 
 fn shortest_ordered_source_span<'a>(source: &'a str, excerpts: &[&str]) -> Option<&'a str> {
-    let (last, prefix) = excerpts.split_last()?;
-    let first = excerpts[0];
+    let (first, rest) = excerpts.split_first()?;
+    let step = first.chars().next()?.len_utf8();
     let minimum_len = excerpts.iter().map(|excerpt| excerpt.len()).sum::<usize>();
+    let mut starts = vec![0; rest.len()];
     let mut best = None;
     let mut cursor = 0;
-    'search: loop {
-        let Some(relative) = source[cursor..].find(first) else {
-            break;
-        };
-        let mut start = cursor + relative;
+    'search: while let Some(relative) = source[cursor..].find(first) {
+        let start = cursor + relative;
         let mut end = start + first.len();
-        for excerpt in &excerpts[1..] {
-            let Some(relative) = source[end..].find(excerpt) else {
-                break 'search;
-            };
-            end += relative + excerpt.len();
+        // Predecessor ends only move forward, so an eligible cached match is still earliest.
+        for (excerpt, cached_start) in rest.iter().zip(&mut starts) {
+            if *cached_start < end {
+                let Some(relative) = source[end..].find(excerpt) else {
+                    break 'search;
+                };
+                *cached_start = end + relative;
+            }
+            end = *cached_start + excerpt.len();
         }
         if end - start == minimum_len {
             return Some(&source[start..end]);
         }
-
-        // Keep the earliest end and tighten the start without overlapping the next excerpt.
-        start = end - last.len();
-        for excerpt in prefix.iter().rev() {
-            start = cursor + source[cursor..start].rfind(excerpt)?;
-        }
         if best.is_none_or(|(best_start, best_end)| end - start < best_end - best_start) {
             best = Some((start, end));
         }
-        if end - start == minimum_len {
-            break;
-        }
-
-        // Earlier starts cannot finish sooner. A later start can overlap this first match.
-        let Some(character) = source[start..].chars().next() else {
-            break;
-        };
-        cursor = start + character.len_utf8();
+        cursor = start + step;
     }
     best.map(|(start, end)| &source[start..end])
 }
