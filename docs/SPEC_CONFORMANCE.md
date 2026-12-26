@@ -186,8 +186,13 @@ state in two places.
   explicit state per selected character within the existing four-item ceiling.
   Event grouping asks the model to merge the
   components of one local milestone and keep independent decisions separate;
-  the existing bounded merger applies the groups, with no count cap or Rust
-  semantic heuristic. Existing Canon is not re-extracted, and checkpoints are
+  the bounded merger applies the groups with no count cap or Rust semantic
+  heuristic. It finds the shortest verbatim span in bytes that contains the
+  member excerpts in order, without overlap. Alternative occurrences of the
+  first excerpt can overlap. Equal byte lengths favor the earliest start.
+  If the selected span exceeds 2,000 Unicode scalar values or no ordered span
+  exists, the merger retains the individual events. Existing Canon is not
+  re-extracted, and checkpoints are
   reused only under the exact prompt version that wrote them. Prompt tests prove
   instruction wiring and merger tests prove mechanics only; model compliance
   and live H1 acceptance remain unverified.
@@ -259,7 +264,12 @@ state in two places.
   E1/E3/E4 deterministic tests cover fact-first insertion,
   concurrency, restart, scope, zero-call independence from embedding
   availability/latency, terminal replay, and
-  explicit-witness skipping. Rollback must preserve existing nullable-
+  explicit-witness skipping. Agent replay tests independently vary the stored
+  layer, character, reader, novel, chapter, importance, and canonical content.
+  They verify that equivalent JSON replays despite changes to stored creation
+  time and embeddings. The in-memory repository proves conflict handling.
+  The PostgreSQL contract separately checks competing inserts for one ID.
+  Rollback must preserve existing nullable-
   embedding facts and cannot promote legacy prose into authoritative facts.
 - The current character-visibility selection is explicit-ID-only: an action is
   visible only when its kind is `converse`, `ally`, or `oppose` and its target

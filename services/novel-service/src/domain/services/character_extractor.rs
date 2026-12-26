@@ -1,4 +1,7 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -641,11 +644,62 @@ fn resolve_candidate(
     matches.next().is_none().then_some(index)
 }
 
+#[derive(Default)]
+struct MergeIndex {
+    canonical: HashMap<String, usize>,
+    aliases: HashMap<String, Option<usize>>,
+}
+
+impl MergeIndex {
+    #[cold]
+    fn from_candidates(candidates: &[MergeCandidate]) -> Self {
+        let mut index = Self::default();
+        for (owner, candidate) in candidates.iter().enumerate() {
+            index.canonical.insert(candidate.key.clone(), owner);
+            index.add_aliases(owner, &candidate.alias_keys);
+        }
+        index
+    }
+
+    fn add_alias(&mut self, owner: usize, alias: &str) {
+        let existing = self.aliases.entry(alias.to_owned()).or_insert(Some(owner));
+        if *existing != Some(owner) {
+            *existing = None;
+        }
+    }
+
+    fn add_aliases(&mut self, owner: usize, aliases: &HashSet<String>) {
+        for alias in aliases {
+            self.add_alias(owner, alias);
+        }
+    }
+
+    fn resolve(&self, key: &str, incoming_aliases: &HashSet<String>) -> Option<usize> {
+        if let Some(&owner) = self.canonical.get(key) {
+            return Some(owner);
+        }
+        let mut owner = match self.aliases.get(key) {
+            Some(found) => Some((*found)?),
+            None => None,
+        };
+        for alias in incoming_aliases {
+            if let Some(&found) = self.canonical.get(alias) {
+                if owner.is_some_and(|owner| owner != found) {
+                    return None;
+                }
+                owner = Some(found);
+            }
+        }
+        owner
+    }
+}
+
 pub fn merge_extractions(
     mut base: ExtractionResult,
     chunks: Vec<ChunkExtractionResult>,
 ) -> ExtractionResult {
     let mut merged = Vec::new();
+    let mut index: Option<MergeIndex> = None;
     let mut relationships = std::mem::take(&mut base.relationships);
     let batches = std::iter::once(std::mem::take(&mut base.characters)).chain(
         chunks.into_iter().map(|chunk| {
@@ -663,22 +717,39 @@ pub fn merge_extractions(
                 .iter()
                 .map(|alias| normalize(alias))
                 .collect();
-            if let Some(index) = resolve_candidate(&key, Some(&alias_keys), &merged) {
-                let existing = &mut merged[index];
+            let owner = match &index {
+                Some(index) => index.resolve(&key, &alias_keys),
+                None => resolve_candidate(&key, Some(&alias_keys), &merged),
+            };
+            if let Some(owner) = owner {
+                if let Some(index) = &mut index {
+                    index.add_alias(owner, &key);
+                    index.add_aliases(owner, &alias_keys);
+                }
+                let existing = &mut merged[owner];
                 existing.alias_keys.insert(key);
                 existing.alias_keys.extend(alias_keys);
                 merge_character(&mut existing.character, character);
                 existing.mentions += 1;
             } else {
+                if let Some(index) = &mut index {
+                    let owner = merged.len();
+                    index.canonical.insert(key.clone(), owner);
+                    index.add_aliases(owner, &alias_keys);
+                }
                 merged.push(MergeCandidate {
                     character,
                     key,
                     alias_keys,
                     mentions: 1,
                 });
+                if merged.len() == MAX_EXTRACTED_CHARACTERS + 1 {
+                    index = Some(MergeIndex::from_candidates(&merged));
+                }
             }
         }
     }
+    drop(index);
 
     merged.sort_by(|left, right| {
         right
@@ -1461,6 +1532,144 @@ mod tests {
             assert!(!context.contains(&variant));
             assert!(!context.contains(&record.name.replace(' ', "  ")));
         }
+    }
+
+    #[test]
+    fn indexed_lookup_matches_linear_lookup_for_generated_owners() {
+        let keys = ["Élodie Laurent", "曹爽", "何进"];
+        for mask in 0..64 {
+            let candidates = keys
+                .iter()
+                .enumerate()
+                .map(|(owner, name)| MergeCandidate {
+                    character: character(name, &[], "supporting"),
+                    key: normalize(name),
+                    alias_keys: ["the  General", "曹爽"]
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(alias, _)| mask & (1 << (owner * 2 + alias)) != 0)
+                        .map(|(_, alias)| normalize(alias))
+                        .collect(),
+                    mentions: 1,
+                })
+                .collect::<Vec<_>>();
+            let index = MergeIndex::from_candidates(&candidates);
+            for name in ["ÉLODIE　LAURENT", "the General", "曹爽", "何进", "Unknown"] {
+                let key = normalize(name);
+                for links in 0..8 {
+                    let aliases = keys
+                        .iter()
+                        .enumerate()
+                        .filter(|(owner, _)| links & (1 << owner) != 0)
+                        .map(|(_, alias)| normalize(alias))
+                        .collect();
+                    assert_eq!(
+                        index.resolve(&key, &aliases),
+                        resolve_candidate(&key, Some(&aliases), &candidates),
+                        "name {name}, owner alias mask {mask}, incoming links {links}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_cast_keeps_profile_evidence_and_resolves_only_retained_relationships() {
+        let mut characters = (0..52)
+            .map(|number| character(&format!("Filler {number:02}"), &[], "supporting"))
+            .collect::<Vec<_>>();
+        characters.extend([
+            ExtractedCharacter {
+                description: " Profile of Retained A ".into(),
+                ..character("Retained A", &["Shared", "Shared at cap"], "protagonist")
+            },
+            character("Retained B", &["Shared"], "supporting"),
+            character("Discarded", &["Shared at cap", "Dropped Endpoint"], "minor"),
+            character("Retained A", &["Retained B"], "supporting"),
+            character("RETAINED　B", &[], "protagonist"),
+            character("Fresh  Key", &["Retained A"], "supporting"),
+            character("fresh key", &["Late alias"], "supporting"),
+            character("late  alias", &[], "supporting"),
+            character("Shared", &[], "protagonist"),
+        ]);
+        let relationships = [
+            ("Shared at cap", "Retained B", "only remaining owner"),
+            ("Discarded", "Retained B", "discarded canonical name"),
+            ("Dropped Endpoint", "Retained B", "discarded alias"),
+            ("Retained B", "Retained A", "canonical precedence"),
+            ("late alias", "Retained B", "only remaining owner"),
+            (
+                "Shared",
+                "Retained B",
+                "ambiguous alias created a new profile",
+            ),
+        ]
+        .map(|(from, to, description)| CharacterRelationship {
+            from_character: from.into(),
+            to_character: to.into(),
+            relationship_type: " ally ".into(),
+            description: description.into(),
+            strength: 50,
+            first_appearance_chapter: Some(4),
+        });
+        let chunk = ChunkExtractionResult {
+            characters,
+            relationships: relationships.into(),
+        };
+        validate_chunk_extraction(&chunk).unwrap();
+        let result = merge_extractions(
+            ExtractionResult {
+                characters: vec![],
+                world_summary: " World ".into(),
+                genre: " Fantasy ".into(),
+                relationships: vec![],
+            },
+            vec![chunk],
+        );
+        validate_extraction(&result).unwrap();
+        let expected_names = ["Retained A", "Retained B", "Shared"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain((0..47).map(|number| format!("Filler {number:02}")))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            result
+                .characters
+                .iter()
+                .map(|c| &c.name)
+                .collect::<Vec<_>>(),
+            expected_names.iter().collect::<Vec<_>>()
+        );
+        let first = &result.characters[0];
+        assert_eq!(first.description, "Profile of Retained A");
+        assert_eq!(
+            first.aliases,
+            [
+                "Shared",
+                "Shared at cap",
+                "Retained B",
+                "Fresh  Key",
+                "fresh key",
+                "Late alias",
+                "late  alias"
+            ]
+        );
+        let second = &result.characters[1];
+        assert_eq!(second.role, "protagonist");
+        assert_eq!(second.aliases, ["Shared", "RETAINED　B"]);
+        let endpoints = result
+            .relationships
+            .iter()
+            .map(|link| (link.from_character.as_str(), link.to_character.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            endpoints,
+            [
+                ("Retained A", "Retained B"),
+                ("Retained B", "Retained A"),
+                ("Shared", "Retained B")
+            ]
+        );
     }
 
     #[test]
