@@ -1,4 +1,7 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -631,11 +634,62 @@ fn resolve_candidate(
     matches.next().is_none().then_some(index)
 }
 
+#[derive(Default)]
+struct MergeIndex {
+    canonical: HashMap<String, usize>,
+    aliases: HashMap<String, Option<usize>>,
+}
+
+impl MergeIndex {
+    #[cold]
+    fn from_candidates(candidates: &[MergeCandidate]) -> Self {
+        let mut index = Self::default();
+        for (owner, candidate) in candidates.iter().enumerate() {
+            index.canonical.insert(candidate.key.clone(), owner);
+            index.add_aliases(owner, &candidate.alias_keys);
+        }
+        index
+    }
+
+    fn add_alias(&mut self, owner: usize, alias: &str) {
+        let existing = self.aliases.entry(alias.to_owned()).or_insert(Some(owner));
+        if *existing != Some(owner) {
+            *existing = None;
+        }
+    }
+
+    fn add_aliases(&mut self, owner: usize, aliases: &HashSet<String>) {
+        for alias in aliases {
+            self.add_alias(owner, alias);
+        }
+    }
+
+    fn resolve(&self, key: &str, incoming_aliases: &HashSet<String>) -> Option<usize> {
+        if let Some(&owner) = self.canonical.get(key) {
+            return Some(owner);
+        }
+        let mut owner = match self.aliases.get(key) {
+            Some(found) => Some((*found)?),
+            None => None,
+        };
+        for alias in incoming_aliases {
+            if let Some(&found) = self.canonical.get(alias) {
+                if owner.is_some_and(|owner| owner != found) {
+                    return None;
+                }
+                owner = Some(found);
+            }
+        }
+        owner
+    }
+}
+
 pub fn merge_extractions(
     mut base: ExtractionResult,
     chunks: Vec<ChunkExtractionResult>,
 ) -> ExtractionResult {
     let mut merged = Vec::new();
+    let mut index: Option<MergeIndex> = None;
     let mut relationships = std::mem::take(&mut base.relationships);
     let batches = std::iter::once(std::mem::take(&mut base.characters)).chain(
         chunks.into_iter().map(|chunk| {
@@ -653,22 +707,39 @@ pub fn merge_extractions(
                 .iter()
                 .map(|alias| normalize(alias))
                 .collect();
-            if let Some(index) = resolve_candidate(&key, Some(&alias_keys), &merged) {
-                let existing = &mut merged[index];
+            let owner = match &index {
+                Some(index) => index.resolve(&key, &alias_keys),
+                None => resolve_candidate(&key, Some(&alias_keys), &merged),
+            };
+            if let Some(owner) = owner {
+                if let Some(index) = &mut index {
+                    index.add_alias(owner, &key);
+                    index.add_aliases(owner, &alias_keys);
+                }
+                let existing = &mut merged[owner];
                 existing.alias_keys.insert(key);
                 existing.alias_keys.extend(alias_keys);
                 merge_character(&mut existing.character, character);
                 existing.mentions += 1;
             } else {
+                if let Some(index) = &mut index {
+                    let owner = merged.len();
+                    index.canonical.insert(key.clone(), owner);
+                    index.add_aliases(owner, &alias_keys);
+                }
                 merged.push(MergeCandidate {
                     character,
                     key,
                     alias_keys,
                     mentions: 1,
                 });
+                if merged.len() == MAX_EXTRACTED_CHARACTERS + 1 {
+                    index = Some(MergeIndex::from_candidates(&merged));
+                }
             }
         }
     }
+    drop(index);
 
     merged.sort_by(|left, right| {
         right
