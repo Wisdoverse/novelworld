@@ -23,6 +23,34 @@ LIFECYCLE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(LIFECYCLE)
 
 
+COLD_TERMINAL_FAILURE_CODES = (
+    "diagnostic_stop_timeout", "diagnostic_stop_inventory_invalid",
+    "diagnostic_payers_still_running", "diagnostic_payer_inventory_unproven",
+    "diagnostic_payer_stop_unproven", "diagnostic_stop_unproven",
+    "diagnostic_command_bounds_invalid", "diagnostic_command_timeout",
+    "diagnostic_command_output_oversized", "diagnostic_command_failed",
+    "diagnostic_command_stop_unproven", "diagnostic_terminal_unproven",
+    "diagnostic_metrics_receipts_unresolved", "diagnostic_metrics_missing",
+    "diagnostic_metrics_invalid", "diagnostic_metrics_receipt_mismatch",
+    "diagnostic_terminal_not_sealed", "diagnostic_terminal_evidence_failed",
+    "metrics_collection_failed", "llm_metrics_invalid",
+)
+COLD_PRIMARY_FAILURE_CODES = (
+    "release_phase_timing_invalid", "gateway_not_ready", "docker_image_failed",
+    "docker_inspect_failed", "docker_inspect_invalid",
+    "release_image_identity_mismatch", "unexpected_diagnostic_failure",
+)
+COLD_ADOPTION_KEYS = {
+    "case", "base_images_recorded", "initial_snapshot_present",
+    "settings_snapshot_present", "restart_snapshot_present",
+    "terminal_snapshot_present", "payers_stopped", "metrics_reconciled",
+    "existing_stack_unchanged", "primary_failure_unclassified",
+    "base_release_timings_recorded",
+    *(code + "_present" for code in COLD_TERMINAL_FAILURE_CODES),
+    *(code + "_present" for code in COLD_PRIMARY_FAILURE_CODES),
+}
+
+
 class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
     def test_journey_isolation_changes_services_not_nested_dependencies(self):
         original = (ROOT / "docker-compose.yml").read_text()
@@ -540,23 +568,6 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
             return next(json.loads(line) for line in text.splitlines()
                         if line.lstrip().startswith("{"))
 
-        expected_keys = {
-            "case", "base_images_recorded", "initial_snapshot_present",
-            "settings_snapshot_present", "restart_snapshot_present",
-            "terminal_snapshot_present", "payers_stopped", "metrics_reconciled",
-            "existing_stack_unchanged",
-            "diagnostic_stop_timeout_present", "diagnostic_stop_inventory_invalid_present",
-            "diagnostic_payers_still_running_present", "diagnostic_payer_inventory_unproven_present",
-            "diagnostic_payer_stop_unproven_present", "diagnostic_stop_unproven_present",
-            "diagnostic_command_bounds_invalid_present", "diagnostic_command_timeout_present",
-            "diagnostic_command_output_oversized_present", "diagnostic_command_failed_present",
-            "diagnostic_command_stop_unproven_present", "diagnostic_terminal_unproven_present",
-            "primary_failure_unclassified", "release_phase_timing_invalid_present",
-            "gateway_not_ready_present", "docker_image_failed_present",
-            "docker_inspect_failed_present", "docker_inspect_invalid_present",
-            "release_image_identity_mismatch_present", "unexpected_diagnostic_failure_present",
-            "base_release_timings_recorded",
-        }
         for case in ("zero", "nonzero"):
             with self.subTest(case=case):
                 output = io.StringIO()
@@ -564,9 +575,9 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
                     LIFECYCLE.report_cold_adoption_status(journey(), case == "zero")
                 encoded = output.getvalue()
                 summary = read_line(encoded)
-                self.assertEqual(set(summary), expected_keys)
+                self.assertEqual(set(summary), COLD_ADOPTION_KEYS)
                 self.assertEqual(summary["case"], case)
-                self.assertTrue(all(isinstance(summary[key], bool) for key in expected_keys - {"case"}))
+                self.assertTrue(all(isinstance(summary[key], bool) for key in COLD_ADOPTION_KEYS - {"case"}))
                 self.assertNotIn("private-image-id", encoded)
                 self.assertNotIn("private-budget-id", encoded)
                 self.assertNotIn("must-not-be-emitted", encoded)
@@ -583,9 +594,9 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
                 with contextlib.redirect_stdout(output):
                     LIFECYCLE.report_cold_adoption_status(malformed, False)
                 summary = read_line(output.getvalue())
-                self.assertEqual(set(summary), expected_keys)
+                self.assertEqual(set(summary), COLD_ADOPTION_KEYS)
                 if not malformed.private_report:
-                    self.assertFalse(any(summary[key] for key in expected_keys - {"case"}))
+                    self.assertFalse(any(summary[key] for key in COLD_ADOPTION_KEYS - {"case"}))
                 else:
                     self.assertFalse(summary["base_images_recorded"])
                     self.assertFalse(any(summary[name + "_snapshot_present"]
@@ -598,7 +609,7 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             LIFECYCLE.report_cold_adoption_status(journey(complete=False), False)
         summary = read_line(output.getvalue())
-        self.assertTrue(all(isinstance(summary[key], bool) for key in expected_keys - {"case"}))
+        self.assertTrue(all(isinstance(summary[key], bool) for key in COLD_ADOPTION_KEYS - {"case"}))
         self.assertTrue(summary["base_images_recorded"])
         self.assertTrue(all(summary[name + "_snapshot_present"]
                             for name in ("initial", "settings", "restart", "terminal")))
@@ -610,25 +621,7 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
             LIFECYCLE.report_cold_adoption_status(journey(), False)
 
     def test_cold_adoption_failure_flags_match_exact_codes_without_exposing_private_data(self):
-        codes = (
-            "diagnostic_stop_timeout", "diagnostic_stop_inventory_invalid",
-            "diagnostic_payers_still_running", "diagnostic_payer_inventory_unproven",
-            "diagnostic_payer_stop_unproven", "diagnostic_stop_unproven",
-            "diagnostic_command_bounds_invalid", "diagnostic_command_timeout",
-            "diagnostic_command_output_oversized", "diagnostic_command_failed",
-            "diagnostic_command_stop_unproven", "diagnostic_terminal_unproven",
-        )
-        expected_keys = {
-            "case", "base_images_recorded", "initial_snapshot_present",
-            "settings_snapshot_present", "restart_snapshot_present",
-            "terminal_snapshot_present", "payers_stopped", "metrics_reconciled",
-            "existing_stack_unchanged", *(code + "_present" for code in codes),
-            "primary_failure_unclassified", "release_phase_timing_invalid_present",
-            "gateway_not_ready_present", "docker_image_failed_present",
-            "docker_inspect_failed_present", "docker_inspect_invalid_present",
-            "release_image_identity_mismatch_present", "unexpected_diagnostic_failure_present",
-            "base_release_timings_recorded",
-        }
+        codes = COLD_TERMINAL_FAILURE_CODES
 
         def summary(failures):
             journey = SimpleNamespace(private_report={}, report={}, diagnostic_failures=failures)
@@ -639,7 +632,7 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
             self.assertEqual(vars(journey), original)
             encoded = output.getvalue()
             result = json.loads(encoded)
-            self.assertEqual(set(result), expected_keys)
+            self.assertEqual(set(result), COLD_ADOPTION_KEYS)
             self.assertEqual(result["case"], "nonzero")
             self.assertTrue(all(type(value) is bool for key, value in result.items() if key != "case"))
             return result, encoded
@@ -649,7 +642,7 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
                 result, _ = summary([code])
                 self.assertEqual({name for name in codes if result[name + "_present"]}, {code})
 
-        selected = {codes[0], codes[5], codes[9]}
+        selected = {codes[0], codes[5], codes[9], "diagnostic_metrics_invalid", "llm_metrics_invalid"}
         private_values = (
             "unknown-secret-key-value", "/private/report-path", "private-model-id",
             "diagnostic_command_failed:secret-provider-response",
@@ -671,13 +664,8 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
                 SimpleNamespace(private_report={}, report={}, diagnostic_failures=list(codes)), False)
 
     def test_cold_adoption_status_projects_only_first_primary_failure_and_base_timings(self):
-        primary_codes = (
-            "release_phase_timing_invalid", "gateway_not_ready", "docker_image_failed",
-            "docker_inspect_failed", "docker_inspect_invalid",
-            "release_image_identity_mismatch", "unexpected_diagnostic_failure",
-        )
+        primary_codes = COLD_PRIMARY_FAILURE_CODES
         primary_flags = {code + "_present" for code in primary_codes}
-        expected = primary_flags | {"case", "primary_failure_unclassified", "base_release_timings_recorded"}
 
         def summary(code, timings, failures):
             journey = SimpleNamespace(private_report={"release_phase_durations_ms": timings},
@@ -688,17 +676,7 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
                 LIFECYCLE.report_cold_adoption_status(journey, False)
             encoded = output.getvalue()
             result = json.loads(encoded)
-            self.assertEqual(set(result), expected | {
-                "base_images_recorded", "initial_snapshot_present", "settings_snapshot_present",
-                "restart_snapshot_present", "terminal_snapshot_present", "payers_stopped",
-                "metrics_reconciled", "existing_stack_unchanged",
-                "diagnostic_stop_timeout_present", "diagnostic_stop_inventory_invalid_present",
-                "diagnostic_payers_still_running_present", "diagnostic_payer_inventory_unproven_present",
-                "diagnostic_payer_stop_unproven_present", "diagnostic_stop_unproven_present",
-                "diagnostic_command_bounds_invalid_present", "diagnostic_command_timeout_present",
-                "diagnostic_command_output_oversized_present", "diagnostic_command_failed_present",
-                "diagnostic_command_stop_unproven_present", "diagnostic_terminal_unproven_present",
-            })
+            self.assertEqual(set(result), COLD_ADOPTION_KEYS)
             self.assertTrue(all(type(value) is bool for key, value in result.items() if key != "case"))
             return result, encoded
 
@@ -719,6 +697,83 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
                                  isinstance(code, str) and bool(code) and code not in primary_codes)
                 if isinstance(code, str) and code:
                     self.assertNotIn(code, encoded)
+
+    def test_cold_adoption_reports_real_metric_failures_and_preserves_primary(self):
+        import live_deepseek_journey as runner
+
+        diagnostic = runner.diagnostic
+        profile = json.loads((ROOT / diagnostic.PROFILE_PATH).read_bytes())
+        limits = {f"max_{key}": value for key, value in profile["max_limits"].items()}
+        limits["expires_at"] = "2030-01-01T00:00:00Z"
+        binding = {"budget_id": "synthetic-private-budget-id"}
+        registration = SimpleNamespace(profile=profile, binding=binding,
+                                       value={**binding, "limits": limits})
+        budget = {**binding, **limits, "charged_attempts": 0, "charged_tokens": 0,
+                  "charged_cost_micro_cny": 0, "sealed": True}
+        empty = {"budget": budget, "receipts": []}
+        row = {**binding, "attempt_id": "aeabda10-f088-4aa3-96e4-9a9fc253e631",
+               "ordinal": 1, "operation": "setup_connection", "output_limit": 8,
+               "reservation_tokens": profile["input_token_ceiling"] + 8,
+               "reservation_cost_micro_cny": (profile["input_token_ceiling"] * profile["input_micro_cny"]
+                                              + 8 * profile["output_micro_cny"]),
+               "settled": False, "settlement_model": None, "input_tokens": None,
+               "output_tokens": None, "cached_input_tokens": None}
+        unresolved = {"budget": {**budget, "charged_attempts": 1,
+                                 "charged_tokens": row["reservation_tokens"],
+                                 "charged_cost_micro_cny": row["reservation_cost_micro_cny"]},
+                      "receipts": [row]}
+        counter = {"operation": "setup_connection", "counter": "attempts.requests",
+                   "provider_model": "deepseek/" + profile["model"], "value": 1}
+        private_model = "synthetic-private-provider-model"
+        cases = {
+            "zero": (("diagnostic_metrics_missing", empty, {}),
+                     ("diagnostic_metrics_invalid", empty,
+                      {"counter_totals": [{**counter, "provider_model": private_model}]})),
+            "nonzero": (("diagnostic_metrics_receipts_unresolved", unresolved, {"counter_totals": []}),
+                        ("diagnostic_metrics_receipt_mismatch", empty, {"counter_totals": [counter]})),
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            reports = Path(directory)
+            for case, failures in cases.items():
+                with self.subTest(case=case):
+                    journey = runner.Journey.__new__(runner.Journey)
+                    journey.report = {"llm_metrics": {"private_model": private_model}}
+                    journey.private_report = {
+                        "diagnostic_payers_stopped": True,
+                        "diagnostic_budget_snapshots": {"terminal": failures[0][1]},
+                    }
+                    journey.current_stage = "synthetic_private_stage"
+                    journey.diagnostic_failures = []
+                    if case == "nonzero":
+                        journey.diagnostic_failure("gateway_not_ready")
+                    for code, snapshot, metrics in failures:
+                        with self.assertRaises(diagnostic.DiagnosticFailure) as error:
+                            diagnostic.reconcile_metrics(registration, snapshot, metrics)
+                        self.assertEqual(error.exception.code, code)
+                        journey.diagnostic_failure(error.exception.code)
+                    if case == "zero":
+                        journey.diagnostic_failure("gateway_not_ready")
+                    journey.diagnostic_failure("synthetic_private_failure")
+
+                    primary = failures[0][0] if case == "zero" else "gateway_not_ready"
+                    self.assertEqual(journey.report["failure"]["code"], primary)
+                    true_flags = {"payers_stopped", "terminal_snapshot_present",
+                                  "primary_failure_unclassified" if case == "zero" else "gateway_not_ready_present",
+                                  *(code + "_present" for code, _, _ in failures)}
+                    expected = {key: key in true_flags for key in COLD_ADOPTION_KEYS - {"case"}}
+                    expected["case"] = case
+                    output, stderr = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(stderr):
+                        LIFECYCLE.report_cold_adoption_status(journey, case == "zero", reports)
+                    encoded = output.getvalue()
+                    self.assertEqual(encoded, json.dumps(expected, sort_keys=True) + "\n")
+                    self.assertEqual(stderr.getvalue(), "")
+                    artifact = (reports / f"cold-adoption-{case}.json").read_bytes()
+                    self.assertEqual(artifact, (json.dumps({"version": 1, "kind": "adoption", "status": expected},
+                                                          sort_keys=True, separators=(",", ":")) + "\n").encode())
+            self.assertEqual({path.name for path in reports.iterdir()},
+                             {"cold-adoption-zero.json", "cold-adoption-nonzero.json"})
 
     def test_cold_release_status_is_allowlisted_and_bounded(self):
         phases = ("pull", "database_start", "migration", "application_deployment", "readiness")

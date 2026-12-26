@@ -74,8 +74,13 @@ and an atomic self-identity/chapter guard. Another tab's rewind or identity
 switch cannot be overwritten between that read and the progress write.
 Novel advances reading progress monotonically and reads the exact pinned Canon;
 Narrative admits fully evidenced new definitions and events under the same
-world authority. The original entry, rules, character and committed history
-remain intact. Admission itself performs no generation or dice roll. Subsequent
+world authority. Prior definitions keep their original content, even when a
+later extract repeats an identity with changed text or future citations.
+Narrative rejects duplicate identities within one definition type, including
+duplicates of prior identities. New definitions need complete source citations
+within the target chapter limit. A validation failure leaves the world
+unchanged. The original entry, rules, character and committed history remain
+intact. Admission itself performs no generation or dice roll. Subsequent
 ordinary actions consume the effective source context; the extract may contain
 no newly eligible event, and failed dice checks retain their usual meaning.
 If the admission response is lost, the reader automatically checks the original
@@ -239,6 +244,18 @@ qualified through the frozen H3 plus independent-human corpus, not claimed as
 general server-side natural-language enforcement. NovelWorld does not claim a
 keyword blacklist or a general natural-language rules engine.
 
+Novel and H1 evaluation share Canon's name key for character extraction.
+The key joins whitespace-separated words with one space and uses Unicode lowercase.
+The merge keeps the first profile's display name and the first occurrence of
+each distinct source spelling. ASCII case variants share one spelling.
+Case variants of names containing non-ASCII characters and spellings with
+different internal whitespace remain distinct.
+Canon's prompt lists the first spelling of each alias key per character and
+omits aliases that share the display name's key.
+The character list must fit the 16,000-byte limit.
+Canonical names take precedence over aliases.
+A shared alias alone cannot merge two characters, and an ambiguous alias cannot resolve a relationship endpoint.
+
 A partial character response identifies the character with
 `id`, `novel_id`, a canonical `name` proven in its first-appearance source
 chapter, and `first_appearance_chapter`. Alias-only evidence does not authorize
@@ -286,6 +303,13 @@ projection: missing, duplicate, unkeyed, malformed, or field-mismatched entries
 fail closed at Player creation, open-world entry, choice commit/replay, and
 world-turn reservation/completion. No request-path repair is claimed; affected
 legacy data requires an explicit, auditable migration.
+
+After a successful session refresh, the browser's shared HTTP client replays the
+protected request once and returns the replay's result. An ordinary resource
+`403` preserves the renewed credentials, private cache, and pending reader work.
+A replayed `401` can still invalidate the session if it used the current access
+token. The browser treats `401` and `403` from session verification at
+`/api/auth/me` as invalid session responses.
 
 For the private browser-state claims, delayed protected responses are fenced by
 their initiating bearer and, where known, principal. An older `401`, identity
@@ -348,6 +372,14 @@ runtime outcome exists.
    Mid/Long retrieval path excludes them. A new derived summary is written only
    after all actual source messages prove a bounded marker, and stores their
    maximum marker.
+
+   Direct layer reads sort by importance, creation time, then memory ID, all
+   descending. The unique ID breaks ties, so consecutive repository offset
+   pages cover one unchanged eligible set exactly once. The Agent HTTP endpoint
+   allows limits from 1 to 100 and offsets from 0 to 10,000. The migrated
+   PostgreSQL repository test checks the order across page sizes and for the
+   self-mode prompt's first five Mid summaries. Writes or progress changes
+   can change later pages. Semantic retrieval has a separate order.
 
    Migration `0025_chat_world_revision.sql` adds the nullable 32-byte causal
    revision to chat claims. It preserves historical completed/failed nulls
