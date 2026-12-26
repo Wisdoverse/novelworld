@@ -2030,6 +2030,7 @@ mod tests {
 
     struct SequencedWorldContext {
         calls: AtomicUsize,
+        model: Arc<RecordingLlm>,
         contexts: Mutex<VecDeque<Option<CharacterContextEnvelope>>>,
     }
 
@@ -2041,7 +2042,8 @@ mod tests {
             _character_id: Uuid,
             _user_id: Uuid,
         ) -> Result<Option<CharacterContextEnvelope>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            let read = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(self.model.finished.load(Ordering::SeqCst), read.div_ceil(2));
             self.contexts
                 .lock()
                 .unwrap()
@@ -2336,6 +2338,7 @@ mod tests {
     struct RecordingLlm {
         prompts: Mutex<Vec<Vec<(String, String)>>>,
         user_ids: Mutex<Vec<Uuid>>,
+        finished: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -2347,10 +2350,18 @@ mod tests {
         ) -> Result<ChatStream> {
             self.user_ids.lock().unwrap().push(user_id);
             self.prompts.lock().unwrap().push(messages);
-            Ok(Box::pin(futures::stream::iter([
-                Ok(ChatCompletionEvent::Delta("Trusted response".into())),
-                Ok(ChatCompletionEvent::Finished),
-            ])))
+            let finished = self.finished.clone();
+            Ok(Box::pin(
+                futures::stream::iter([
+                    Ok(ChatCompletionEvent::Delta("Trusted response".into())),
+                    Ok(ChatCompletionEvent::Finished),
+                ])
+                .inspect(move |event| {
+                    if matches!(event, Ok(ChatCompletionEvent::Finished)) {
+                        finished.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+            ))
         }
 
         async fn chat_messages(
@@ -2360,6 +2371,7 @@ mod tests {
         ) -> Result<String> {
             self.user_ids.lock().unwrap().push(user_id);
             self.prompts.lock().unwrap().push(messages);
+            self.finished.fetch_add(1, Ordering::SeqCst);
             Ok("Trusted response".into())
         }
     }
@@ -3817,192 +3829,164 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn changed_branch_revision_after_provider_commits_no_messages() {
-        let chat_repo = Arc::new(RecordingChatRepository::default());
-        let llm = Arc::new(RecordingLlm::default());
-        let (mut handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), llm.clone());
-        let mut captured = revision_context(user_id, novel_id, character_id, [4; 32]);
-        captured.branch_context = Some(CharacterBranchContext {
-            source_chapter_high_water: 3,
-            events: vec![CharacterBranchEvent {
-                chapter_number: 3,
-                summary: "provider 只应看到旧分支".into(),
-                actor_character_ids: vec![character_id],
-            }],
-        });
-        let mut advanced = revision_context(user_id, novel_id, character_id, [5; 32]);
-        advanced.branch_context = Some(CharacterBranchContext {
-            source_chapter_high_water: 3,
-            events: vec![CharacterBranchEvent {
-                chapter_number: 3,
-                summary: "提交前已经出现的新分支".into(),
-                actor_character_ids: vec![character_id],
-            }],
-        });
-        handler.world_context = Arc::new(SequencedWorldContext {
-            calls: AtomicUsize::new(0),
-            contexts: Mutex::new(VecDeque::from([Some(captured), Some(advanced)])),
-        });
+    async fn chat_world_revision_histories() {
+        #[derive(Clone, Copy, Debug)]
+        enum FinalRead {
+            Stable,
+            Unavailable,
+            Stale { byte: usize, changed_facts: bool },
+        }
+        use FinalRead::*;
+        let revision = [4; 32];
+        let old_fact = "provider 只应看到旧分支";
+        let new_fact = "提交前已经出现的新分支";
+        let request = "race the branch";
+        let response = "Trusted response";
+        let turn_id = Uuid::from_u128(1);
 
-        let error = handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "race the branch".into(),
-            )
-            .await
-            .unwrap_err();
+        for streaming in [false, true] {
+            let stale_reads = (0..revision.len()).flat_map(|byte| {
+                [false, true].map(|changed_facts| Stale {
+                    byte,
+                    changed_facts,
+                })
+            });
+            for final_read in [Stable, Unavailable].into_iter().chain(stale_reads) {
+                let history = format!("streaming={streaming}, final_read={final_read:?}");
+                let repo = Arc::new(RecordingChatRepository::default());
+                let llm = Arc::new(RecordingLlm::default());
+                let (mut handler, _, _, user, novel, character) =
+                    test_handler(repo.clone(), llm.clone());
+                let mut captured = revision_context(user, novel, character, revision);
+                captured.branch_context = Some(CharacterBranchContext {
+                    source_chapter_high_water: 3,
+                    events: vec![CharacterBranchEvent {
+                        chapter_number: 3,
+                        summary: old_fact.into(),
+                        actor_character_ids: vec![character],
+                    }],
+                });
+                let mut current = captured.clone();
+                let mut retry = false;
+                let failure = match final_read {
+                    Stable => None,
+                    Unavailable => Some("world_revision_unavailable"),
+                    Stale {
+                        byte,
+                        changed_facts,
+                    } => {
+                        current.world_revision[byte] ^= 1;
+                        if changed_facts {
+                            current.branch_context.as_mut().unwrap().events[0].summary =
+                                new_fact.into();
+                        }
+                        retry = byte == revision.len() - 1 && changed_facts;
+                        Some("stale_world_revision")
+                    }
+                };
+                let mut reads = VecDeque::from([
+                    Some(captured),
+                    (!matches!(final_read, Unavailable)).then(|| current.clone()),
+                ]);
+                if retry {
+                    reads.extend([Some(current.clone()), Some(current.clone())]);
+                }
+                let world = Arc::new(SequencedWorldContext {
+                    calls: AtomicUsize::new(0),
+                    model: llm.clone(),
+                    contexts: Mutex::new(reads),
+                });
+                handler.world_context = world.clone();
 
-        assert!(matches!(
-            error.downcast_ref::<AgentRequestError>(),
-            Some(AgentRequestError::WorldRevisionChanged)
-        ));
-        assert!(chat_repo.saved.lock().unwrap().is_empty());
-        assert_eq!(
-            *chat_repo.failed.lock().unwrap(),
-            vec!["stale_world_revision"]
-        );
-        assert_eq!(
-            chat_repo.begun_claims.lock().unwrap()[0].world_revision,
-            [4; 32]
-        );
-        let prompt = llm.prompts.lock().unwrap()[0]
-            .iter()
-            .map(|(_, content)| content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(prompt.contains("provider 只应看到旧分支"));
-        assert!(!prompt.contains("提交前已经出现的新分支"));
-    }
+                for attempt in 0..=usize::from(retry) {
+                    let label = format!("{history}, attempt={attempt}");
+                    let error_code = if attempt == 0 { failure } else { None };
+                    let committed = error_code.is_none();
+                    let expected_revision = [revision, current.world_revision][attempt];
+                    let result = if streaming {
+                        let mut events = handler
+                            .chat_stream(turn_id, character, user, Some(novel), request.into())
+                            .await
+                            .unwrap_or_else(|error| panic!("{label}: {error:#}"));
+                        assert_eq!(
+                            events.next().await.unwrap().unwrap(),
+                            AgentStreamEvent::Delta(response.into()),
+                            "{label}"
+                        );
+                        let terminal = events.next().await.unwrap();
+                        assert!(events.next().await.is_none(), "{label}");
+                        terminal.map(|event| {
+                            assert_eq!(
+                                event,
+                                AgentStreamEvent::Done { replayed: false },
+                                "{label}"
+                            );
+                        })
+                    } else {
+                        handler
+                            .chat(turn_id, character, user, Some(novel), request.into())
+                            .await
+                            .map(|chat| {
+                                assert_eq!(chat.message, response, "{label}");
+                                assert!(!chat.replayed, "{label}");
+                            })
+                    };
+                    assert_eq!(result.is_ok(), committed, "{label}: {result:?}");
+                    if let (false, Some(code), Err(error)) = (streaming, error_code, result) {
+                        let kind = error.downcast_ref::<AgentRequestError>();
+                        assert!(
+                            matches!(
+                                (code, kind),
+                                (
+                                    "stale_world_revision",
+                                    Some(AgentRequestError::WorldRevisionChanged)
+                                ) | (
+                                    "world_revision_unavailable",
+                                    Some(AgentRequestError::Unavailable(_))
+                                )
+                            ),
+                            "{label}: expected {code}, got {error:#}"
+                        );
+                    }
 
-    #[tokio::test]
-    async fn equivalent_visible_context_with_new_revision_streams_no_done_or_commit() {
-        let chat_repo = Arc::new(RecordingChatRepository::default());
-        let (mut handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), Arc::new(RecordingLlm::default()));
-        handler.world_context = Arc::new(SequencedWorldContext {
-            calls: AtomicUsize::new(0),
-            contexts: Mutex::new(VecDeque::from([
-                Some(revision_context(user_id, novel_id, character_id, [6; 32])),
-                Some(revision_context(user_id, novel_id, character_id, [7; 32])),
-            ])),
-        });
-
-        let events = handler
-            .chat_stream(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "same visible context".into(),
-            )
-            .await
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await;
-
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, Ok(AgentStreamEvent::Delta(_)))));
-        assert!(events.iter().any(Result::is_err));
-        assert!(!events
-            .iter()
-            .any(|event| matches!(event, Ok(AgentStreamEvent::Done { .. }))));
-        assert!(chat_repo.saved.lock().unwrap().is_empty());
-        assert_eq!(
-            *chat_repo.failed.lock().unwrap(),
-            vec!["stale_world_revision"]
-        );
-    }
-
-    #[tokio::test]
-    async fn unavailable_final_revision_commits_no_messages() {
-        let chat_repo = Arc::new(RecordingChatRepository::default());
-        let llm = Arc::new(RecordingLlm::default());
-        let (mut handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), llm);
-        handler.world_context = Arc::new(SequencedWorldContext {
-            calls: AtomicUsize::new(0),
-            contexts: Mutex::new(VecDeque::from([
-                Some(revision_context(user_id, novel_id, character_id, [8; 32])),
-                None,
-            ])),
-        });
-
-        let error = handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "dependency drops after provider".into(),
-            )
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error.downcast_ref::<AgentRequestError>(),
-            Some(AgentRequestError::Unavailable(_))
-        ));
-        assert!(chat_repo.saved.lock().unwrap().is_empty());
-        assert_eq!(
-            *chat_repo.failed.lock().unwrap(),
-            vec!["world_revision_unavailable"]
-        );
-    }
-
-    #[tokio::test]
-    async fn same_key_retry_refreshes_the_claimed_world_revision() {
-        let chat_repo = Arc::new(RecordingChatRepository::default());
-        let (mut handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), Arc::new(RecordingLlm::default()));
-        let first = revision_context(user_id, novel_id, character_id, [9; 32]);
-        let current = revision_context(user_id, novel_id, character_id, [10; 32]);
-        handler.world_context = Arc::new(SequencedWorldContext {
-            calls: AtomicUsize::new(0),
-            contexts: Mutex::new(VecDeque::from([
-                Some(first),
-                Some(current.clone()),
-                Some(current.clone()),
-                Some(current),
-            ])),
-        });
-        let turn_id = Uuid::new_v4();
-
-        assert!(handler
-            .chat(
-                turn_id,
-                character_id,
-                user_id,
-                Some(novel_id),
-                "retry me".into(),
-            )
-            .await
-            .is_err());
-        let result = handler
-            .chat(
-                turn_id,
-                character_id,
-                user_id,
-                Some(novel_id),
-                "retry me".into(),
-            )
-            .await
-            .unwrap();
-
-        assert!(!result.replayed);
-        let claims = chat_repo.begun_claims.lock().unwrap();
-        assert_eq!(claims.len(), 2);
-        assert_eq!(claims[0].world_revision, [9; 32]);
-        assert_eq!(claims[1].world_revision, [10; 32]);
-        assert_eq!(
-            chat_repo.completed_claims.lock().unwrap()[0].world_revision,
-            [10; 32]
-        );
-        assert_eq!(chat_repo.saved.lock().unwrap().len(), 2);
+                    let reads = world.calls.load(Ordering::SeqCst);
+                    assert_eq!(reads, (attempt + 1) * 2, "{label}");
+                    let claims = repo.begun_claims.lock().unwrap();
+                    assert_eq!(claims.len(), attempt + 1, "{label}");
+                    assert_eq!(claims[attempt].id, turn_id, "{label}");
+                    assert_eq!(claims[attempt].world_revision, expected_revision, "{label}");
+                    let prompts = llm.prompts.lock().unwrap();
+                    assert_eq!(prompts.len(), attempt + 1, "{label}");
+                    let prompt = &prompts[attempt];
+                    let facts = [old_fact, new_fact];
+                    assert!(
+                        prompt.iter().any(|(_, text)| text.contains(facts[attempt])),
+                        "{label}"
+                    );
+                    assert!(
+                        prompt
+                            .iter()
+                            .all(|(_, text)| !text.contains(facts[1 - attempt])),
+                        "{label}"
+                    );
+                    let failed = repo.failed.lock().unwrap();
+                    assert!(
+                        failed.iter().map(String::as_str).eq(failure),
+                        "{label}: {failed:?}"
+                    );
+                    let completed = repo.completed_claims.lock().unwrap();
+                    assert_eq!(completed.len(), usize::from(committed), "{label}");
+                    let saved = repo.saved.lock().unwrap();
+                    assert_eq!(saved.len(), if committed { 2 } else { 0 }, "{label}");
+                    if committed {
+                        assert_eq!(completed[0].id, turn_id, "{label}");
+                        assert_eq!(completed[0].world_revision, expected_revision, "{label}");
+                        assert_eq!(saved[0].content, request, "{label}");
+                        assert_eq!(saved[1].content, response, "{label}");
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
