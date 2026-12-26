@@ -244,6 +244,18 @@ qualified through the frozen H3 plus independent-human corpus, not claimed as
 general server-side natural-language enforcement. NovelWorld does not claim a
 keyword blacklist or a general natural-language rules engine.
 
+Novel and H1 evaluation share Canon's name key for character extraction.
+The key joins whitespace-separated words with one space and uses Unicode lowercase.
+The merge keeps the first profile's display name and the first occurrence of
+each distinct source spelling. ASCII case variants share one spelling.
+Case variants of names containing non-ASCII characters and spellings with
+different internal whitespace remain distinct.
+Canon's prompt lists the first spelling of each alias key per character and
+omits aliases that share the display name's key.
+The character list must fit the 16,000-byte limit.
+Canonical names take precedence over aliases.
+A shared alias alone cannot merge two characters, and an ambiguous alias cannot resolve a relationship endpoint.
+
 A partial character response identifies the character with
 `id`, `novel_id`, a canonical `name` proven in its first-appearance source
 chapter, and `first_appearance_chapter`. Alias-only evidence does not authorize
@@ -360,6 +372,14 @@ runtime outcome exists.
    Mid/Long retrieval path excludes them. A new derived summary is written only
    after all actual source messages prove a bounded marker, and stores their
    maximum marker.
+
+   Direct layer reads sort by importance, creation time, then memory ID, all
+   descending. The unique ID breaks ties, so consecutive repository offset
+   pages cover one unchanged eligible set exactly once. The Agent HTTP endpoint
+   allows limits from 1 to 100 and offsets from 0 to 10,000. The migrated
+   PostgreSQL repository test checks the order across page sizes and for the
+   self-mode prompt's first five Mid summaries. Writes or progress changes
+   can change later pages. Semantic retrieval has a separate order.
 
    Migration `0025_chat_world_revision.sql` adds the nullable 32-byte causal
    revision to chat claims. It preserves historical completed/failed nulls

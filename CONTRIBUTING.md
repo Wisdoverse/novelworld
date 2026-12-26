@@ -242,6 +242,13 @@ Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
 
+The `repository_contracts` suite uses PostgreSQL and a scripted model to check
+Canon checkpoint recovery through the import retry handler. It checks which
+requests are sent for valid and invalid current chunk and event grouping
+checkpoints. A repaired chunk survives a grouping failure and is reused on
+retry. Successful completion persists source evidence and removes the
+checkpoints. These finite histories use synthetic source and model responses.
+
 The backend architecture gate is static source evidence. It does not prove
 database grants, complete timeout/drain behavior, recovery drills, alerting,
 capacity, multi-replica safety, horizontal scaling, or public deployment.
@@ -309,6 +316,14 @@ projection attempts. A lost acknowledgement and a reader rewind can leave one
 stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
+
+Run retained-source replay checks with a loopback S3 fixture and the disposable
+PostgreSQL database below.
+
+```bash
+cargo test --locked -p novel-service --lib adapter_preserves_source_objects_and_replay_boundaries
+cargo test --locked -p integration-tests --test repository_contracts source_stage_retry_stores_distinct_recovery_guidance
+```
 
 To run the Diagnostic budget properties, start and migrate the disposable
 PostgreSQL database shown in the integration test instructions below. Run the three test groups.
@@ -549,6 +564,13 @@ TEST_DATABASE_URL=postgres://test:test@localhost:25432/novelworld_test \
   cargo test --locked -p novel-service --test import_metrics -- --ignored
 docker compose -f docker-compose.test.yml down -v
 ```
+
+For committed chat history, run `cargo test --locked -p integration-tests --test
+repository_contracts chat_history_is_scoped_by_the_committed_reader_identity`
+against freshly migrated PostgreSQL. The fixture checks the exact prompt and
+paged history sequences against committed message pairs, including a rewind,
+reader identity, equal timestamps, and chapter-chat visibility for legacy
+and guarded clients. This verifies repository behavior.
 
 The production-shaped development base uses PostgreSQL-backed cache mode and
 does not start Redis. To exercise the optional production Redis projection,
