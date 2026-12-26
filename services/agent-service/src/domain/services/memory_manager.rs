@@ -2367,14 +2367,24 @@ mod tests {
         save_committed_memory(&manager, &retry).await.unwrap();
         assert_unchanged(&existing_with_metadata, "equivalent JSON replay");
 
-        let conflicts: [(&str, fn(&mut Memory)); 7] = [
-            ("layer", |row| row.layer = MemoryLayer::Mid),
+        let conflicts = [
+            (
+                "layer",
+                (|row: &mut Memory| row.layer = MemoryLayer::Mid) as fn(&mut Memory),
+            ),
             ("character", |row| row.character_id = Uuid::new_v4()),
             ("reader", |row| row.user_id = Uuid::new_v4()),
             ("novel", |row| row.novel_id = Uuid::new_v4()),
             ("chapter", |row| row.chapter_number = Some(4)),
             ("importance", |row| row.importance = 8),
-            ("content", |row| row.content = "已有的中期记忆".into()),
+            ("content", |row| {
+                let changed = mutate_fact(row, |value| value["turn_number"] = 4.into());
+                let (_, canonical) = authenticate_committed_world_turn(&changed).unwrap();
+                row.content = canonical;
+            }),
+            ("malformed content", |row| {
+                row.content = "已有的中期记忆".into()
+            }),
         ];
         for (field, mutate) in conflicts {
             let mut stored = existing.clone();
@@ -2384,7 +2394,8 @@ mod tests {
                 .await
                 .expect_err(field);
             assert!(
-                matches!(error, PermanentMemorySaveError::Internal(_)),
+                matches!(&error, PermanentMemorySaveError::Internal(_))
+                    && error.to_string().contains("conflicts"),
                 "wrong error for {field}: {error}"
             );
             assert_unchanged(&stored, field);
