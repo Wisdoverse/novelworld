@@ -323,6 +323,8 @@ pub trait ChapterRepository: Send + Sync {
     ) -> Result<bool>;
     async fn find_by_novel(&self, novel_id: Uuid) -> Result<Vec<Chapter>>;
     async fn find_by_number(&self, novel_id: Uuid, number: i32) -> Result<Option<Chapter>>;
+    /// Return the existing chapters for these numbers within one novel.
+    async fn find_by_numbers(&self, novel_id: Uuid, numbers: &[i32]) -> Result<Vec<Chapter>>;
     async fn search_lore(
         &self,
         novel_id: Uuid,

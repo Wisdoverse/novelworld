@@ -558,6 +558,42 @@ contention. The timed blocks covered selection and V4 serialization, with full
 response byte consumption. Choice row fetching, validation, world-state
 fingerprinting, and HTTP latency were outside the timed blocks.
 
+### Source chapter evidence measurement
+
+Novel uses one scoped PostgreSQL SELECT for each nonempty chapter evidence set.
+Empty sets skip the query. The batch has a five-second deadline and no retry.
+The relationship graph checks shelf ownership, readiness, chapter count, and
+saved progress after loading evidence. Its progress chapter check executes
+separately.
+
+The [source evidence comparison](https://github.com/Wisdoverse/novelworld/issues/809)
+compared baseline `350ed829` with batching through the Novel Axum router. Both
+arms used native release builds, the same migrated PostgreSQL 18.6 database with
+pgvector, and the same warmed SQLx pool settings on one shared host. Nine
+alternating pairs each scored 30 sequential reads per workload per arm.
+PostgreSQL counted statements for a role dedicated to the route. Every response
+matched its independent status and body oracle. The controls covered
+separate novel scopes, partial and rewound progress, missing chapters, and
+unauthorized requests.
+
+| Cited chapters | Evidence SELECTs per read, baseline / batch | All statements per read, baseline / batch | Median block p50, baseline / batch | Median block p95, baseline / batch |
+| --- | ---: | ---: | ---: | ---: |
+| 128 | 128 / 1 | 137 / 10 | 198.8 / 28.0 ms | 490.7 / 69.5 ms |
+| 16 | 16 / 1 | 25 / 10 | 40.0 / 19.4 ms | 98.6 / 51.2 ms |
+| 1 | 1 / 1 | 10 / 10 | 13.3 / 14.0 ms | 34.3 / 29.9 ms |
+
+Dense paired p50 fell by a median of 83.8%, with reductions from 69.3% to
+93.7%. The dense block p50 ranged from 125.6 to 296.6 ms on the baseline and
+16.5 to 63.6 ms with batching. In a separate dense profile, PostgreSQL execution
+averaged 5.4 ms per baseline read while the route averaged 521.9 ms. The batch
+removes 127 sequential database round trips from that response. Singleton
+block p50 ranged from 8.6 to 23.4 ms on the baseline and 8.7 to 71.9 ms with
+batching. The singleton latency difference is inconclusive.
+
+These results apply to synthetic, sequential, warm-pool Novel route reads on
+one contended host. Production latency and concurrent capacity require separate
+evidence. Revert the batching commit to restore per-chapter evidence reads.
+
 ### Run locally
 
 From an empty test topology:
