@@ -373,6 +373,14 @@ runtime outcome exists.
    after all actual source messages prove a bounded marker, and stores their
    maximum marker.
 
+   Direct layer reads sort by importance, creation time, then memory ID, all
+   descending. The unique ID breaks ties, so consecutive repository offset
+   pages cover one unchanged eligible set exactly once. The Agent HTTP endpoint
+   allows limits from 1 to 100 and offsets from 0 to 10,000. The migrated
+   PostgreSQL repository test checks the order across page sizes and for the
+   self-mode prompt's first five Mid summaries. Writes or progress changes
+   can change later pages. Semantic retrieval has a separate order.
+
    Migration `0025_chat_world_revision.sql` adds the nullable 32-byte causal
    revision to chat claims. It preserves historical completed/failed nulls
    without inventing provenance, converts only legacy null `in_progress` rows
