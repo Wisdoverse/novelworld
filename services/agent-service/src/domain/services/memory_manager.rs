@@ -1791,7 +1791,7 @@ mod tests {
         assert_eq!(json(&[escaped, &exact_pair]).chars().count(), 4_000);
         assert_eq!(json(&[&oversized]).chars().count(), 4_007);
 
-        use MemoryLayer::{Long, Permanent};
+        use crate::domain::entities::memory::MemoryLayer::{Long, Permanent};
         for (case, input, retained, expected_long) in [
             (
                 "permanent fills the budget",
