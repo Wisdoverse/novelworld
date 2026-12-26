@@ -1206,13 +1206,11 @@ mod principal_contract_tests {
 
     #[tokio::test]
     async fn game_rule_errors_keep_the_exact_public_response() {
-        use NarrativeError::*;
-
         let conflict = StatusCode::CONFLICT;
         let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
         for (error, status, code, message, retry_after) in [
             (
-                GameRulesInProgress {
+                NarrativeError::GameRulesInProgress {
                     retry_after_seconds: 5,
                 },
                 conflict,
@@ -1221,42 +1219,42 @@ mod principal_contract_tests {
                 Some("5"),
             ),
             (
-                GameRulesExhausted,
+                NarrativeError::GameRulesExhausted,
                 unprocessable,
                 "game_rule_generation_exhausted",
                 "Game rule template generation budget is exhausted",
                 None,
             ),
             (
-                GameRulesUnavailableAtProgress,
+                NarrativeError::GameRulesUnavailableAtProgress,
                 unprocessable,
                 "game_rules_unavailable_at_progress",
                 "Game rules are not yet available at current reading progress",
                 None,
             ),
             (
-                GameRuleSourcesUnavailable,
+                NarrativeError::GameRuleSourcesUnavailable,
                 unprocessable,
                 "game_rule_sources_unavailable",
                 "Canonical sources cannot support game rules",
                 None,
             ),
             (
-                GameRuleCanonUnavailable,
+                NarrativeError::GameRuleCanonUnavailable,
                 conflict,
                 "canon_unavailable",
                 "Canonical novel analysis is not ready",
                 None,
             ),
             (
-                SeriesSourcePending,
+                NarrativeError::SeriesSourcePending,
                 conflict,
                 "series_rule_source_unavailable",
                 "Generate advanced rules in the source novel first",
                 None,
             ),
             (
-                SeriesBackgroundPending,
+                NarrativeError::SeriesBackgroundPending,
                 conflict,
                 "series_background_pending",
                 "Confirm the shared series background before using shared rules",
