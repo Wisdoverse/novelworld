@@ -965,6 +965,9 @@ fn source_match_case(text: &str, ascii: bool) -> Cow<'_, str> {
 }
 
 #[cfg(test)]
+mod merge_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use uuid::Uuid;

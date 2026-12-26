@@ -735,6 +735,24 @@ Only the repetitive stress fixture exceeded 100×. Production import latency,
 provider quality, and readiness objectives require separate evidence.
 [Protocol and raw samples](https://github.com/Wisdoverse/novelworld/issues/795)
 
+### Scanned character profile merge CPU
+
+Import merges character profiles in source order before it ranks and retains
+up to 50 profiles. The resolver uses linear lookup through 50 candidates.
+If the cast grows beyond 50, it builds a temporary index for the rest of the
+profile merge. Exact canonical names take precedence. An alias link must
+identify exactly one distinct owner across both lookup directions.
+
+Relationship endpoints resolve after the cap. A shared alias can become unique
+when its other owners fall outside the retained cast. The index adds transient
+memory for normalized names and aliases. Ranking still sorts the full cast.
+A profile still keeps its lexical spellings in source order for source checks.
+
+See [issue #844](https://github.com/Wisdoverse/novelworld/issues/844) for the
+comparison protocol. This scope covers CPU for one merge call. Import latency,
+readiness, and provider quality require separate evidence. Revert the resolver,
+its differential tests, and this section together.
+
 ## Deferred to H5
 
 The `novelworld_durable_commit_acknowledgements_total` counter records
