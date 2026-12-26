@@ -2625,6 +2625,14 @@ impl NovelCommandHandler {
                     async move {
                         let chunk_index = i32::try_from(chunk.chunk_index)
                             .map_err(|_| anyhow::anyhow!("canon chunk index exceeds i32"))?;
+                        let parse = |raw: &str| {
+                            let mut extraction = canon_story_extractor::parse_chunk(raw, &chunk)?;
+                            canon_story_extractor::canonicalize_character_references(
+                                &mut extraction,
+                                characters,
+                            )?;
+                            Ok::<_, canon_story_extractor::CanonExtractionError>(extraction)
+                        };
                         if let Some(checkpoint) = canon_repo
                             .find_import_checkpoint(
                                 novel_id,
@@ -2636,15 +2644,7 @@ impl NovelCommandHandler {
                             )
                             .await?
                         {
-                            match canon_story_extractor::parse_chunk(&checkpoint, &chunk).and_then(
-                                |mut extraction| {
-                                    canon_story_extractor::canonicalize_character_references(
-                                        &mut extraction,
-                                        characters,
-                                    )?;
-                                    Ok(extraction)
-                                },
-                            ) {
+                            match parse(&checkpoint) {
                                 Ok(extraction) => {
                                     info!(
                                         novel_id = %novel_id,
@@ -2685,15 +2685,7 @@ impl NovelCommandHandler {
                                 )
                                 .await
                                 .map_err(CanonProviderFailed)?;
-                            match canon_story_extractor::parse_chunk(&raw, &chunk).and_then(
-                                |mut extraction| {
-                                    canon_story_extractor::canonicalize_character_references(
-                                        &mut extraction,
-                                        characters,
-                                    )?;
-                                    Ok(extraction)
-                                },
-                            ) {
+                            match parse(&raw) {
                                 Ok(parsed) => {
                                     extraction = Some(parsed);
                                     break;

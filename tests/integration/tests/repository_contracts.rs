@@ -73,8 +73,8 @@ use novel_service::domain::{
         IMPORT_BUDGET_EXHAUSTED_MESSAGE, MAX_IMPORT_ATTEMPTS,
     },
     services::canon_story_extractor::{
-        self, ChunkExtraction, ExtractedArc, ExtractedEnding, ExtractedEvent, ExtractedEvidence,
-        ExtractedState,
+        self, CanonSourceChunk, ChunkExtraction, ExtractedArc, ExtractedEnding, ExtractedEvent,
+        ExtractedEvidence, ExtractedState,
     },
     value_objects::{CharacterRole, DeviationMode, ImportStage},
 };
@@ -11032,14 +11032,20 @@ async fn world_source_complete_and_expired_reclaim_database_queue_has_no_reverse
     }
 }
 
-struct CountingCanonLlm(std::sync::atomic::AtomicUsize);
+#[derive(Default)]
+struct ScriptedCanonLlm {
+    replies: Vec<Option<String>>,
+    prompts: Mutex<Vec<String>>,
+}
 
 #[async_trait::async_trait]
-impl LlmPort for CountingCanonLlm {
-    async fn chat_json(&self, _: Uuid, task: NovelLlmTask, _: &str) -> anyhow::Result<String> {
+impl LlmPort for ScriptedCanonLlm {
+    async fn chat_json(&self, _: Uuid, task: NovelLlmTask, prompt: &str) -> anyhow::Result<String> {
         assert!(matches!(task, NovelLlmTask::CanonExtraction));
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        anyhow::bail!("synthetic canon provider is unavailable")
+        let mut prompts = self.prompts.lock().unwrap();
+        let reply = self.replies.get(prompts.len()).cloned().flatten();
+        prompts.push(prompt.into());
+        reply.ok_or_else(|| anyhow::anyhow!("synthetic canon provider is unavailable"))
     }
 }
 
@@ -11095,7 +11101,10 @@ fn prompt_upgrade_extraction() -> ChunkExtraction {
 }
 
 /// Seed a failed enriched import whose next claim goes straight to Canon.
-async fn seed_enriched_canon_import(pool: &PgPool, label: &str) -> (Uuid, Uuid, Vec<Character>) {
+async fn seed_enriched_canon_import(
+    pool: &PgPool,
+    label: &str,
+) -> (Uuid, Uuid, Vec<Character>, CanonSourceChunk) {
     let user_id = insert_test_user(pool, label).await;
     let novel_id = Uuid::new_v4();
     sqlx::query(
@@ -11133,7 +11142,15 @@ async fn seed_enriched_canon_import(pool: &PgPool, label: &str) -> (Uuid, Uuid, 
         .find_by_novel(novel_id)
         .await
         .unwrap();
-    (user_id, novel_id, characters)
+    let chapters = ChapterPgRepository::new(pool.clone())
+        .find_by_novel(novel_id)
+        .await
+        .unwrap();
+    let chunk = canon_story_extractor::build_scan_plan(&chapters)
+        .unwrap()
+        .pop()
+        .unwrap();
+    (user_id, novel_id, characters, chunk)
 }
 
 async fn seed_prompt_checkpoint(
@@ -11160,7 +11177,6 @@ async fn seed_prompt_checkpoint(
 
 #[tokio::test]
 async fn canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints() {
-    use std::sync::atomic::Ordering;
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(&db_url())
@@ -11196,16 +11212,8 @@ async fn canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints()
     for (position, (existing_canon, chunk_checkpoint, grouping_checkpoint, calls, terminal)) in
         cases.into_iter().enumerate()
     {
-        let (user_id, novel_id, characters) =
+        let (user_id, novel_id, characters, chunk) =
             seed_enriched_canon_import(&pool, &format!("canon-prompt-upgrade-{position}")).await;
-        let chapters = ChapterPgRepository::new(pool.clone())
-            .find_by_novel(novel_id)
-            .await
-            .unwrap();
-        let chunk = canon_story_extractor::build_scan_plan(&chapters)
-            .unwrap()
-            .pop()
-            .unwrap();
         let chunk_json = serde_json::to_string(&prompt_upgrade_extraction()).unwrap();
         let mut parsed = canon_story_extractor::parse_chunk(&chunk_json, &chunk).unwrap();
         canon_story_extractor::canonicalize_character_references(&mut parsed, &characters).unwrap();
@@ -11255,7 +11263,7 @@ async fn canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints()
         };
         let before = snapshot().await.unwrap();
 
-        let llm = Arc::new(CountingCanonLlm(std::sync::atomic::AtomicUsize::new(0)));
+        let llm = Arc::new(ScriptedCanonLlm::default());
         let mut handler = blocking_import_handler(&pool, None);
         Arc::get_mut(&mut handler).unwrap().llm = llm.clone();
         handler.retry_import(user_id, novel_id).await.unwrap();
@@ -11264,7 +11272,7 @@ async fn canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints()
         })
         .await;
         assert_eq!(state.2, terminal, "case {position}");
-        assert_eq!(llm.0.load(Ordering::SeqCst), calls, "case {position}");
+        assert_eq!(llm.prompts.lock().unwrap().len(), calls, "case {position}");
 
         let stored = snapshot().await.unwrap();
         match &existing_model {
@@ -11294,6 +11302,156 @@ async fn canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints()
             ),
             None => assert!(stored.is_empty(), "case {position}"),
         }
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn canon_current_checkpoint_recovery_replaces_invalid_evidence_and_resumes() {
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&db_url())
+        .await
+        .unwrap();
+    let canon = PgCanonStoryModelRepository::new(pool.clone());
+    let chunk_version = canon_story_extractor::CANON_CHUNK_PROMPT_VERSION;
+    let grouping_version = canon_story_extractor::CANON_EVENT_SELECTION_PROMPT_VERSION;
+    let valid_grouping = r#"{"groups":[[0,1]]}"#;
+
+    for (invalid_chunk, invalid_grouping) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let case = format!("canon-current-checkpoint-{invalid_chunk}-{invalid_grouping}");
+        let (user_id, novel_id, characters, chunk) = seed_enriched_canon_import(&pool, &case).await;
+        let chunk_prompt =
+            canon_story_extractor::build_prompt(PROMPT_UPGRADE_TITLE, &chunk, &characters).unwrap();
+        let valid_extraction = prompt_upgrade_extraction();
+        let fresh_chunk = serde_json::to_string(&valid_extraction).unwrap();
+        let grouping_prompt = canon_story_extractor::build_event_selection_prompt(
+            PROMPT_UPGRADE_TITLE,
+            &[(chunk.clone(), valid_extraction.clone())],
+        )
+        .unwrap();
+        let mut stored_chunk = valid_extraction;
+        if invalid_chunk {
+            // Arc evidence is outside the grouping input, so the key stays the same.
+            stored_chunk.arc.evidence.excerpt = "The king orders the gates closed.".into();
+        }
+        seed_prompt_checkpoint(
+            &pool,
+            novel_id,
+            chunk_version,
+            &chunk.content,
+            &serde_json::to_string(&stored_chunk).unwrap(),
+        )
+        .await;
+        seed_prompt_checkpoint(
+            &pool,
+            novel_id,
+            grouping_version,
+            &grouping_prompt,
+            if invalid_grouping {
+                r#"{"groups":[[2]]}"#
+            } else {
+                valid_grouping
+            },
+        )
+        .await;
+
+        let fail_grouping_once = invalid_chunk && invalid_grouping;
+        let mut replies = Vec::new();
+        let mut expected = Vec::new();
+        if invalid_chunk {
+            replies.push(Some(fresh_chunk.clone()));
+            expected.push(chunk_prompt.as_str());
+        }
+        if invalid_grouping {
+            if fail_grouping_once {
+                replies.push(None);
+            }
+            replies.push(Some(valid_grouping.into()));
+            expected.push(grouping_prompt.as_str());
+        }
+
+        let llm = Arc::new(ScriptedCanonLlm {
+            replies,
+            prompts: Mutex::default(),
+        });
+        let mut handler = blocking_import_handler(&pool, None);
+        Arc::get_mut(&mut handler).unwrap().llm = llm.clone();
+        let terminal = |state: &(String, String, String, Option<String>, i64)| {
+            matches!(state.2.as_str(), "failed" | "completed")
+        };
+        handler.retry_import(user_id, novel_id).await.unwrap();
+        let mut state = poll_import_state(&pool, novel_id, terminal).await;
+        assert_eq!(*llm.prompts.lock().unwrap(), expected, "{case}");
+        if fail_grouping_once {
+            assert_eq!(
+                state,
+                (
+                    "error".into(),
+                    "enriched".into(),
+                    "failed".into(),
+                    Some("canon_provider_failed".into()),
+                    1
+                )
+            );
+            assert!(canon.find_latest(novel_id).await.unwrap().is_none());
+            let saved = canon
+                .find_import_checkpoint(novel_id, 1, chunk_version, 1, 0, &chunk.content)
+                .await
+                .unwrap()
+                .unwrap();
+            let json = |raw: &str| serde_json::from_str::<serde_json::Value>(raw).unwrap();
+            assert_eq!(
+                json(&saved),
+                json(&fresh_chunk),
+                "repaired chunk must survive the grouping failure"
+            );
+
+            handler.retry_import(user_id, novel_id).await.unwrap();
+            state = poll_import_state(&pool, novel_id, terminal).await;
+            expected.push(grouping_prompt.as_str());
+            assert_eq!(*llm.prompts.lock().unwrap(), expected, "{case} after retry");
+        }
+        assert_eq!(
+            state,
+            (
+                "ready".into(),
+                "completed".into(),
+                "completed".into(),
+                None,
+                1
+            ),
+            "{case}"
+        );
+        let model = canon.find_latest(novel_id).await.unwrap().unwrap();
+        assert_eq!(model.model_version, 1);
+        assert_eq!(
+            model.prompt_version,
+            canon_story_extractor::CANON_EXTRACTION_PROMPT_VERSION
+        );
+        assert_eq!(model.content.events.len(), 1);
+        assert_eq!(model.content.events[0].character_ids, [characters[0].id]);
+        let source = [SourceCitation {
+            chapter_number: 1,
+            excerpt: PROMPT_UPGRADE_SOURCE.into(),
+        }];
+        assert_eq!(model.content.events[0].evidence.provenance, source);
+        assert_eq!(model.content.arcs[0].evidence.provenance, source);
+
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM canon_extraction_checkpoints WHERE novel_id = $1",
+        )
+        .bind(novel_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, 0, "{case}");
         sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
