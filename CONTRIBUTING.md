@@ -242,6 +242,13 @@ Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
 
+The `repository_contracts` suite uses PostgreSQL and a scripted model to check
+Canon checkpoint recovery through the import retry handler. It checks which
+requests are sent for valid and invalid current chunk and event grouping
+checkpoints. A repaired chunk survives a grouping failure and is reused on
+retry. Successful completion persists source evidence and removes the
+checkpoints. These finite histories use synthetic source and model responses.
+
 The backend architecture gate is static source evidence. It does not prove
 database grants, complete timeout/drain behavior, recovery drills, alerting,
 capacity, multi-replica safety, horizontal scaling, or public deployment.
