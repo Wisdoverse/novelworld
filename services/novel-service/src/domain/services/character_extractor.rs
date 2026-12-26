@@ -1359,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_ascii_aliases_fit_the_canon_prompt() {
+    fn repeated_alias_identities_fit_the_canon_prompt() {
         use crate::domain::{
             entities::character::Character,
             services::canon_story_extractor::{build_prompt, CanonSourceChunk},
@@ -1375,7 +1375,8 @@ mod tests {
                     let mut name = format!("Traveler {index}");
                     let mut aliases = (0..4)
                         .map(|alias| {
-                            format!("Traveler {index} title {alias} of the Northern Mountain Expedition")
+                            let prefix = if alias < 2 { "ÉTraveler" } else { "Traveler" };
+                            format!("{prefix} {index} title {alias} of the Northern Mountain Expedition")
                         })
                         .collect::<Vec<_>>();
                     if repeat {
@@ -1386,6 +1387,8 @@ mod tests {
                     } else {
                         aliases.push(name.to_ascii_uppercase());
                         aliases.push(aliases[0].to_ascii_uppercase());
+                        aliases.push(name.replace(' ', "  "));
+                        aliases.push("The scout".into());
                     }
                     source.push(format!("{name}. {}.", aliases.join(". ")));
                     let aliases = aliases.iter().map(String::as_str).collect::<Vec<_>>();
@@ -1435,8 +1438,19 @@ mod tests {
             is_final: false,
             content: chapters[0].content.clone(),
         };
-        build_prompt("The expedition", &chunk, &characters).unwrap();
-        assert!(characters.iter().all(|record| record.aliases.len() == 4));
+        let prompt = build_prompt("The expedition", &chunk, &characters).unwrap();
+        let (_, context) = prompt.split_once("CANONICAL_CHARACTERS:\n").unwrap();
+        let (context, _) = context.split_once("\n<SOURCE>").unwrap();
+        assert_eq!(context.matches("The scout").count(), 50);
+        for record in &characters {
+            assert_eq!(record.aliases.len(), 8);
+            let mixed_alias = &record.aliases[0];
+            let variant = mixed_alias.to_ascii_uppercase();
+            assert!(record.aliases.contains(&variant));
+            assert!(context.contains(mixed_alias));
+            assert!(!context.contains(&variant));
+            assert!(!context.contains(&record.name.replace(' ', "  ")));
+        }
     }
 
     #[test]

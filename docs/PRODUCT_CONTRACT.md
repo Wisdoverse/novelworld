@@ -237,6 +237,9 @@ The merge keeps the first profile's display name and the first occurrence of
 each distinct source spelling. ASCII case variants share one spelling.
 Case variants of names containing non-ASCII characters and spellings with
 different internal whitespace remain distinct.
+Canon's prompt lists the first spelling of each alias key per character and
+omits aliases that share the display name's key.
+The character list must fit the 16,000-byte limit.
 Canonical names take precedence over aliases.
 A shared alias alone cannot merge two characters, and an ambiguous alias cannot resolve a relationship endpoint.
 

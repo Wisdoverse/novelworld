@@ -314,12 +314,18 @@ pub fn build_prompt(
     let character_names = characters
         .iter()
         .map(|character| {
-            let aliases = if character.aliases.is_empty() {
-                String::new()
+            let mut seen = HashSet::from([normalize(&character.name)]);
+            let aliases = character
+                .aliases
+                .iter()
+                .filter(|alias| seen.insert(normalize(alias)))
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            if aliases.is_empty() {
+                format!("- {}", character.name)
             } else {
-                format!(" (aliases: {})", character.aliases.join(", "))
-            };
-            format!("- {}{}", character.name, aliases)
+                format!("- {} (aliases: {})", character.name, aliases.join(", "))
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");
