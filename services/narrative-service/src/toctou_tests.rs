@@ -4238,19 +4238,6 @@ async fn open_world_view_recovers_a_context_valid_active_turn_only() {
     let user = fixture.user_id;
     let novel = fixture.novel_id;
     let chapter = fixture.source_chapter;
-    let committed = ToctouFixture::journal_entry(1);
-    {
-        let mut state = fixture.world_state.lock().unwrap();
-        state
-            .apply_world_turn(
-                committed.turn_id,
-                &committed.action,
-                &committed.transition,
-                &fixture.entry_context(chapter, None),
-            )
-            .unwrap();
-    }
-    fixture.journal.lock().unwrap().push(committed);
     let valid_action = WorldAction {
         kind: WorldActionKind::PursueGoal,
         target_id: None,
@@ -4262,9 +4249,22 @@ async fn open_world_view_recovers_a_context_valid_active_turn_only() {
         intent: "越过未验证目标".into(),
     };
 
-    for (source, wrong_chapter, allows_missing_chapter) in
-        [(chapter, chapter + 1, true), (chapter + 1, chapter, false)]
-    {
+    let next_chapter = chapter + 1;
+    for (source, turn_number, wrong_chapter, allows_missing_chapter) in [
+        (chapter, 0, next_chapter, true),
+        (chapter, 1, next_chapter, true),
+        (next_chapter, 1, chapter, false),
+    ] {
+        *fixture.recoverable_turn.lock().unwrap() = None;
+        if source == chapter && turn_number == 1 {
+            let mut state = fixture.world_state.lock().unwrap();
+            *state = ToctouFixture::with_turn_number(state.clone(), turn_number);
+            fixture
+                .journal
+                .lock()
+                .unwrap()
+                .push(ToctouFixture::journal_entry(turn_number));
+        }
         if source != chapter {
             fixture.current_chapter.store(source, Ordering::SeqCst);
             handler
@@ -4281,7 +4281,7 @@ async fn open_world_view_recovers_a_context_valid_active_turn_only() {
                 .await
                 .unwrap();
         }
-        for (expected_turn_number, turn_matches) in [(0, false), (1, true), (2, false)] {
+        for expected_turn_number in 0..=2 {
             for (expected_source_chapter, chapter_matches) in [
                 (None, allows_missing_chapter),
                 (Some(source), true),
@@ -4296,9 +4296,12 @@ async fn open_world_view_recovers_a_context_valid_active_turn_only() {
                     };
                     *fixture.recoverable_turn.lock().unwrap() = Some(claim.clone());
                     let view = handler.get_open_world(user, novel).await.unwrap();
-                    let expected = (turn_matches && chapter_matches && legal).then_some(claim);
+                    let expected =
+                        (expected_turn_number == turn_number && chapter_matches && legal)
+                            .then_some(claim);
                     let case = (
                         source,
+                        turn_number,
                         expected_turn_number,
                         expected_source_chapter,
                         action,
