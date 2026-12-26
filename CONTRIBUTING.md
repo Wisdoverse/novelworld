@@ -242,6 +242,10 @@ Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
 
+Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
+to check the SSE decoder and provider parsers at every byte split. This
+synthetic test checks cumulative token accounting and failure handling offline.
+
 The backend architecture gate is static source evidence. It does not prove
 database grants, complete timeout/drain behavior, recovery drills, alerting,
 capacity, multi-replica safety, horizontal scaling, or public deployment.
