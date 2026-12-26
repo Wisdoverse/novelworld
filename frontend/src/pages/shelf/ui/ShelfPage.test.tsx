@@ -339,6 +339,9 @@ describe.each([
     render(<ShelfPage />);
 
     expect(screen.getByRole('alert').textContent).toBe(labels.prefix + (labels.locale === 'en' ? en : zh));
+    if (message === 'token=private-secret') {
+      expect(document.body.textContent).not.toContain('private-secret');
+    }
     fireEvent.click(screen.getByRole('button', { name: labels[action] }));
 
     if (action === 'import') {
