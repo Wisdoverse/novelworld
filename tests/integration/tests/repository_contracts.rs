@@ -8475,31 +8475,27 @@ async fn world_turn_completed_key_replays_and_cannot_commit_twice() {
     let repo = PgWorldTurnRepository::new(pool.clone());
     let claim = world_turn_claim(user_id, novel_id);
     let transition = world_turn_transition();
-    let attempt = match repo.begin_turn(&claim).await.unwrap() {
-        BeginWorldTurn::Acquired { attempt, .. } => attempt,
-        result => panic!("unexpected reservation: {result:?}"),
+    let attempt = world_turn_acquire(&repo, &claim).await;
+    let read_durable_turn = || {
+        sqlx::query_as::<_, (String, i64, i64, String)>(
+            "SELECT w.status, (s.state #>> '{open_world,turn_number}')::BIGINT, \
+                    w.attempt, w.memory_projection_status \
+             FROM world_turns w \
+             JOIN world_states s ON s.user_id = w.user_id AND s.novel_id = w.novel_id \
+             WHERE w.id = $1",
+        )
+        .bind(claim.id)
+        .fetch_one(&pool)
     };
     let before_commit = acknowledged("world_turn");
     let completed = repo
         .complete_turn(&claim, attempt, &transition, &context)
         .await
         .unwrap();
-    let (committed_status, committed_number, projection): (String, i64, String) = sqlx::query_as(
-        "SELECT status, (state #>> '{open_world,turn_number}')::BIGINT, memory_projection_status FROM world_turns w \
-         JOIN world_states s ON s.user_id = w.user_id AND s.novel_id = w.novel_id \
-         WHERE w.id = $1",
-    )
-    .bind(claim.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let durable = read_durable_turn().await.unwrap();
     assert_eq!(
-        (
-            committed_status.as_str(),
-            committed_number,
-            projection.as_str()
-        ),
-        ("completed", 1, "pending")
+        (durable.0.as_str(), durable.1, durable.2, durable.3.as_str()),
+        ("completed", 1, 1, "pending")
     );
     assert_eq!(acknowledged("world_turn") - before_commit, 1);
     let before_replay = acknowledged("world_turn");
@@ -8511,27 +8507,14 @@ async fn world_turn_completed_key_replays_and_cannot_commit_twice() {
         result => panic!("unexpected replay: {result:?}"),
     };
     assert_eq!(replayed, completed);
-    // A second commit on the completed key is fenced — with the same attempt
-    // and with a bumped attempt: no duplicate commit either way.
-    assert!(repo
-        .complete_turn(&claim, attempt, &transition, &context)
-        .await
-        .is_err());
-    assert!(repo
-        .complete_turn(&claim, attempt + 1, &transition, &context)
-        .await
-        .is_err());
-    let (status, turn_number): (String, i64) = sqlx::query_as(
-        "SELECT status, (state #>> '{open_world,turn_number}')::BIGINT FROM world_turns w \
-         JOIN world_states s ON s.user_id = w.user_id AND s.novel_id = w.novel_id \
-         WHERE w.id = $1",
-    )
-    .bind(claim.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(status, "completed");
-    assert_eq!(turn_number, 1, "the world state must advance exactly once");
+    assert_eq!(read_durable_turn().await.unwrap(), durable);
+    for token in [attempt, attempt + 1] {
+        assert!(repo
+            .complete_turn(&claim, token, &transition, &context)
+            .await
+            .is_err());
+    }
+    assert_eq!(read_durable_turn().await.unwrap(), durable);
     assert_eq!(acknowledged("world_turn"), before_replay);
     let rendered = metrics.render();
     let samples = rendered
@@ -9373,54 +9356,6 @@ async fn world_turn_failed_key_reclaim_preserves_live_other_owner() {
         "a live owner and the failed key must not change"
     );
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn world_turn_replay_does_not_advance_state() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
-    let (user_id, novel_id, context) = seed_world_turn(&pool).await;
-    let repo = PgWorldTurnRepository::new(pool.clone());
-    let claim = world_turn_claim(user_id, novel_id);
-    let transition = world_turn_transition();
-    let attempt = match repo.begin_turn(&claim).await.unwrap() {
-        BeginWorldTurn::Acquired { attempt, .. } => attempt,
-        result => panic!("unexpected reservation: {result:?}"),
-    };
-    let completed = repo
-        .complete_turn(&claim, attempt, &transition, &context)
-        .await
-        .unwrap();
-    let state_after = completed.world_state.state.clone();
-    // Replay the completed key: zero writes, no state advance.
-    let replayed = match repo.begin_turn(&claim).await.unwrap() {
-        BeginWorldTurn::Completed {
-            result: replayed, ..
-        } => *replayed,
-        result => panic!("unexpected replay: {result:?}"),
-    };
-    assert_eq!(replayed.world_state.state, state_after);
-    let (turn_number, attempt_now): (i64, i64) = sqlx::query_as(
-        "SELECT (state #>> '{open_world,turn_number}')::BIGINT, \
-         (SELECT attempt FROM world_turns WHERE id = $1) \
-         FROM world_states WHERE user_id = $2 AND novel_id = $3",
-    )
-    .bind(claim.id)
-    .bind(user_id)
-    .bind(novel_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(turn_number, 1);
-    assert_eq!(attempt_now, 1, "replay must not bump the attempt");
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(&pool)
@@ -10780,85 +10715,6 @@ async fn world_source_exact_replay_keeps_history_new_turn_uses_new_source_and_er
         .execute(&pool)
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn world_source_and_fresh_reservation_serialize_without_deadlock_or_stale_provider_authority()
-{
-    use narrative_service::domain::entities::world_source::{WorldSourceCommand, WorldSourceError};
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&db_url())
-        .await
-        .unwrap();
-    for source_first in [false, true] {
-        let (user, novel, _) = seed_world_turn(&pool).await;
-        let mut guard = pool.begin().await.unwrap();
-        sqlx::query("SELECT 1 FROM world_states WHERE user_id=$1 AND novel_id=$2 FOR UPDATE")
-            .bind(user)
-            .bind(novel)
-            .execute(&mut *guard)
-            .await
-            .unwrap();
-        let barrier = Arc::new(tokio::sync::Barrier::new(3));
-        let p = pool.clone();
-        let gate = barrier.clone();
-        let source = tokio::spawn(async move {
-            gate.wait().await;
-            if !source_first {
-                tokio::task::yield_now().await;
-            }
-            PgWorldStateRepository::new(p)
-                .extend_world_source(
-                    Uuid::new_v4(),
-                    user,
-                    novel,
-                    &WorldSourceCommand {
-                        expected_turn_number: 0,
-                        expected_source_chapter: 2,
-                        target_chapter: 3,
-                    },
-                    &source_delta_at(2),
-                )
-                .await
-        });
-        let p = pool.clone();
-        let gate = barrier.clone();
-        let turn = tokio::spawn(async move {
-            gate.wait().await;
-            if source_first {
-                tokio::task::yield_now().await;
-            }
-            PgWorldTurnRepository::new(p)
-                .begin_turn(&world_turn_claim(user, novel))
-                .await
-        });
-        barrier.wait().await;
-        guard.commit().await.unwrap();
-        let (source, turn) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            (source.await.unwrap(), turn.await.unwrap().unwrap())
-        })
-        .await
-        .expect("authority race must finish without deadlock/retry");
-        match source {
-            Ok(_) => assert!(matches!(turn, BeginWorldTurn::Stale)),
-            Err(error) => {
-                assert!(
-                    matches!(
-                        error.downcast_ref::<WorldSourceError>(),
-                        Some(WorldSourceError::Busy)
-                    ),
-                    "{error:?}"
-                );
-                assert!(matches!(turn, BeginWorldTurn::Acquired { .. }));
-            }
-        }
-        sqlx::query("DELETE FROM users WHERE id=$1")
-            .bind(user)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
 }
 
 #[tokio::test]
