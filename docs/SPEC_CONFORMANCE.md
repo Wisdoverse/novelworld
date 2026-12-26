@@ -259,7 +259,7 @@ state in two places.
   E1/E3/E4 deterministic tests cover fact-first insertion,
   concurrency, restart, scope, zero-call independence from embedding
   availability/latency, terminal replay, and
-  explicit-witness skipping. Agent replay tests isolate each stored field:
+  explicit-witness skipping. Agent replay tests independently vary the stored
   layer, character, reader, novel, chapter, importance, and canonical content.
   They verify that equivalent JSON replays despite changes to stored creation
   time and embeddings. The in-memory repository proves conflict handling.
