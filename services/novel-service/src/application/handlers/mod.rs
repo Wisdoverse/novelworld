@@ -48,7 +48,7 @@ use crate::domain::services::{
 use crate::domain::services::{
     character_extractor::{
         build_chunk_extraction_prompt, build_extraction_prompt,
-        build_representative_sample_with_limit, build_scan_plan, chunk_response_schema,
+        build_representative_sample_and_source_bytes, build_scan_plan, chunk_response_schema,
         count_scan_chunks, find_first_appearance, json_object_payload, merge_extractions,
         needs_chunk_scan, source_name_offset, summary_response_schema, validate_chunk_extraction,
         validate_extraction, ChunkExtractionResult, ExtractionResult, ScanChunk,
@@ -172,8 +172,20 @@ async fn extract_character_summary(
     title: &str,
     chapters: &[Chapter],
 ) -> Result<ExtractionResult> {
+    let mut last_truncation = None;
     for sample_limit in [8_000, 4_000, 2_000] {
-        let sample_text = build_representative_sample_with_limit(chapters, sample_limit);
+        let (sample_text, source_bytes) =
+            build_representative_sample_and_source_bytes(chapters, sample_limit);
+        if let Some((previous_source_bytes, _)) = &last_truncation {
+            if source_bytes == 0 || source_bytes >= *previous_source_bytes {
+                continue;
+            }
+            warn!(
+                sample_limit,
+                reason = "character_summary_truncated",
+                "retrying smaller character summary sample"
+            );
+        }
         let prompt = build_extraction_prompt(title, &sample_text);
         match validated_json(
             llm,
@@ -187,19 +199,15 @@ async fn extract_character_summary(
         .await
         {
             Ok(result) => return Ok(result),
-            Err(error)
-                if import_error::<LlmOutputTruncated>(&error).is_some() && sample_limit > 2_000 =>
-            {
-                warn!(
-                    sample_limit,
-                    reason = "character_summary_truncated",
-                    "retrying smaller character summary sample"
-                );
+            Err(error) if import_error::<LlmOutputTruncated>(&error).is_some() => {
+                last_truncation = Some((source_bytes, error));
             }
             Err(error) => return Err(error),
         }
     }
-    unreachable!("bounded summary fallback returns or succeeds")
+    Err(last_truncation
+        .expect("the first summary dispatch returned truncation")
+        .1)
 }
 
 async fn extract_character_scan_chunk(
@@ -309,6 +317,195 @@ mod validated_json_tests {
             .unwrap_err();
         assert!(error.is::<ImportBudgetExceeded>());
         assert_eq!(llm.0.load(Ordering::Relaxed), 1);
+    }
+
+    const VALID_SUMMARY: &str =
+        r#"{"characters":[],"relationships":[],"world_summary":"world","genre":"fantasy"}"#;
+
+    struct SummaryScript {
+        replies: Mutex<VecDeque<Result<String>>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl SummaryScript {
+        fn new(replies: impl IntoIterator<Item = Result<String>>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into_iter().collect()),
+                prompts: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn assert_prompts(&self, expected: &[String]) {
+            assert!(
+                self.replies.lock().unwrap().is_empty(),
+                "script not exhausted"
+            );
+            let prompts = self.prompts.lock().unwrap();
+            assert_eq!(prompts.len(), expected.len(), "summary dispatch count");
+            for (index, (prompt, expected)) in prompts.iter().zip(expected).enumerate() {
+                assert!(
+                    prompt == expected,
+                    "wrong summary prompt at dispatch {index}"
+                );
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmPort for SummaryScript {
+        async fn chat_json(&self, _: Uuid, _: NovelLlmTask, _: &str) -> Result<String> {
+            panic!("summary dispatch must use the schema-aware port");
+        }
+
+        async fn chat_json_with_schema(
+            &self,
+            user_id: Uuid,
+            task: NovelLlmTask,
+            prompt: &str,
+            name: &str,
+            schema: &serde_json::Value,
+        ) -> Result<String> {
+            assert_eq!(user_id, Uuid::nil());
+            assert!(matches!(task, NovelLlmTask::CharacterExtraction));
+            assert_eq!(name, CHARACTER_SUMMARY_SCHEMA_VERSION);
+            assert_eq!(*schema, summary_response_schema());
+            self.prompts.lock().unwrap().push(prompt.into());
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected summary dispatch")
+        }
+    }
+
+    fn summary_truncated(dispatch: usize) -> Result<String> {
+        Err(LlmOutputTruncated(anyhow::anyhow!("output limit at dispatch {dispatch}")).into())
+    }
+
+    #[tokio::test]
+    async fn character_summary_only_dispatches_distinct_nonempty_samples() {
+        for (chars, expected_chars) in [
+            (100, &[100][..]),
+            (661, &[661]),
+            (662, &[662]),
+            (663, &[663, 662]),
+            (1_000, &[1_000, 662]),
+            (1_328, &[1_328, 662]),
+            (1_329, &[1_329, 662]),
+            (1_330, &[1_330, 1_329, 662]),
+            (1_600, &[1_600, 1_329, 662]),
+            (2_661, &[2_661, 1_329, 662]),
+            (2_662, &[2_662, 1_329, 662]),
+            (2_663, &[2_662, 1_329, 662]),
+        ] {
+            let chapters = [Chapter::new(Uuid::nil(), 7, None, "漢".repeat(chars))];
+            let llm = SummaryScript::new((1..=expected_chars.len()).map(summary_truncated));
+            let budget = ImportLlmDispatchBudget::new(4);
+            let error = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+                .await
+                .unwrap_err();
+            let truncated = import_error::<LlmOutputTruncated>(&error).unwrap();
+            assert_eq!(
+                truncated.0.to_string(),
+                format!("output limit at dispatch {}", expected_chars.len())
+            );
+            let expected = expected_chars
+                .iter()
+                .map(|&len| {
+                    build_extraction_prompt("test", &format!("Chapter 7:\n{}", "漢".repeat(len)))
+                })
+                .collect::<Vec<_>>();
+            llm.assert_prompts(&expected);
+            assert_eq!(
+                budget.remaining.load(Ordering::Relaxed),
+                4 - expected.len(),
+                "{chars} Han characters"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn character_summary_skips_headers_only_fallback() {
+        let chapters: Vec<_> = (1..=142)
+            .map(|number| Chapter::new(Uuid::nil(), number, None, "漢".into()))
+            .collect();
+        let llm = SummaryScript::new([summary_truncated(1)]);
+        let budget = ImportLlmDispatchBudget::new(3);
+        let error = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+            .await
+            .unwrap_err();
+        assert!(import_error::<LlmOutputTruncated>(&error).is_some());
+        let sample = (1..=142)
+            .map(|number| format!("Chapter {number}:\n漢"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        llm.assert_prompts(&[build_extraction_prompt("test", &sample)]);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn character_summary_skips_equal_middle_and_charges_the_final_dispatch() {
+        let chapters = [Chapter::new(Uuid::nil(), 7, None, "漢".repeat(1_000))];
+        let ordinary =
+            build_extraction_prompt("test", &format!("Chapter 7:\n{}", "漢".repeat(1_000)));
+        let smaller = build_extraction_prompt("test", &format!("Chapter 7:\n{}", "漢".repeat(662)));
+
+        let llm = SummaryScript::new([summary_truncated(1), Ok(VALID_SUMMARY.into())]);
+        let budget = ImportLlmDispatchBudget::new(2);
+        let result = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+            .await
+            .unwrap();
+        assert_eq!(result.world_summary, "world");
+        llm.assert_prompts(&[ordinary.clone(), smaller]);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 0);
+
+        let llm = SummaryScript::new([summary_truncated(1)]);
+        let budget = ImportLlmDispatchBudget::new(1);
+        let error = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+            .await
+            .unwrap_err();
+        assert!(import_error::<ImportBudgetExceeded>(&error).is_some());
+        llm.assert_prompts(&[ordinary]);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn character_summary_preserves_ordinary_and_correction_dispatch() {
+        let chapters = [
+            Chapter::new(Uuid::nil(), 1, None, "é".repeat(3_000)),
+            Chapter::new(Uuid::nil(), 2, None, "Skipped chapter".into()),
+            Chapter::new(Uuid::nil(), 3, None, "漢".repeat(1_000)),
+            Chapter::new(Uuid::nil(), 4, None, "a".repeat(3_000)),
+        ];
+        let ordinary = build_extraction_prompt(
+            "test",
+            &format!(
+                "Chapter 1:\n{}\n\nChapter 3:\n{}\n\nChapter 4:\n{}",
+                "é".repeat(1_326),
+                "漢".repeat(884),
+                "a".repeat(2_653)
+            ),
+        );
+        let invalid = "{}";
+        let validation_error = serde_json::from_str::<ExtractionResult>(invalid).unwrap_err();
+        let correction = format!("{ordinary}\n\nCORRECTION REQUIRED: the previous response failed validation: {validation_error}. Return a new JSON object that fixes this error. Do not repeat the rejected value.");
+        let llm = SummaryScript::new([Ok(invalid.into()), Ok(VALID_SUMMARY.into())]);
+        let budget = ImportLlmDispatchBudget::new(3);
+        let result = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+            .await
+            .unwrap();
+        assert_eq!(result.world_summary, "world");
+        llm.assert_prompts(&[ordinary.clone(), correction]);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 1);
+
+        let llm = SummaryScript::new([Err(anyhow::anyhow!("synthetic transport failure"))]);
+        let budget = ImportLlmDispatchBudget::new(3);
+        let error = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "synthetic transport failure");
+        llm.assert_prompts(&[ordinary]);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 2);
     }
 
     struct InvalidThenValid {
