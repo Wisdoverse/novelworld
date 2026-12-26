@@ -390,6 +390,23 @@ and latency under a synthetic load. HTTP authorization, application latency,
 production capacity, and long-term write throughput remain outside this
 measurement. [Measurement issue](https://github.com/Wisdoverse/novelworld/issues/756).
 
+## Agent summary input preparation
+
+An optimized local run compared the borrowed formatter with `b2e6795` across
+ten synthetic input shapes and 12 matched blocks per shape. Each call validated
+a committed message window and formatted its summary input. An independent
+reference matched every output digest and length.
+
+Median paired thread CPU speedups were 2.02× for ordinary English and 2.61×
+for ordinary Chinese. At the synthetic four-byte limits for both roles, the
+median paired speedup was 3.19×, with individual ratios from 0.47× to 4.68×.
+Allocation requests fell from 78 to 14 per input. Cumulative allocated bytes
+fell from 1,805,537 to 193,684 per input.
+
+The measurement covers local input preparation. PostgreSQL, provider calls,
+publication, and end-to-end latency require separate evidence.
+[Measurement issue](https://github.com/Wisdoverse/novelworld/issues/851)
+
 ## First world turn timing
 
 The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
