@@ -304,6 +304,13 @@ fail closed at Player creation, open-world entry, choice commit/replay, and
 world-turn reservation/completion. No request-path repair is claimed; affected
 legacy data requires an explicit, auditable migration.
 
+After a successful session refresh, the browser's shared HTTP client replays the
+protected request once and returns the replay's result. An ordinary resource
+`403` preserves the renewed credentials, private cache, and pending reader work.
+A replayed `401` can still invalidate the session if it used the current access
+token. The browser treats `401` and `403` from session verification at
+`/api/auth/me` as invalid session responses.
+
 For the private browser-state claims, delayed protected responses are fenced by
 their initiating bearer and, where known, principal. An older `401`, identity
 refresh, deletion, or export cannot clear or expose the newer session; export
