@@ -2520,81 +2520,59 @@ async fn seed_failed_source_import(pool: &PgPool, user_id: Uuid, novel: &Novel) 
 }
 
 #[tokio::test]
-async fn source_stage_missing_object_fails_with_reupload_guidance() {
+async fn source_stage_retry_stores_distinct_recovery_guidance() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(&db_url())
         .await
         .unwrap();
-    let user_id = insert_test_user(&pool, "source-missing").await;
-    let mut novel = Novel::create(user_id, "Missing source".into(), None);
-    novel.retain_source_file(format!("source-files/{user_id}/{}", novel.id));
-    seed_failed_source_import(&pool, user_id, &novel).await;
-
-    let storage = Arc::new(FakeSourceStorage::with_bytes(None));
-    let handler = blocking_import_handler(&pool, Some(storage));
-    handler.retry_import(user_id, novel.id).await.unwrap();
-    let state = poll_import_state(&pool, novel.id, |state| state.2 == "failed").await;
-    assert_eq!(
-        state,
+    let user_id = insert_test_user(&pool, "source-retry-guidance").await;
+    for (storage, code, guidance) in [
         (
-            "error".into(),
-            "source".into(),
-            "failed".into(),
-            Some("source_missing".into()),
-            0,
-        )
-    );
-    let parse_error: Option<String> =
-        sqlx::query_scalar("SELECT parse_error FROM novels WHERE id = $1")
-            .bind(novel.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        parse_error.as_deref(),
-        Some("The retained source file is missing; re-upload the source")
-    );
-}
-
-#[tokio::test]
-async fn source_stage_storage_failure_marks_a_retryable_error() {
-    let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
-    let user_id = insert_test_user(&pool, "source-storage-down").await;
-    let mut novel = Novel::create(user_id, "Storage down".into(), None);
-    novel.retain_source_file(format!("source-files/{user_id}/{}", novel.id));
-    seed_failed_source_import(&pool, user_id, &novel).await;
-
-    let storage = Arc::new(FakeSourceStorage::failing());
-    let handler = blocking_import_handler(&pool, Some(storage));
-    handler.retry_import(user_id, novel.id).await.unwrap();
-    let state = poll_import_state(&pool, novel.id, |state| state.2 == "failed").await;
-    assert_eq!(
-        state,
+            FakeSourceStorage::with_bytes(None),
+            "source_missing",
+            "The retained source file is missing; re-upload the source",
+        ),
         (
-            "error".into(),
-            "source".into(),
-            "failed".into(),
-            Some("source_storage_unavailable".into()),
-            0,
-        )
-    );
-    let parse_error: Option<String> =
-        sqlx::query_scalar("SELECT parse_error FROM novels WHERE id = $1")
-            .bind(novel.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        parse_error.as_deref(),
-        Some("Source storage is unavailable; retry the import")
-    );
+            FakeSourceStorage::failing(),
+            "source_storage_unavailable",
+            "Source storage is unavailable; retry the import",
+        ),
+        (
+            FakeSourceStorage::with_bytes(Some(bytes::Bytes::from_static(b"PK\x03\x04"))),
+            "source_invalid",
+            "The retained source file cannot be parsed; re-upload the source",
+        ),
+    ] {
+        let mut novel = Novel::create(user_id, code.into(), None);
+        novel.retain_source_file(format!("source-files/{user_id}/{}", novel.id));
+        seed_failed_source_import(&pool, user_id, &novel).await;
+
+        let handler = blocking_import_handler(&pool, Some(Arc::new(storage)));
+        handler.retry_import(user_id, novel.id).await.unwrap();
+        let state = poll_import_state(&pool, novel.id, |state| {
+            state.2 == "failed" && state.3.as_deref() != Some("seeded_failure")
+        })
+        .await;
+        assert_eq!(
+            state,
+            (
+                "error".into(),
+                "source".into(),
+                "failed".into(),
+                Some(code.into()),
+                0,
+            )
+        );
+        let parse_error: Option<String> =
+            sqlx::query_scalar("SELECT parse_error FROM novels WHERE id = $1")
+                .bind(novel.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(parse_error.as_deref(), Some(guidance), "{code}");
+    }
 }
 
 #[tokio::test]

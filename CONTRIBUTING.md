@@ -310,6 +310,14 @@ stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
 
+Run retained-source replay checks with a loopback S3 fixture and the disposable
+PostgreSQL database below.
+
+```bash
+cargo test --locked -p novel-service --lib adapter_preserves_source_objects_and_replay_boundaries
+cargo test --locked -p integration-tests --test repository_contracts source_stage_retry_stores_distinct_recovery_guidance
+```
+
 To run the Diagnostic budget properties, start and migrate the disposable
 PostgreSQL database shown in the integration test instructions below. Run the three test groups.
 
