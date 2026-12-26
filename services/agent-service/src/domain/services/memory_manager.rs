@@ -2322,98 +2322,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_turn_id_collision_with_another_layer_fails_closed() {
-        let candidate = committed_world_turn_memory(1);
-        let existing = Memory {
-            id: candidate.id,
-            ..memory(MemoryLayer::Mid, "已有的中期记忆")
-        };
-        let repo = Arc::new(RecordingMemoryRepo {
-            saved: Mutex::new(vec![existing]),
-        });
-        let embedding_calls = Arc::new(AtomicUsize::new(0));
-        let manager = MemoryManager {
-            memory_repo: repo.clone(),
-            chat_repo: Arc::new(CountingChatRepo { count: 0 }),
-            cache: Arc::new(NoopCache),
-            llm: Arc::new(FakeSummarizer("unused".into())),
-            embedding: Arc::new(CountingEmbedding {
-                dims: EMBEDDING_DIMS,
-                calls: embedding_calls.clone(),
-            }),
-        };
-
-        let error = save_committed_memory(&manager, &candidate)
-            .await
-            .unwrap_err();
-
-        let saved = repo.saved.lock().unwrap();
-        assert_eq!(saved[0].id, candidate.id);
-        assert_eq!(saved[0].layer, MemoryLayer::Mid);
-        assert_eq!(saved.len(), 1);
-        assert!(error.to_string().contains("conflicts"));
-        assert_eq!(embedding_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
     async fn completed_replay_requires_the_exact_permanent_scope_and_payload() {
-        let existing = committed_world_turn_memory(3);
-        let mut wrong_user = existing.clone();
-        wrong_user.user_id = Uuid::new_v4();
-        let mut wrong_novel = existing.clone();
-        wrong_novel.novel_id = Uuid::new_v4();
-        let mut wrong_chapter = existing.clone();
-        wrong_chapter.chapter_number = Some(4);
-        let changed_payload = mutate_fact(&existing, |value| value["turn_number"] = 4.into());
-
-        for candidate in [wrong_user, wrong_novel, wrong_chapter, changed_payload] {
-            let repo = Arc::new(RecordingMemoryRepo {
-                saved: Mutex::new(vec![existing.clone()]),
-            });
-            let embedding_calls = Arc::new(AtomicUsize::new(0));
-            let manager = MemoryManager {
-                memory_repo: repo,
-                chat_repo: Arc::new(CountingChatRepo { count: 0 }),
-                cache: Arc::new(NoopCache),
-                llm: Arc::new(FakeSummarizer("unused".into())),
-                embedding: Arc::new(CountingEmbedding {
-                    dims: EMBEDDING_DIMS,
-                    calls: embedding_calls.clone(),
-                }),
-            };
-
-            let error = save_committed_memory(&manager, &candidate)
-                .await
-                .unwrap_err();
-
-            assert!(error.to_string().contains("conflicts"));
-            assert_eq!(embedding_calls.load(Ordering::SeqCst), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn completed_key_replay_makes_no_embedding_call_and_no_re_save() {
         let repo = Arc::new(RecordingMemoryRepo {
             saved: Mutex::new(vec![]),
         });
         let embedding_calls = Arc::new(AtomicUsize::new(0));
-        let manager = MemoryManager {
-            memory_repo: repo.clone(),
-            chat_repo: Arc::new(CountingChatRepo { count: 0 }),
-            cache: Arc::new(NoopCache),
-            llm: Arc::new(FakeSummarizer("压缩后的摘要".into())),
-            embedding: Arc::new(CountingEmbedding {
-                dims: 1536,
+        let manager = manager(
+            repo.clone(),
+            Arc::new(CountingEmbedding {
+                dims: EMBEDDING_DIMS,
                 calls: embedding_calls.clone(),
             }),
+        );
+        let assert_unchanged = |expected: &Memory, case: &str| {
+            let saved = repo.saved.lock().unwrap();
+            assert_eq!(saved.len(), 1, "{case}");
+            assert_eq!(
+                serde_json::to_value(&saved[0]).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "{case}"
+            );
+            assert_eq!(
+                saved[0].persona_source_chapter_high_water,
+                expected.persona_source_chapter_high_water,
+                "{case}"
+            );
         };
-        let memory = committed_world_turn_memory(5);
-        // First write durably inserts the authoritative fact.
-        save_committed_memory(&manager, &memory).await.unwrap();
-        // Replay loses the atomic insert reservation and validates that row.
-        save_committed_memory(&manager, &memory).await.unwrap();
+        let candidate = committed_world_turn_memory(3);
+        save_committed_memory(&manager, &candidate).await.unwrap();
+        let existing = repo.saved.lock().unwrap()[0].clone();
+        save_committed_memory(&manager, &candidate).await.unwrap();
+        assert_unchanged(&existing, "exact replay");
+
+        let mut retry = candidate;
+        let payload: serde_json::Value = serde_json::from_str(&retry.content).unwrap();
+        retry.content = serde_json::to_string_pretty(&payload).unwrap();
+        assert_ne!(retry.content, existing.content);
+        let existing_with_metadata = Memory {
+            created_at: existing.created_at - Duration::from_secs(60),
+            embedding: Some(vec![0.1; EMBEDDING_DIMS]),
+            ..existing.clone()
+        };
+        *repo.saved.lock().unwrap() = vec![existing_with_metadata.clone()];
+        save_committed_memory(&manager, &retry).await.unwrap();
+        assert_unchanged(&existing_with_metadata, "equivalent JSON replay");
+
+        let conflicts: [(&str, fn(&mut Memory)); 7] = [
+            ("layer", |row| row.layer = MemoryLayer::Mid),
+            ("character", |row| row.character_id = Uuid::new_v4()),
+            ("reader", |row| row.user_id = Uuid::new_v4()),
+            ("novel", |row| row.novel_id = Uuid::new_v4()),
+            ("chapter", |row| row.chapter_number = Some(4)),
+            ("importance", |row| row.importance = 8),
+            ("content", |row| row.content = "已有的中期记忆".into()),
+        ];
+        for (field, mutate) in conflicts {
+            let mut stored = existing.clone();
+            mutate(&mut stored);
+            *repo.saved.lock().unwrap() = vec![stored.clone()];
+            let error = save_committed_memory(&manager, &retry)
+                .await
+                .expect_err(field);
+            assert!(
+                matches!(error, PermanentMemorySaveError::Internal(_)),
+                "wrong error for {field}: {error}"
+            );
+            assert_unchanged(&stored, field);
+        }
         assert_eq!(embedding_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(repo.saved.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
