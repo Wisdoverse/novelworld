@@ -548,6 +548,13 @@ It does not prove that a feature has the correct semantic owner, that runtime
 loading succeeds, or that user-visible behavior is correct; type, unit, build,
 and applicable browser gates remain required.
 
+The App route tests cover the signed-out home start action, `/register`, and
+`/login` in English and Simplified Chinese. Preload the real pages during
+suite setup. Wait for the setup query, its scheduled notification, and the
+real page imports in `act` before you check the accessible headings. Click
+the home start button to exercise navigation. These checks cover route
+selection and initial mode in jsdom.
+
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
 changes. Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:
