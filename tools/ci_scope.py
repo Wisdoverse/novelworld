@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 
 
-SCOPES = ("backend", "frontend", "desktop", "integration", "runtime", "launchers")
+SCOPES = ("backend", "frontend", "desktop", "integration", "runtime", "launchers", "lean")
 
 
 def select_scopes(paths):
@@ -27,6 +27,8 @@ def select_scopes(paths):
             selected.update(("backend", "integration", "desktop", "runtime"))
         elif path.startswith(("gateway/", "services/", "crates/", "tests/integration/")):
             selected.update(("backend", "integration", "runtime"))
+        elif path.startswith("tools/lean/") or path == ".agents/skills/novelworld-invariants/SKILL.md":
+            selected.add("lean")
         elif path.startswith("tools/model-check/"):
             selected.add("backend")
         elif path.startswith("tools/desktop/"):
