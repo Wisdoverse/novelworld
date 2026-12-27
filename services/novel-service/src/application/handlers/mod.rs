@@ -12,7 +12,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tracing::{error, info, warn, Instrument};
 use uuid::Uuid;
 
@@ -1448,108 +1448,171 @@ mod import_failure_guidance_tests {
     use super::*;
 
     #[test]
-    fn reports_only_typed_failure_steps_and_never_publishes_internal_details() {
-        let unknown = anyhow::anyhow!("private provider or database detail");
-        let (code, message) = import_failure_guidance(&unknown);
-        assert_eq!(code, "processing_failed");
-        assert!(!message.contains("private"));
+    fn typed_failures_publish_safe_reader_guidance_across_attempts() {
+        const PRIVATE: &str = "private provider detail";
+        const EXHAUSTED: &str = "Import provider budget exhausted; re-upload the source";
+        const VALIDATION_RETRY: &str =
+            "AI story model response could not be validated; retry the import";
+        const VALIDATION_EXHAUSTED: &str =
+            "AI story model response could not be validated; re-upload the source";
 
-        let source: anyhow::Error = ImportSourceInvalid(anyhow::anyhow!("private source")).into();
-        assert_eq!(import_failure_guidance(&source).0, "source_invalid");
-
-        let canon: anyhow::Error = ImportAnalysisFailed::StoryModel(
-            CanonValidationFailed(anyhow::anyhow!("private model output")).into(),
-        )
-        .into();
-        let (code, message) = import_failure_guidance(&canon);
-        assert_eq!(code, "canon_validation_failed");
-        assert_eq!(
-            crate::domain::entities::novel::public_parse_error(Some(message)),
-            Some(message)
-        );
-
-        let budget: anyhow::Error = ImportAnalysisFailed::StoryModel(
-            CanonProviderFailed(ImportBudgetExceeded.into()).into(),
-        )
-        .into();
-        assert_eq!(
-            import_failure_guidance(&budget).0,
-            "processing_budget_exceeded"
-        );
-
-        let truncated: anyhow::Error = ImportAnalysisFailed::Character(
-            LlmOutputTruncated(anyhow::anyhow!("private model response")).into(),
-        )
-        .into();
-        let (code, message) = import_failure_guidance(&truncated);
-        assert_eq!(code, "model_output_truncated");
-        assert_eq!(
-            crate::domain::entities::novel::public_parse_error(Some(message)),
-            Some(message)
-        );
-    }
-
-    #[test]
-    fn exhausted_claim_keeps_canon_cause_and_gives_a_possible_action() {
-        let canon: anyhow::Error =
-            CanonValidationFailed(anyhow::anyhow!("private model output")).into();
-        let (code, message) = import_failure_guidance_for_attempt(&canon, MAX_IMPORT_ATTEMPTS);
-        assert_eq!(code, "canon_validation_failed");
-        assert_eq!(
-            message,
-            "AI story model response could not be validated; re-upload the source"
-        );
-        assert_eq!(
-            crate::domain::entities::novel::public_parse_error(Some(message)),
-            Some(message)
-        );
-        assert_eq!(
-            import_failure_guidance_for_attempt(&canon, MAX_IMPORT_ATTEMPTS - 1).1,
-            "AI story model response could not be validated; retry the import"
-        );
-
-        let unknown = anyhow::anyhow!("private provider response");
-        assert_eq!(
-            import_failure_guidance_for_attempt(&unknown, MAX_IMPORT_ATTEMPTS).1,
-            IMPORT_BUDGET_EXHAUSTED_MESSAGE
-        );
-    }
-
-    #[test]
-    fn provider_rejection_keeps_safe_status_guidance_through_import_error_chain() {
-        for (kind, expected_code) in [
+        let cases = [
             (
-                LlmProviderFailureKind::RequestRejected,
-                "provider_request_rejected",
+                anyhow::Error::from(ImportSourceMissing),
+                "source_missing",
+                "The retained source file is missing; re-upload the source",
+                None,
             ),
             (
-                LlmProviderFailureKind::BalanceUnavailable,
-                "provider_balance_unavailable",
+                SourceFileStorageUnavailable(anyhow::anyhow!(PRIVATE)).into(),
+                "source_storage_unavailable",
+                "Source storage is unavailable; retry the import",
+                Some(EXHAUSTED),
             ),
-        ] {
-            let error: anyhow::Error = ImportAnalysisFailed::Character(
-                LlmProviderFailure {
-                    kind,
-                    source: anyhow::anyhow!("private provider response and credential"),
-                }
+            (
+                ImportChaptersUnusable.into(),
+                "source_unavailable",
+                "No parsed chapters are available; re-upload the source",
+                None,
+            ),
+            (
+                ImportSourceInvalid(anyhow::anyhow!(PRIVATE)).into(),
+                "source_invalid",
+                "The retained source file cannot be parsed; re-upload the source",
+                None,
+            ),
+            (
+                ImportAnalysisFailed::StoryModel(
+                    CanonProviderFailed(ImportBudgetExceeded.into()).into(),
+                )
                 .into(),
-            )
-            .into();
-            let (code, message) = import_failure_guidance(&error);
-            assert_eq!(code, expected_code);
-            assert_eq!(
-                crate::domain::entities::novel::public_parse_error(Some(message)),
-                Some(message)
-            );
-            assert!(!message.contains("private"));
-            let (terminal_code, terminal_message) =
-                import_failure_guidance_for_attempt(&error, MAX_IMPORT_ATTEMPTS);
-            assert_eq!(terminal_code, expected_code);
-            assert!(terminal_message.contains("re-upload the source"));
-            assert_eq!(
-                crate::domain::entities::novel::public_parse_error(Some(terminal_message)),
-                Some(terminal_message)
-            );
+                "processing_budget_exceeded",
+                "Import exceeded the processing budget; re-upload a shorter source",
+                None,
+            ),
+            (
+                ImportAnalysisFailed::Character(
+                    LlmOutputTruncated(anyhow::anyhow!(PRIVATE)).into(),
+                )
+                .into(),
+                "model_output_truncated",
+                "AI response reached its output limit; import a shorter source",
+                None,
+            ),
+            (
+                ImportAnalysisFailed::Character(
+                    LlmProviderFailure {
+                        kind: LlmProviderFailureKind::BalanceUnavailable,
+                        source: anyhow::anyhow!(PRIVATE),
+                    }
+                    .into(),
+                )
+                .into(),
+                "provider_balance_unavailable",
+                "AI provider balance is unavailable; contact the site administrator before retrying",
+                Some("AI provider balance is unavailable; contact the site administrator, then re-upload the source"),
+            ),
+            (
+                ImportAnalysisFailed::Character(
+                    LlmProviderFailure {
+                        kind: LlmProviderFailureKind::RequestRejected,
+                        source: anyhow::anyhow!(PRIVATE),
+                    }
+                    .into(),
+                )
+                .into(),
+                "provider_request_rejected",
+                "AI provider rejected the request; contact the site administrator before retrying",
+                Some("AI provider rejected the request; contact the site administrator, then re-upload the source"),
+            ),
+            (
+                ImportAnalysisFailed::StoryModel(CanonProviderFailed(anyhow::anyhow!(PRIVATE)).into())
+                    .into(),
+                "canon_provider_failed",
+                "AI request for story model analysis failed; retry the import",
+                Some(EXHAUSTED),
+            ),
+            (
+                CanonValidationFailed(anyhow::anyhow!(PRIVATE)).into(),
+                "canon_validation_failed",
+                VALIDATION_RETRY,
+                Some(VALIDATION_EXHAUSTED),
+            ),
+            (
+                ImportAnalysisFailed::StoryModel(
+                    CanonValidationFailed(anyhow::anyhow!(PRIVATE)).into(),
+                )
+                .into(),
+                "canon_validation_failed",
+                VALIDATION_RETRY,
+                Some(VALIDATION_EXHAUSTED),
+            ),
+            (
+                ImportAnalysisFailed::StoryModel(
+                    CanonCheckpointFailed(anyhow::anyhow!(PRIVATE)).into(),
+                )
+                .into(),
+                "canon_checkpoint_failed",
+                "Story model checkpoint could not be saved; retry the import",
+                Some(EXHAUSTED),
+            ),
+            (
+                ImportAnalysisFailed::ChapterBoundary(anyhow::anyhow!(PRIVATE)).into(),
+                "chapter_analysis_failed",
+                "Chapter boundary analysis did not finish; retry the import",
+                Some(EXHAUSTED),
+            ),
+            (
+                ImportAnalysisFailed::Character(anyhow::anyhow!(PRIVATE)).into(),
+                "character_analysis_failed",
+                "Character analysis did not finish; retry the import",
+                Some(EXHAUSTED),
+            ),
+            (
+                ImportAnalysisFailed::StoryModel(anyhow::anyhow!(PRIVATE)).into(),
+                "canon_analysis_failed",
+                "Story model analysis did not finish; retry the import",
+                Some(EXHAUSTED),
+            ),
+            (
+                anyhow::anyhow!(PRIVATE),
+                "processing_failed",
+                "Import processing failed; retry the import",
+                Some(EXHAUSTED),
+            ),
+        ];
+
+        for (error, code, initial, exhausted) in cases {
+            let exhausted = exhausted.unwrap_or(initial);
+            let mut error = error;
+            for context in [None, Some("private import context")] {
+                if let Some(context) = context {
+                    error = error.context(context);
+                }
+                // Provider policy allows three attempts, including the first claim.
+                for (attempt, expected) in
+                    [(1, initial), (2, initial), (3, exhausted), (4, exhausted)]
+                {
+                    let actual = import_failure_guidance_for_attempt(&error, attempt);
+                    assert_eq!(
+                        actual,
+                        (code, expected),
+                        "attempt {attempt}, context {context:?}"
+                    );
+                    let mut novel = Novel::create(Uuid::nil(), "Source".into(), None);
+                    novel.mark_error(actual.1.into());
+                    let value = serde_json::to_value(novel).unwrap();
+                    assert_eq!(value["parse_error"], expected, "{code}, attempt {attempt}");
+                    assert!(
+                        !value.to_string().contains(PRIVATE),
+                        "{code}, attempt {attempt}"
+                    );
+                    assert!(
+                        !value.to_string().contains("private import context"),
+                        "{code}, attempt {attempt}"
+                    );
+                }
+            }
         }
     }
 }
@@ -1598,9 +1661,8 @@ const MAX_IMPORT_APPLICATION_DISPATCHES: usize = 640;
 const MAX_IMPORT_LLM_DISPATCHES: usize = MAX_IMPORT_APPLICATION_DISPATCHES - MAX_AVATARS_PER_NOVEL;
 // A dense 24 KiB scan can shrink below 2 KiB before a typed failure.
 const MAX_CHARACTER_SCAN_SPLIT_DEPTH: usize = 4;
-const IMPORT_LEASE_HEARTBEAT: Duration = Duration::from_secs(30);
+const LEASE_HEARTBEAT: Duration = Duration::from_secs(30);
 const IMPORT_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
-const GAME_RULE_LEASE_HEARTBEAT: Duration = Duration::from_secs(30);
 
 fn shared_avatar_admission() -> Arc<Semaphore> {
     static ADMISSION: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -1664,145 +1726,72 @@ impl ImportLlmDispatchBudget {
 #[error("Novel import lease was lost")]
 struct ImportLeaseLost;
 
-struct ImportLease {
-    stop: Option<oneshot::Sender<()>>,
+struct LeaseGuard {
     lost: watch::Receiver<bool>,
 }
 
-impl ImportLease {
-    fn start(repo: Arc<dyn NovelRepository>, novel_id: Uuid, attempt: i64) -> Self {
-        let (stop, mut stopped) = oneshot::channel();
+impl LeaseGuard {
+    fn start<F: Future<Output = ()> + Send + 'static>(
+        task: impl FnOnce(watch::Sender<bool>) -> F,
+    ) -> Self {
         let (lost, receiver) = watch::channel(false);
-        let current_span = tracing::Span::current();
-        tokio::spawn(
-            async move {
-                let mut heartbeat = tokio::time::interval(IMPORT_LEASE_HEARTBEAT);
-            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            heartbeat.tick().await;
-            loop {
-                tokio::select! {
-                    _ = &mut stopped => return,
-                    _ = heartbeat.tick() => {
-                        match repo.renew_import(novel_id, attempt).await {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                tracing::warn!(%novel_id, attempt, "novel import lease was fenced");
-                                let _ = lost.send(true);
-                                return;
-                            }
-                            Err(error) => {
-                                tracing::error!(%novel_id, attempt, error = ?error, "novel import lease renewal failed");
-                                let _ = lost.send(true);
-                                return;
-                            }
-                        }
+        tokio::spawn(task(lost).in_current_span());
+        Self { lost: receiver }
+    }
+
+    async fn heartbeat(lost: watch::Sender<bool>, renew: impl AsyncFn() -> bool) {
+        let mut heartbeat = tokio::time::interval(LEASE_HEARTBEAT);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+        // A renewal inside the tick handler runs to completion after the guard drops.
+        while tokio::select! {
+            _ = lost.closed() => return,
+            _ = heartbeat.tick() => renew().await,
+        } {}
+        let _ = lost.send(true);
+    }
+
+    fn import(repo: Arc<dyn NovelRepository>, novel_id: Uuid, attempt: i64) -> Self {
+        Self::start(|lost| {
+            Self::heartbeat(lost, async move || {
+                match repo.renew_import(novel_id, attempt).await {
+                    Ok(true) => return true,
+                    Ok(false) => {
+                        warn!(%novel_id, attempt, "novel import lease was fenced")
+                    }
+                    Err(error) => {
+                        error!(%novel_id, attempt, error = ?error, "novel import lease renewal failed")
                     }
                 }
-            }
-            }
-            .instrument(current_span),
-        );
-        Self {
-            stop: Some(stop),
-            lost: receiver,
-        }
+                false
+            })
+        })
     }
 
-    async fn run<T>(&mut self, operation: impl Future<Output = T>) -> Option<T> {
-        if *self.lost.borrow() {
-            return None;
-        }
-        tokio::select! {
-            biased;
-            result = operation => Some(result),
-            _ = self.wait_until_lost() => None,
-        }
-    }
-
-    async fn wait_until_lost(&mut self) {
-        while !*self.lost.borrow() && self.lost.changed().await.is_ok() {}
-    }
-
-    fn stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-    }
-}
-
-impl Drop for ImportLease {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-struct GameRuleLease {
-    stop: Option<oneshot::Sender<()>>,
-    lost: watch::Receiver<bool>,
-}
-
-impl GameRuleLease {
-    fn start(
+    fn game_rules(
         repo: Arc<dyn CanonStoryModelRepository>,
         novel_id: Uuid,
-        canon_model_version: i32,
+        model_version: i32,
         prompt_version: String,
         attempt: i64,
     ) -> Self {
-        let (stop, mut stopped) = oneshot::channel();
-        let (lost, receiver) = watch::channel(false);
-        let current_span = tracing::Span::current();
-        tokio::spawn(
-            async move {
-                let mut heartbeat = tokio::time::interval(GAME_RULE_LEASE_HEARTBEAT);
-                heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                heartbeat.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = &mut stopped => return,
-                        _ = heartbeat.tick() => {
-                            match repo
-                                .renew_game_rule_generation(
-                                    novel_id,
-                                    canon_model_version,
-                                    &prompt_version,
-                                    attempt,
-                                )
-                                .await
-                            {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    tracing::warn!(
-                                        %novel_id,
-                                        canon_model_version,
-                                        attempt,
-                                        "game rule generation lease was fenced"
-                                    );
-                                    let _ = lost.send(true);
-                                    return;
-                                }
-                                Err(error) => {
-                                    tracing::error!(
-                                        %novel_id,
-                                        canon_model_version,
-                                        attempt,
-                                        error = ?error,
-                                        "game rule generation lease renewal failed"
-                                    );
-                                    let _ = lost.send(true);
-                                    return;
-                                }
-                            }
-                        }
+        Self::start(|lost| {
+            Self::heartbeat(lost, async move || {
+                match repo
+                    .renew_game_rule_generation(novel_id, model_version, &prompt_version, attempt)
+                    .await
+                {
+                    Ok(true) => return true,
+                    Ok(false) => {
+                        warn!(%novel_id, canon_model_version = model_version, attempt, "game rule generation lease was fenced")
+                    }
+                    Err(error) => {
+                        error!(%novel_id, canon_model_version = model_version, attempt, error = ?error, "game rule generation lease renewal failed")
                     }
                 }
-            }
-            .instrument(current_span),
-        );
-        Self {
-            stop: Some(stop),
-            lost: receiver,
-        }
+                false
+            })
+        })
     }
 
     async fn run<T>(&mut self, operation: impl Future<Output = T>) -> Option<T> {
@@ -1818,18 +1807,6 @@ impl GameRuleLease {
 
     async fn wait_until_lost(&mut self) {
         while !*self.lost.borrow() && self.lost.changed().await.is_ok() {}
-    }
-
-    fn stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-    }
-}
-
-impl Drop for GameRuleLease {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -2118,7 +2095,7 @@ impl NovelCommandHandler {
         } else {
             game_rule_generator::source_chapters(model)
         };
-        let mut lease = GameRuleLease::start(
+        let mut lease = LeaseGuard::game_rules(
             self.canon_repo.clone(),
             novel.id,
             model.model_version,
@@ -2155,7 +2132,7 @@ impl NovelCommandHandler {
             .await
             .ok_or_else(|| anyhow::anyhow!("game rule generation lease was lost"))??;
         anyhow::ensure!(completed, "game rule generation completion was fenced");
-        lease.stop();
+        drop(lease);
         Ok(template)
     }
 
@@ -2368,7 +2345,7 @@ impl NovelCommandHandler {
     }
 
     async fn run_claimed_import(&self, claim: ImportClaim, admission: ImportAdmission) {
-        let mut lease = ImportLease::start(self.novel_repo.clone(), claim.novel_id, claim.attempt);
+        let mut lease = LeaseGuard::import(self.novel_repo.clone(), claim.novel_id, claim.attempt);
         match lease.run(self.process_import(&claim)).await {
             None => tracing::warn!(
                 novel_id = %claim.novel_id,
@@ -2383,7 +2360,7 @@ impl NovelCommandHandler {
                 );
             }
             Some(Err(error)) => {
-                lease.stop();
+                drop(lease);
                 let (code, public_error) =
                     import_failure_guidance_for_attempt(&error, claim.attempt);
                 error!(
@@ -2406,7 +2383,7 @@ impl NovelCommandHandler {
                 }
             }
             Some(Ok(characters)) => {
-                lease.stop();
+                drop(lease);
                 // Core import completion is durable. Cosmetic work no longer
                 // holds import admission, but it has its own service-wide cap.
                 drop(admission);
@@ -4783,19 +4760,28 @@ mod reading_progress_handler_tests {
     use std::collections::{BTreeMap, VecDeque};
 
     #[derive(Clone, Default)]
-    struct CallLog(Arc<Mutex<Vec<String>>>);
+    struct CallLog {
+        entries: Arc<Mutex<Vec<String>>>,
+        renewals: Arc<Mutex<VecDeque<Result<bool>>>>,
+    }
 
     impl CallLog {
         fn push(&self, call: impl Into<String>) {
-            self.0.lock().unwrap().push(call.into());
+            self.entries.lock().unwrap().push(call.into());
         }
 
         fn clear(&self) {
-            self.0.lock().unwrap().clear();
+            self.entries.lock().unwrap().clear();
+        }
+
+        fn renew(&self, call: String) -> Result<bool> {
+            self.push(call);
+            let mut renewals = self.renewals.lock().unwrap();
+            renewals.pop_front().expect("scripted renewal")
         }
 
         fn assert_eq(&self, expected: &[&str]) {
-            let calls = self.0.lock().unwrap();
+            let calls = self.entries.lock().unwrap();
             assert_eq!(
                 calls.iter().map(String::as_str).collect::<Vec<_>>(),
                 expected
@@ -4851,8 +4837,8 @@ mod reading_progress_handler_tests {
             }])
         }
 
-        async fn renew_import(&self, _novel_id: Uuid, _attempt: i64) -> Result<bool> {
-            unreachable!("unused test repository method")
+        async fn renew_import(&self, novel_id: Uuid, attempt: i64) -> Result<bool> {
+            self.calls.renew(format!("{novel_id}:{attempt}"))
         }
 
         async fn replace_import_chapters(
@@ -5155,12 +5141,13 @@ mod reading_progress_handler_tests {
         }
         async fn renew_game_rule_generation(
             &self,
-            _: Uuid,
-            _: i32,
-            _: &str,
-            _: i64,
+            novel_id: Uuid,
+            model: i32,
+            prompt: &str,
+            attempt: i64,
         ) -> Result<bool> {
-            unreachable!("unused test repository method")
+            self.calls
+                .renew(format!("{novel_id}:{model}:{prompt}:{attempt}"))
         }
         async fn complete_game_rule_generation(
             &self,
@@ -5632,90 +5619,119 @@ mod reading_progress_handler_tests {
     }
 
     #[tokio::test]
-    async fn relationships_require_exact_full_progress_and_recheck_after_io() {
-        let novel_id = Uuid::new_v4();
-        let from = persona_character(novel_id);
-        let mut to = Character::new(novel_id, "顾远".into(), CharacterRole::Supporting);
-        to.first_appearance_chapter = Some(2);
-        let relationship = CharacterRelationshipRecord {
-            id: Uuid::new_v4(),
-            novel_id,
-            from_character_id: from.id,
-            to_character_id: to.id,
-            relationship_type: "同盟".into(),
-            description: Some("第二章才建立的关系。".into()),
-            strength: 80,
-        };
-        let full_user = Uuid::new_v4();
-        let partial_user = Uuid::new_v4();
-        let rewinding_user = Uuid::new_v4();
-        let full = progress(full_user, novel_id, 2, None);
-        let partial = progress(partial_user, novel_id, 1, None);
-        let before_rewind = progress(rewinding_user, novel_id, 2, None);
-        let after_rewind = progress(rewinding_user, novel_id, 1, None);
-        let (handler, calls, character_repo, _, _) = handler(
-            ready_novel(novel_id, 2),
-            &[full_user, partial_user, rewinding_user],
-            vec![from, to],
-            vec![
-                Chapter::new(novel_id, 1, None, "第一章。".into()),
-                Chapter::new(novel_id, 2, None, "第二章。".into()),
-            ],
-            vec![full, partial, before_rewind, after_rewind],
-        );
-        character_repo
-            .relationships
-            .lock()
-            .unwrap()
-            .push(relationship.clone());
+    async fn legacy_relationship_progress_matrix() {
+        let one = &[(1, true)][..];
+        let two = &[(1, false), (2, true)][..];
+        let three = &[(1, false), (2, false), (3, true)][..];
+        let readers = [Uuid::new_v4(), Uuid::new_v4()];
+        let mut cases = 0;
+        for (status, ready, checkpoints) in [
+            (NovelStatus::Pending, false, &[][..]),
+            (NovelStatus::Pending, false, two),
+            (NovelStatus::Parsing, false, two),
+            (NovelStatus::Error, false, two),
+            (NovelStatus::Ready, true, one),
+            (NovelStatus::Ready, true, two),
+            (NovelStatus::Ready, true, three),
+        ] {
+            let novel_id = Uuid::new_v4();
+            let total = checkpoints.len() as i32;
+            let mut novel = Novel::create(Uuid::new_v4(), "故事".into(), None);
+            novel.id = novel_id;
+            novel.status = status;
+            novel.total_chapters = total;
+            let from = persona_character(novel_id);
+            let mut to = Character::new(novel_id, "顾远".into(), CharacterRole::Supporting);
+            to.first_appearance_chapter = Some(total);
+            let (kind, description) = match (ready, total) {
+                (false, _) => ("秘密", "不可见"),
+                (true, 2) => ("同盟", "第二章才建立的关系。"),
+                (true, _) => ("同盟", "最后一章才建立的关系。"),
+            };
+            let relationship = CharacterRelationshipRecord {
+                id: Uuid::new_v4(),
+                novel_id,
+                from_character_id: from.id,
+                to_character_id: to.id,
+                relationship_type: kind.into(),
+                description: Some(description.into()),
+                strength: 80,
+            };
+            let chapters = checkpoints
+                .iter()
+                .zip(["第一章。", "第二章。", "第三章。"])
+                .map(|(&(chapter, _), body)| Chapter::new(novel_id, chapter, None, body.into()))
+                .collect();
+            let (handler, calls, character_repo, progress_repo, _) =
+                handler(novel, &readers, vec![from, to], chapters, vec![]);
+            *character_repo.relationships.lock().unwrap() = vec![relationship.clone()];
+            if checkpoints.is_empty() {
+                let result = handler
+                    .list_available_relationships(readers[0], novel_id)
+                    .await;
+                calls.assert_eq(&["novel"]);
+                assert!(result.unwrap().is_empty());
+                cases += 1;
+                continue;
+            }
 
-        assert!(handler
-            .list_available_relationships(partial_user, novel_id)
-            .await
-            .unwrap()
-            .is_empty());
-        calls.assert_eq(&["novel", "progress:1", "chapter:1"]);
-
-        calls.clear();
-        let full_relationships = handler
-            .list_available_relationships(full_user, novel_id)
-            .await
-            .unwrap();
-        assert_eq!(full_relationships.len(), 1);
-        assert_eq!(full_relationships[0].id, relationship.id);
-        assert_eq!(full_relationships[0].description, relationship.description);
-        calls.assert_eq(&[
-            "novel",
-            "progress:2",
-            "chapter:2",
-            "relationships",
-            "progress:2",
-        ]);
-
-        calls.clear();
-        assert!(matches!(
-            handler
-                .list_available_relationships(rewinding_user, novel_id)
-                .await,
-            Err(ReadingProgressError::Internal(_))
-        ));
-        calls.assert_eq(&[
-            "novel",
-            "progress:2",
-            "chapter:2",
-            "relationships",
-            "progress:1",
-        ]);
-
-        *character_repo.relationship_error.lock().unwrap() = true;
-        calls.clear();
-        assert!(matches!(
-            handler
-                .list_available_relationships(full_user, novel_id)
-                .await,
-            Err(ReadingProgressError::Internal(_))
-        ));
-        calls.assert_eq(&["novel", "progress:2", "chapter:2", "relationships"]);
+            for &(initial, at_end) in checkpoints {
+                let initial_read = format!("progress:{initial}");
+                let chapter_read = format!("chapter:{initial}");
+                let other_chapter = if at_end { 1 } else { total };
+                for &(final_chapter, still_complete) in checkpoints {
+                    let final_read = format!("progress:{final_chapter}");
+                    for graph_fails in [false, true] {
+                        *character_repo.relationship_error.lock().unwrap() = graph_fails;
+                        let full_order = [
+                            "novel",
+                            &initial_read,
+                            &chapter_read,
+                            "relationships",
+                            &final_read,
+                        ];
+                        let (call_count, expected_len) =
+                            match (ready, at_end, graph_fails, still_complete) {
+                                (false, ..) => (1, Some(0)),
+                                (true, false, ..) => (3, Some(0)),
+                                (true, true, true, _) => (4, None),
+                                (true, true, false, false) => (5, None),
+                                (true, true, false, true) => (5, Some(1)),
+                            };
+                        for (reader, other) in [(readers[0], readers[1]), (readers[1], readers[0])]
+                        {
+                            progress_repo.set_script(
+                                other,
+                                vec![progress(other, novel_id, other_chapter, None)],
+                            );
+                            let mut last = progress(reader, novel_id, initial, None);
+                            let first = last.clone();
+                            last.current_chapter = final_chapter;
+                            progress_repo.set_script(reader, vec![first, last]);
+                            calls.clear();
+                            let result =
+                                handler.list_available_relationships(reader, novel_id).await;
+                            calls.assert_eq(&full_order[..call_count]);
+                            match (result, expected_len) {
+                                (Ok(records), Some(len)) => {
+                                    assert_eq!(records.len(), len);
+                                    if let [record] = records.as_slice() {
+                                        assert_eq!(record.id, relationship.id);
+                                        assert_eq!(record.description, relationship.description);
+                                    }
+                                }
+                                (Err(ReadingProgressError::Internal(_)), None) => {}
+                                (actual, expected) => {
+                                    panic!("expected graph size {expected:?}, got {actual:?}")
+                                }
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 105);
     }
 
     #[tokio::test]
@@ -5953,36 +5969,6 @@ mod reading_progress_handler_tests {
             Err(ReadingProgressError::NotFound)
         ));
         calls.assert_eq(&["novel", "progress:2", "chapter:2", "canon:1"]);
-    }
-
-    #[tokio::test]
-    async fn non_ready_novel_never_reads_or_exposes_relationships() {
-        let novel_id = Uuid::new_v4();
-        let user_id = Uuid::new_v4();
-        let mut novel = Novel::create(Uuid::new_v4(), "故事".into(), None);
-        novel.id = novel_id;
-        let (handler, calls, character_repo, _, _) =
-            handler(novel, &[user_id], Vec::new(), Vec::new(), Vec::new());
-        character_repo
-            .relationships
-            .lock()
-            .unwrap()
-            .push(CharacterRelationshipRecord {
-                id: Uuid::new_v4(),
-                novel_id,
-                from_character_id: Uuid::new_v4(),
-                to_character_id: Uuid::new_v4(),
-                relationship_type: "秘密".into(),
-                description: Some("不可见".into()),
-                strength: 100,
-            });
-
-        assert!(handler
-            .list_available_relationships(user_id, novel_id)
-            .await
-            .unwrap()
-            .is_empty());
-        calls.assert_eq(&["novel"]);
     }
 
     #[tokio::test]
@@ -6381,7 +6367,7 @@ mod reading_progress_handler_tests {
 
         fn count(calls: &CallLog, call: &str) -> usize {
             calls
-                .0
+                .entries
                 .lock()
                 .unwrap()
                 .iter()
@@ -6553,6 +6539,81 @@ mod reading_progress_handler_tests {
 
             assert!(error.downcast_ref::<ImportCapacityUnavailable>().is_some());
             calls.assert_eq(&["novel", "chapters"]);
+        }
+
+        fn lease_pair(
+            replies: [impl IntoIterator<Item = Result<bool>>; 2],
+        ) -> (LeaseGuard, LeaseGuard, [CallLog; 2], Uuid) {
+            let novel = pending_novel();
+            let id = novel.id;
+            let [(imports, import_calls), (rules, rule_calls)] = replies.map(|renewals| {
+                let (handler, calls) = command_handler(novel.clone(), Vec::new());
+                calls.renewals.lock().unwrap().extend(renewals);
+                (handler, calls)
+            });
+            let repo = rules.canon_repo.clone();
+            (
+                LeaseGuard::import(imports.novel_repo.clone(), id, 7),
+                LeaseGuard::game_rules(repo, id, 3, BASIC_GAME_RULE_PROMPT_VERSION.into(), 9),
+                [import_calls, rule_calls],
+                id,
+            )
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn novel_lease_cadence_arguments_and_drop() {
+            let replies = || std::iter::repeat_with(|| Ok(true)).take(5);
+            let (import, rules, calls, id) = lease_pair([replies(), replies()]);
+            let arguments = [format!("{id}:7"), format!("{id}:3:novel-game-rules-v2:9")];
+            let assert_calls = |renewals| {
+                for (calls, arguments) in calls.iter().zip(&arguments) {
+                    calls.assert_eq(&vec![arguments.as_str(); renewals]);
+                }
+            };
+            for (millis, renewals) in [(29_999, 0), (2, 1), (29_998, 1), (2, 2)] {
+                tokio::time::sleep(Duration::from_millis(millis)).await;
+                assert_calls(renewals);
+            }
+            tokio::time::advance(Duration::from_secs(91)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_calls(3);
+            drop((import, rules));
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_calls(3);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn novel_lease_denial_and_error_interrupt_and_fence() {
+            use std::{cell::Cell, future::poll_fn, pin::pin, task::Poll};
+
+            for (denied, ready) in [(false, None), (true, None), (false, Some(()))] {
+                let rejected = || Err(anyhow::anyhow!("renewal failed"));
+                let (import_reply, rule_reply) = if denied {
+                    (Ok(false), rejected())
+                } else {
+                    (rejected(), Ok(false))
+                };
+                let (mut import, mut rules, _, _) = lease_pair([[import_reply], [rule_reply]]);
+                let released = Cell::new(None);
+                let operation = || poll_fn(|_| released.get().map_or(Poll::Pending, Poll::Ready));
+                {
+                    let work =
+                        futures::future::join(import.run(operation()), rules.run(operation()));
+                    let mut work = pin!(work);
+                    assert!(futures::poll!(work.as_mut()).is_pending());
+                    tokio::time::sleep(Duration::from_secs(31)).await;
+                    released.set(ready);
+                    let results = tokio::time::timeout(Duration::from_secs(1), work)
+                        .await
+                        .unwrap();
+                    assert_eq!(results, (ready, ready), "lease result priority");
+                }
+                let started = Cell::new(false);
+                let start = || async { started.replace(true) };
+                let results = futures::future::join(import.run(start()), rules.run(start())).await;
+                assert_eq!(results, (None, None), "known lease loss");
+                assert!(!started.get(), "work started after known lease loss");
+            }
         }
 
         #[tokio::test(start_paused = true)]
