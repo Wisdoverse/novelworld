@@ -117,6 +117,13 @@ Add one concise immutable comment for that event or decision.
 Before deleting an obsolete comment, preserve unique audit and no-rerun evidence.
 Before deletion, migrate inbound links.
 
+Start with the
+[historical repair evidence index](https://github.com/Wisdoverse/novelworld/issues/847).
+Record new evidence in the owning issue. Preserve the original commit and its
+parent. Name the predicate and its witness. Record the evidence class, bounds,
+and a counterexample or negative control. Keep mixed items open until each
+predicate has evidence.
+
 During the current private rapid-iteration phase,
 [human acceptance is not required](./docs/QUALIFICATION_POLICY.md#rapid-iteration-acceptance).
 Follow [small-team review](#small-team-review) and all affected automated/required
@@ -238,9 +245,28 @@ cargo test --workspace --exclude integration-tests
 cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -D warnings
 ```
 
+Run `cargo test --locked -p llm-client retry_delay_cannot_outlive_the_total_deadline`
+to check chat and embedding backoff over loopback HTTP. The paused Tokio clock
+advances after each route accepts a retry. A separate zero-delay retry confirms
+that loopback I/O can progress while the clock is paused. These tests check the
+250 ms test deadline and dispatch count. Production latency requires separate
+evidence.
+
+Run `cargo test --locked -p novel-service --lib legacy_relationship_progress_matrix`
+to check the legacy relationship handler. The 105 cases cover two readers, every
+non-ready status, a pending book with no chapters, and graph read errors.
+The ready books have one to three chapters.
+The in-memory adapters check the returned graph or error and the exact operation order.
+Database isolation and HTTP caching require separate evidence.
+
 Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon_chunk`.
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
+
+Run the relationship validation matrix with
+`cargo test --locked -p novel-service relationship_validation_covers_complete_and_chunk_responses`.
+It checks endpoint resolution, descriptions, chapter citations, and a cross-chunk merge.
+It uses synthetic responses and checks structural validation.
 
 The `repository_contracts` suite uses PostgreSQL and a scripted model to check
 Canon checkpoint recovery through the import retry handler. It checks which
@@ -248,6 +274,21 @@ requests are sent for valid and invalid current chunk and event grouping
 checkpoints. A repaired chunk survives a grouping failure and is reused on
 retry. Successful completion persists source evidence and removes the
 checkpoints. These finite histories use synthetic source and model responses.
+
+Run the branch retry property with
+`cargo test --locked -p narrative-service --lib branch_generation_retry_boundaries`.
+It checks bounded response histories and reader authority before each retry.
+It uses local fixtures. PostgreSQL linearization and provider quality require separate evidence.
+
+Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
+to check the SSE decoder and provider parsers at every byte split. This
+synthetic test checks cumulative token accounting and failure handling offline.
+
+Run `cargo test --locked -p narrative-service open_world_view_recovers_a_context_valid_active_turn_only`
+to check recovery visibility before and after source admission. The fixture varies the claimed
+turn number, source chapter, and action. The test checks the exact recovery fields and omission
+of incompatible claims. It uses in-memory repositories and does not check PostgreSQL snapshot
+consistency.
 
 The backend architecture gate is static source evidence. It does not prove
 database grants, complete timeout/drain behavior, recovery drills, alerting,
@@ -259,6 +300,24 @@ Run the Agent memory manager tests to check reader prompt selection and memory p
 ```bash
 cargo test --locked -p agent-service --lib domain::services::memory_manager::tests::
 ```
+
+Run the Agent chat lease tests for the heartbeat schedule and the blocked commit
+fence. They use Tokio's paused clock with the 30-second heartbeat interval and
+scripted chat and repository responses.
+
+```bash
+cargo test --locked -p agent-service --lib nonstreaming_completion_keeps_its_lease_alive
+cargo test --locked -p agent-service --lib lease_loss_aborts_a_blocked_commit
+```
+
+Run the Agent chat revision histories with
+`cargo test --locked -p agent-service --lib chat_world_revision_histories`.
+Both chat paths cover stable and unavailable final context and each single-byte
+revision change with either updated branch facts or no branch context. The histories
+check the captured prompt, failed attempts, stream termination, and same-key retry.
+They use a scripted model and a fixed sequence of context reads. Real
+PostgreSQL race coverage lives in the integration suite. Provider quality
+requires separate evidence.
 
 For monitoring configuration or notification changes, run:
 
@@ -325,6 +384,14 @@ cargo test --locked -p novel-service --lib adapter_preserves_source_objects_and_
 cargo test --locked -p integration-tests --test repository_contracts source_stage_retry_stores_distinct_recovery_guidance
 ```
 
+Run `cargo test --locked -p integration-tests --test legacy_migration -- --test-threads=1`
+against disposable PostgreSQL with `psql` installed. The stored turn, choice,
+and template cases test INSERT and UPDATE against fresh and upgraded schemas,
+with one sample per JSON kind (null, boolean, number, string, array, object).
+SQL NULL and absent choice keys are separate cases from JSON null. This finite
+domain establishes the tested stored shapes. Arbitrary JSON semantics and
+concurrent migration safety need separate evidence.
+
 To run the Diagnostic budget properties, start and migrate the disposable
 PostgreSQL database shown in the integration test instructions below. Run the three test groups.
 
@@ -338,8 +405,13 @@ The owner test counts one attempt per receipt. It adds the full quote for
 each open receipt and actual usage for each settled receipt. It checks these
 totals after each operation in a bounded set of histories. The migration
 test inserts every compiled quote into fresh and upgraded receipt tables.
-The transport tests count requests at local HTTP endpoints. Chat and embedding
+The transport tests record requests at local HTTP endpoints. Chat and embedding
 require a JSON object for the grant, its binding and its reservation amount.
+The synchronous chat test checks grant, dispatch, and settlement order with
+the default allowance and explicit allowances from one to five. It checks
+that each settlement uses the grant for the completed request. Scripted HTTP
+429 and 503 responses test the shared retry limit before and after JSON
+fallback. These finite loopback histories provide evidence for client behavior.
 
 Changes to diagnostic LLM dispatch, its owner ledger, or lifecycle fixture also
 run the offline budget boundary gate on Linux with Docker and OpenSSL:
@@ -530,6 +602,22 @@ For a narrower capability-only diagnostic, `--capability-images <json-file>`
 does not provision a database or start the product. Neither mode proves a
 successful different-version upgrade/rollback journey; that remains #230.
 
+### Import recovery guidance
+
+Run both suites after changes to persisted import failure guidance or shelf actions.
+
+```bash
+cargo test --locked -p novel-service --lib import_failure_guidance_tests
+cargo test --locked -p novel-service --lib public_serialization
+cd frontend
+pnpm test ShelfPage.test.tsx
+```
+
+Novel checks reader responses for typed failures across attempt counts. The shelf
+checks the corresponding guidance and click behavior in both supported languages.
+The tests use scripted failures. They provide no evidence for successful re-import,
+recovery time, or live model quality.
+
 ### Frontend
 
 ```bash
@@ -548,6 +636,18 @@ It does not prove that a feature has the correct semantic owner, that runtime
 loading succeeds, or that user-visible behavior is correct; type, unit, build,
 and applicable browser gates remain required.
 
+Run `pnpm test PlayerEntryForm` to check the original-player form with
+`requestSubmit()`. The component tests inspect the exact callback payload and
+verify that blocked forms make no callback. The template and submit mutations
+are mocked. Browser checks cover the player entry flow against scripted routes.
+
+The App route tests cover the signed-out home start action, `/register`, and
+`/login` in English and Simplified Chinese. Preload the real pages during
+suite setup. Wait for the setup query, its scheduled notification, and the
+real page imports in `act` before you check the accessible headings. Click
+the home start button to exercise navigation. These checks cover route
+selection and initial mode in jsdom.
+
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
 changes. Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:
@@ -564,6 +664,10 @@ TEST_DATABASE_URL=postgres://test:test@localhost:25432/novelworld_test \
   cargo test --locked -p novel-service --test import_metrics -- --ignored
 docker compose -f docker-compose.test.yml down -v
 ```
+
+Use [the shared PostgreSQL test setup](tests/integration/tests/common/mod.rs)
+for direct connections to the integration test database. Set the connection cap
+explicitly for each fresh pool. Use local setup for specialized connections.
 
 For committed chat history, run `cargo test --locked -p integration-tests --test
 repository_contracts chat_history_is_scoped_by_the_committed_reader_identity`
