@@ -1,0 +1,103 @@
+import Init
+
+namespace CanonRows
+
+structure ChapterRow where
+  novel : Nat
+  number : Int
+  deriving DecidableEq
+
+def rowsValid (novel : Nat) (requested seen : List Int) : List ChapterRow → Bool
+  | [] => true
+  | row :: rest => decide (row.novel = novel ∧ row.number ∈ requested ∧ row.number ∉ seen) &&
+      rowsValid novel requested (row.number :: seen) rest
+
+def sourceRows (novel : Nat) (requested : List Int) (rows : List ChapterRow) :
+    Option (List ChapterRow) :=
+  if requested.isEmpty then some []
+  else if rowsValid novel requested [] rows then some rows else none
+
+theorem validated_rows_are_scoped_and_distinct (novel : Nat) (requested seen : List Int)
+    (rows : List ChapterRow) (accepted : rowsValid novel requested seen rows = true) :
+    (∀ row ∈ rows, row.novel = novel ∧ row.number ∈ requested ∧ row.number ∉ seen) ∧
+      (rows.map ChapterRow.number).Nodup := by
+  induction rows generalizing seen with
+  | nil => simp
+  | cons row rest ih =>
+    simp [rowsValid] at accepted
+    obtain ⟨⟨owner, wanted, fresh⟩, acceptedRest⟩ := accepted
+    obtain ⟨restScoped, restUnique⟩ := ih (row.number :: seen) acceptedRest
+    constructor
+    · intro selected member
+      obtain rfl | inRest := List.mem_cons.mp member
+      · exact ⟨owner, wanted, fresh⟩
+      · have ⟨sameNovel, requestedNumber, notSeen⟩ := restScoped selected inRest
+        exact ⟨sameNovel, requestedNumber, fun previous => notSeen (List.mem_cons_of_mem _ previous)⟩
+    · rw [List.map_cons, List.nodup_cons]
+      refine ⟨?_, restUnique⟩
+      intro duplicate
+      obtain ⟨other, selected, equalNumber⟩ := List.mem_map.mp duplicate
+      exact (restScoped other selected).2.2 (List.mem_cons.mpr (.inl equalNumber))
+
+theorem returned_rows_need_the_requested_novel_without_duplicates {novel : Nat}
+    {requested : List Int} {rows observed : List ChapterRow}
+    (returned : sourceRows novel requested rows = some observed) :
+    (∀ row ∈ observed, row.novel = novel ∧ row.number ∈ requested) ∧
+      (observed.map ChapterRow.number).Nodup := by
+  cases empty : requested.isEmpty with
+  | true => simp [sourceRows, empty] at returned; subst observed; simp
+  | false =>
+    simp [sourceRows, empty] at returned
+    obtain ⟨valid, rfl⟩ := returned
+    simpa using validated_rows_are_scoped_and_distinct novel requested [] rows valid
+
+example : sourceRows 4 [1, 2] [⟨4, 1⟩] = some [⟨4, 1⟩] ∧
+    (2 : Int) ∉ ([⟨4, 1⟩] : List ChapterRow).map ChapterRow.number := by decide
+
+example : sourceRows 4 [1, 2] [⟨5, 1⟩] = none ∧
+    sourceRows 4 [1, 2] [⟨4, 3⟩] = none ∧
+    sourceRows 4 [1, 2] [⟨4, 1⟩, ⟨4, 1⟩] = none ∧
+    sourceRows 4 [] [⟨5, 1⟩] = some [] := by decide
+
+structure ScriptClass where
+  letter : Bool
+  han : Bool
+  kana : Bool
+
+def classify (code : Nat) (alphabetic : Bool) : ScriptClass :=
+  ⟨alphabetic,
+    decide ((0x3400 ≤ code ∧ code ≤ 0x9fff) ∨ (0xf900 ≤ code ∧ code ≤ 0xfaff) ∨
+      (0x20000 ≤ code ∧ code ≤ 0x2fa1f)),
+    decide ((0x3040 ≤ code ∧ code ≤ 0x30ff) ∨ (0x31f0 ≤ code ∧ code ≤ 0x31ff) ∨
+      (0xff66 ≤ code ∧ code ≤ 0xff9d))⟩
+
+def skipTranslation (source : List ScriptClass) : Bool :=
+  let letters := source.countP ScriptClass.letter
+  let han := source.countP ScriptClass.han
+  let kana := source.countP ScriptClass.kana
+  decide (0 < han ∧ letters * 2 ≤ han * 3 ∧ kana * 20 < letters)
+
+theorem han_and_kana_thresholds (source : List ScriptClass) :
+    skipTranslation source = true ↔
+      source.countP ScriptClass.han > 0 ∧
+        source.countP ScriptClass.han * 3 ≥ source.countP ScriptClass.letter * 2 ∧
+        source.countP ScriptClass.kana * 20 < source.countP ScriptClass.letter := by
+  simp [skipTranslation]
+
+theorem uncounted_scalar_does_not_change_the_ratio (source : List ScriptClass) :
+    skipTranslation (⟨false, false, false⟩ :: source) = skipTranslation source := by
+  simp [skipTranslation]
+
+private def han : ScriptClass := classify 0x4e00 true
+private def romanLetter : ScriptClass := classify 0x2160 true
+private def digit : ScriptClass := classify 0x30 false
+private def kana : ScriptClass := classify 0x3042 true
+
+example : skipTranslation [han, han, romanLetter, digit] = true ∧
+    skipTranslation [han, han, romanLetter, romanLetter] = false := by decide
+
+example : skipTranslation (kana :: List.replicate 19 han) = false ∧
+    skipTranslation (kana :: List.replicate 20 han) = true ∧
+    skipTranslation [digit] = false := by decide
+
+end CanonRows
