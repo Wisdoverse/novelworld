@@ -4323,37 +4323,61 @@ mod tests {
 
     #[test]
     fn judge_character_cardinality_rejects_impossible_grounding() {
-        for (expected, extracted, valid) in [
-            (vec!["match", "match"], vec!["match"], false),
-            (vec!["match", "partial"], vec!["match"], false),
-            (vec!["partial", "partial"], vec!["match"], false),
-            (vec!["match"], vec!["unaligned"], false),
-            (vec!["partial"], vec![], false),
-            (vec!["match", "absent"], vec!["match"], true),
-            (vec!["partial", "absent"], vec!["match"], true),
-            (vec!["absent"], vec!["unaligned"], true),
-            (vec!["absent"], vec![], true),
-            (vec![], vec![], true),
-            (vec!["match", "partial"], vec!["match", "match"], true),
-        ] {
-            let (_, mut contract) = fixture_contract();
+        let lists = |alphabet: &[&'static str]| {
+            let mut lists = vec![vec![]];
+            let mut start = 0;
+            for _ in 0..3 {
+                let end = lists.len();
+                for index in start..end {
+                    for &verdict in alphabet {
+                        let mut list = lists[index].clone();
+                        list.push(verdict);
+                        lists.push(list);
+                    }
+                }
+                start = end;
+            }
+            lists
+        };
+        let expected_lists = lists(&["match", "partial", "absent"]);
+        let extracted_lists = lists(&["match", "unaligned"]);
+        assert_eq!((expected_lists.len(), extracted_lists.len()), (40, 15));
+
+        let (_, mut contract) = fixture_contract();
+        let mut tested = HashSet::new();
+        let mut accepted = 0;
+        for expected in &expected_lists {
             contract.expected_characters = expected.len();
-            contract.extracted_characters = extracted.len();
-            let mut value = valid_judge_value(&contract, false);
-            for (index, verdict) in expected.iter().enumerate() {
-                value["character_verdicts"][index]["verdict"] = serde_json::json!(verdict);
-            }
-            for (index, verdict) in extracted.iter().enumerate() {
-                value["extracted_character_verdicts"][index]["verdict"] =
-                    serde_json::json!(verdict);
-            }
-            let result = parse_judge_verdicts(&value.to_string(), &contract);
-            if valid {
-                assert!(result.is_ok(), "{expected:?} / {extracted:?}: {result:?}");
-            } else {
-                assert_eq!(result.unwrap_err(), JudgeContractFailureKind::Rubric);
+            for extracted in &extracted_lists {
+                assert!(tested.insert((expected, extracted)));
+                contract.extracted_characters = extracted.len();
+                let mut value = valid_judge_value(&contract, false);
+                for (index, verdict) in expected.iter().enumerate() {
+                    value["character_verdicts"][index]["verdict"] = serde_json::json!(verdict);
+                }
+                for (index, verdict) in extracted.iter().enumerate() {
+                    value["extracted_character_verdicts"][index]["verdict"] =
+                        serde_json::json!(verdict);
+                }
+                let mut slots = extracted.iter();
+                let valid = expected
+                    .iter()
+                    .all(|&verdict| verdict == "absent" || slots.any(|&slot| slot == "match"));
+                let wanted = if valid {
+                    Ok(())
+                } else {
+                    Err(JudgeContractFailureKind::Rubric)
+                };
+                assert_eq!(
+                    parse_judge_verdicts(&value.to_string(), &contract).map(|_| ()),
+                    wanted,
+                    "expected {expected:?}, extracted {extracted:?}"
+                );
+                accepted += usize::from(valid);
             }
         }
+        assert_eq!(tested.len(), 600);
+        assert_eq!((accepted, tested.len() - accepted), (280, 320));
     }
 
     #[tokio::test]
