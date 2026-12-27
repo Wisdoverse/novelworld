@@ -242,6 +242,13 @@ Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
 
+The `repository_contracts` suite uses PostgreSQL and a scripted model to check
+Canon checkpoint recovery through the import retry handler. It checks which
+requests are sent for valid and invalid current chunk and event grouping
+checkpoints. A repaired chunk survives a grouping failure and is reused on
+retry. Successful completion persists source evidence and removes the
+checkpoints. These finite histories use synthetic source and model responses.
+
 The backend architecture gate is static source evidence. It does not prove
 database grants, complete timeout/drain behavior, recovery drills, alerting,
 capacity, multi-replica safety, horizontal scaling, or public deployment.
@@ -251,6 +258,15 @@ Run the Agent memory manager tests to check reader prompt selection and memory p
 
 ```bash
 cargo test --locked -p agent-service --lib domain::services::memory_manager::tests::
+```
+
+Run the Agent chat lease tests for the heartbeat schedule and the blocked commit
+fence. They use Tokio's paused clock with the 30-second heartbeat interval and
+scripted chat and repository responses.
+
+```bash
+cargo test --locked -p agent-service --lib nonstreaming_completion_keeps_its_lease_alive
+cargo test --locked -p agent-service --lib lease_loss_aborts_a_blocked_commit
 ```
 
 For monitoring configuration or notification changes, run:
@@ -282,11 +298,49 @@ with its three-claim limit, one summary window with up to three claims, and
 with two accounts and up to two attempts. The check exhausts each bounded model
 and requires named traces for reachable scenarios and deliberate changes that
 break an invariant.
+
+The world model assumes a consistent choice projection and explicit source
+coordinates. It allows one authorized, adjacent advance for the same reader
+and novel. Admission abstracts the checks that authorize the next chapter.
+Both writers take the same world-state row lock before deciding. The model
+treats those authority decisions as atomic and omits network liveness.
+Rust and PostgreSQL behavior require the integration tests below.
+
+No row holds authority at initialization. A grant checks the current source
+and can supersede an expired row. Expiry and renewal keep the source.
+Completion checks it and moves the row to projection-pending. Failure and
+terminal projections release authority. Admission advances the source only
+when no live, expired, or projection-pending row exists. Exact replay returns
+the original journal result even after admission. The model also reaches a
+first grant at the new source.
+
+Every request shape is available for an absent key. For an existing key, all
+unequal requests give the same conflict and preserve durable state. The model
+takes one representative of that outcome. A reply is cleared before the next
+transaction because no transaction reads it. Clearing preserves durable state,
+and all reply values remain observable for the invariants and witnesses.
+
 The world model includes a change in protagonist visibility between two
 projection attempts. A lost acknowledgement and a reader rewind can leave one
 stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
+
+Run retained-source replay checks with a loopback S3 fixture and the disposable
+PostgreSQL database below.
+
+```bash
+cargo test --locked -p novel-service --lib adapter_preserves_source_objects_and_replay_boundaries
+cargo test --locked -p integration-tests --test repository_contracts source_stage_retry_stores_distinct_recovery_guidance
+```
+
+Run `cargo test --locked -p integration-tests --test legacy_migration -- --test-threads=1`
+against disposable PostgreSQL with `psql` installed. The stored turn, choice,
+and template cases test INSERT and UPDATE against fresh and upgraded schemas,
+with one sample per JSON kind (null, boolean, number, string, array, object).
+SQL NULL and absent choice keys are separate cases from JSON null. This finite
+domain establishes the tested stored shapes. Arbitrary JSON semantics and
+concurrent migration safety need separate evidence.
 
 To run the Diagnostic budget properties, start and migrate the disposable
 PostgreSQL database shown in the integration test instructions below. Run the three test groups.
@@ -516,6 +570,11 @@ It does not prove that a feature has the correct semantic owner, that runtime
 loading succeeds, or that user-visible behavior is correct; type, unit, build,
 and applicable browser gates remain required.
 
+Run `pnpm test PlayerEntryForm` to check the original-player form with
+`requestSubmit()`. The component tests inspect the exact callback payload and
+verify that blocked forms make no callback. The template and submit mutations
+are mocked. Browser checks cover the player entry flow against scripted routes.
+
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
 changes. Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:
@@ -532,6 +591,17 @@ TEST_DATABASE_URL=postgres://test:test@localhost:25432/novelworld_test \
   cargo test --locked -p novel-service --test import_metrics -- --ignored
 docker compose -f docker-compose.test.yml down -v
 ```
+
+Use [the shared PostgreSQL test setup](tests/integration/tests/common/mod.rs)
+for direct connections to the integration test database. Set the connection cap
+explicitly for each fresh pool. Use local setup for specialized connections.
+
+For committed chat history, run `cargo test --locked -p integration-tests --test
+repository_contracts chat_history_is_scoped_by_the_committed_reader_identity`
+against freshly migrated PostgreSQL. The fixture checks the exact prompt and
+paged history sequences against committed message pairs, including a rewind,
+reader identity, equal timestamps, and chapter-chat visibility for legacy
+and guarded clients. This verifies repository behavior.
 
 The production-shaped development base uses PostgreSQL-backed cache mode and
 does not start Redis. To exercise the optional production Redis projection,

@@ -5,10 +5,10 @@ CONSTANTS Keys, MaxAttempt
 ASSUME /\ Cardinality(Keys) = 2
        /\ MaxAttempt = 2
 
-\* One reader and novel at a fixed source chapter. Each action represents a
-\* transaction or protocol observation, not an individual SQL statement.
-VARIABLES rows, worldTime, journal, grants, facts, factAcks, receipts, reply
-vars == <<rows, worldTime, journal, grants, facts, factAcks, receipts, reply>>
+\* One reader and novel start at source chapter 1. Actions represent
+\* transactions or protocol observations.
+VARIABLES source, rows, worldTime, journal, grants, facts, factAcks, receipts, reply
+vars == <<source, rows, worldTime, journal, grants, facts, factAcks, receipts, reply>>
 
 Clocks == 0..Cardinality(Keys)
 Attempts == 1..MaxAttempt
@@ -19,6 +19,7 @@ Response(kind, key, value) ==
 NoReply == Response("none", CHOOSE key \in Keys : TRUE, 0)
 
 Init ==
+    /\ source = 1
     /\ rows = [key \in Keys |-> [phase |-> "absent", attempt |-> 0,
                                  request |-> NoRequest, projection |-> "pending",
                                  reclaimedExpired |-> FALSE, skipSawRole |-> FALSE]]
@@ -37,14 +38,14 @@ Pending == {key \in Completed : rows[key].projection = "pending"}
 Witnessed(key) == \E index \in DOMAIN journal :
     journal[index].key = key /\ journal[index].publicEvidence
 
-\* Assuming a consistent choice projection and fixed source, follow begin_turn's
-\* guard order. The busy labels distinguish causes of the same InProgress reply.
+\* Assume a consistent choice projection and follow begin_turn's guard order.
+\* The busy labels distinguish causes of the same InProgress reply.
 RequestOutcome(key, request) ==
     LET row == rows[key]
     IN  IF row.phase # "absent" /\ row.request # request THEN "conflict"
         ELSE IF row.phase = "completed" THEN "replay"
         ELSE IF row.phase = "superseded" THEN "conflict"
-        ELSE IF request.turn # worldTime \/ request.source # 1 THEN "stale"
+        ELSE IF request.turn # worldTime \/ request.source # source THEN "stale"
         ELSE IF Live # {} THEN "busy-live"
         ELSE IF Pending = {} THEN "granted"
         ELSE "busy-projection"
@@ -99,6 +100,7 @@ Fail(key, attempt) ==
 Complete(key, attempt, publicEvidence) ==
     /\ attempt <= rows[key].attempt
     /\ IF key \in Live /\ rows[key].attempt = attempt /\ rows[key].request.turn = worldTime
+          /\ rows[key].request.source = source
        THEN
            /\ rows' = [rows EXCEPT ![key].phase = "completed"]
            /\ worldTime' = worldTime + 1
@@ -155,9 +157,14 @@ FinishSkipped(key, roleVisible) ==
     /\ reply' = NoReply
     /\ UNCHANGED <<worldTime, journal, grants, facts, factAcks, receipts>>
 
-Next ==
+RepresentativeRequests(key) ==
+    LET row == rows[key]
+    IN IF row.phase = "absent" THEN Requests
+       ELSE {row.request, CHOOSE other \in Requests : other # row.request}
+
+TurnStep ==
     \E key \in Keys :
-        \/ \E request \in Requests : Request(key, request)
+        \/ \E request \in RepresentativeRequests(key) : Request(key, request)
         \/ Expire(key)
         \/ \E attempt \in Attempts :
                \/ \E publicEvidence \in BOOLEAN : Complete(key, attempt, publicEvidence)
@@ -168,7 +175,22 @@ Next ==
         \/ AcknowledgeFact(key)
         \/ FinishSaved(key)
 
+\* Admit an already authorized adjacent source without changing the turn clock.
+AdmitSource ==
+    /\ source = 1 /\ Live \cup Expired \cup Pending = {}
+    /\ source' = 2
+    /\ UNCHANGED <<rows, worldTime, journal, grants, facts, factAcks, receipts, reply>>
+
+Next == IF reply = NoReply THEN AdmitSource \/ (UNCHANGED source /\ TurnStep)
+        ELSE /\ UNCHANGED source
+             /\ reply' = NoReply
+             /\ UNCHANGED <<rows, worldTime, journal, grants, facts, factAcks, receipts>>
+
 Spec == Init /\ [][Next]_vars
+
+SourceAuthority ==
+    /\ source \in 1..2
+    /\ \A k \in Live \cup Expired \cup Pending : rows[k].request.source = source
 
 TypeOK ==
     /\ rows \in [Keys -> [phase : {"absent", "live", "expired", "failed", "superseded", "completed"},
@@ -240,5 +262,12 @@ SkippedAfterLostFactAck ==
 SkippedWithEvidenceBeforeFact ==
     \E key \in Completed : rows[key].projection = "skipped"
         /\ ~rows[key].skipSawRole /\ facts[key].count = 0 /\ Witnessed(key)
+PreviousSourceReplayed ==
+    /\ reply.kind \in {"replay", "replay-after-loss"}
+    /\ reply.request.source < source
+NewSourceGranted ==
+    /\ source = 2
+    /\ reply.kind = "granted" /\ reply.value = 1
+    /\ rows[reply.key].request.source = source
 
 =============================================================================

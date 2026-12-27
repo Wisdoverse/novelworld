@@ -201,7 +201,7 @@ impl MemoryRepository for PgMemoryRepository {
                     layer NOT IN ('mid'::memory_layer, 'long'::memory_layer)
                     OR persona_source_chapter_high_water BETWEEN 1 AND $5
               )
-            ORDER BY importance DESC, created_at DESC
+            ORDER BY importance DESC, created_at DESC, id DESC
             LIMIT $6 OFFSET $7
             "#,
         )
