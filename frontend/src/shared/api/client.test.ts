@@ -1,3 +1,4 @@
+import { AxiosError, type AxiosAdapter, type InternalAxiosRequestConfig } from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { queryClient } from './queryClient';
@@ -5,6 +6,8 @@ import { worldTurnPendingStorageKey } from '@/shared/lib/worldTurnStorage';
 import {
   apiClient,
   createChatStream,
+  getApiErrorCode,
+  getApiErrorMessage,
   invalidateSessionForUnauthorizedResponse,
   refreshSessionForAccessToken,
   type ChatStreamError,
@@ -257,65 +260,6 @@ describe('createChatStream', () => {
     expect(queryClient.getQueryData(['principal-a'])).toBe('private-a');
   });
 
-  it('rotates once and replays a protected Axios request with the new access token', async () => {
-    localStorage.setItem('auth_token', 'old-access');
-    localStorage.setItem('refresh_token', 'old-refresh');
-    const refresh = vi.spyOn(apiClient, 'post').mockResolvedValueOnce({
-      data: { access_token: 'new-access', refresh_token: 'new-refresh' },
-    });
-    const attempts: string[] = [];
-
-    const response = await apiClient.get('/novels', {
-      adapter: async config => {
-        const authorization = String(config.headers.get('Authorization'));
-        attempts.push(authorization);
-        if (authorization === 'Bearer old-access') {
-          throw Object.assign(new Error('Unauthorized'), {
-            isAxiosError: true,
-            config,
-            response: { status: 401, data: {}, headers: {}, config },
-          });
-        }
-        return { data: ['replayed'], status: 200, statusText: 'OK', headers: {}, config };
-      },
-    });
-
-    expect(response.data).toEqual(['replayed']);
-    expect(attempts).toEqual(['Bearer old-access', 'Bearer new-access']);
-    expect(refresh).toHaveBeenCalledOnce();
-    expect(refresh).toHaveBeenCalledWith('/auth/refresh', { refresh_token: 'old-refresh' });
-    expect(localStorage.getItem('auth_token')).toBe('new-access');
-    expect(localStorage.getItem('refresh_token')).toBe('new-refresh');
-  });
-
-  it('preserves the current principal when Axios session refresh is temporarily unavailable', async () => {
-    localStorage.setItem('auth_token', 'access');
-    localStorage.setItem('refresh_token', 'refresh');
-    sessionStorage.setItem(worldTurnPendingStorageKey('user-a', 'novel-a'), 'pending-a');
-    queryClient.setQueryData(['principal-a'], 'private-a');
-    const refreshError = {
-      isAxiosError: true,
-      response: { status: 503 },
-    };
-    vi.spyOn(apiClient, 'post').mockRejectedValueOnce(refreshError);
-
-    const request = apiClient.get('/novels', {
-      adapter: async config => {
-        throw Object.assign(new Error('Unauthorized'), {
-          isAxiosError: true,
-          config,
-          response: { status: 401, data: {}, headers: {}, config },
-        });
-      },
-    });
-
-    await expect(request).rejects.toBe(refreshError);
-    expect(localStorage.getItem('auth_token')).toBe('access');
-    expect(localStorage.getItem('refresh_token')).toBe('refresh');
-    expect(sessionStorage.getItem(worldTurnPendingStorageKey('user-a', 'novel-a'))).toBe('pending-a');
-    expect(queryClient.getQueryData(['principal-a'])).toBe('private-a');
-  });
-
   it('shares one refresh rotation across concurrent 401 responses', async () => {
     localStorage.setItem('auth_token', 'concurrent-access');
     localStorage.setItem('refresh_token', 'concurrent-refresh');
@@ -334,24 +278,6 @@ describe('createChatStream', () => {
       'rotated-access',
     ]);
     expect(localStorage.getItem('refresh_token')).toBe('rotated-refresh');
-  });
-
-  it('does not let a late refresh response overwrite a newer principal', async () => {
-    localStorage.setItem('auth_token', 'access-a');
-    localStorage.setItem('refresh_token', 'refresh-a');
-    let resolveRefresh!: (value: { data: { access_token: string; refresh_token: string } }) => void;
-    vi.spyOn(apiClient, 'post').mockImplementationOnce(
-      () => new Promise(resolve => { resolveRefresh = resolve; }),
-    );
-
-    const refresh = refreshSessionForAccessToken('access-a');
-    localStorage.setItem('auth_token', 'access-b');
-    localStorage.setItem('refresh_token', 'refresh-b');
-    resolveRefresh({ data: { access_token: 'late-a', refresh_token: 'late-refresh-a' } });
-
-    await expect(refresh).rejects.toThrow(/principal changed/i);
-    expect(localStorage.getItem('auth_token')).toBe('access-b');
-    expect(localStorage.getItem('refresh_token')).toBe('refresh-b');
   });
 
   it('refreshes and retries a POST SSE turn with the same idempotency key', async () => {
@@ -463,20 +389,6 @@ describe('createChatStream', () => {
     },
   );
 
-  it('does not treat a general 403 as global session invalidation', () => {
-    localStorage.setItem('auth_token', 'access');
-    queryClient.setQueryData(['private'], 'marker');
-
-    expect(invalidateSessionForUnauthorizedResponse({
-      isAxiosError: true,
-      config: { url: '/novels' },
-      response: { status: 403 },
-    })).toBe(false);
-
-    expect(localStorage.getItem('auth_token')).toBe('access');
-    expect(queryClient.getQueryData(['private'])).toBe('marker');
-  });
-
   it('preserves an explicit initiating credential when the current principal changes', async () => {
     localStorage.setItem('auth_token', 'access-b');
     let authorization: unknown;
@@ -496,5 +408,177 @@ describe('createChatStream', () => {
     });
 
     expect(authorization).toBe('Bearer access-a');
+  });
+});
+
+function apiError(config: InternalAxiosRequestConfig, status: number, code: string) {
+  return new AxiosError(code, undefined, config, undefined, {
+    status,
+    statusText: code,
+    data: { error: { code, message: `API error: ${code}` } },
+    headers: {},
+    config,
+  });
+}
+
+describe('Axios session refresh', () => {
+  const defaultAdapter = apiClient.defaults.adapter;
+  const pendingKey = worldTurnPendingStorageKey('user-a', 'novel-a');
+
+  beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+    queryClient.clear();
+    localStorage.setItem('auth_token', 'old-access');
+    localStorage.setItem('refresh_token', 'old-refresh');
+    sessionStorage.setItem(pendingKey, 'pending');
+    sessionStorage.setItem('unrelated', 'keep');
+    queryClient.setQueryData(['private'], 'marker');
+  });
+
+  afterEach(() => {
+    apiClient.defaults.adapter = defaultAdapter;
+    localStorage.clear();
+    sessionStorage.clear();
+    queryClient.clear();
+  });
+
+  function expectSession(access: string | null, refresh: string | null) {
+    expect.soft(localStorage.getItem('auth_token')).toBe(access);
+    expect.soft(localStorage.getItem('refresh_token')).toBe(refresh);
+    expect.soft(sessionStorage.getItem(pendingKey)).toBe(access ? 'pending' : null);
+    expect.soft(sessionStorage.getItem('unrelated')).toBe('keep');
+    expect.soft(queryClient.getQueryData(['private'])).toBe(access ? 'marker' : undefined);
+  }
+
+  function serve(adapter: AxiosAdapter) {
+    const attempts: [string | undefined, unknown][] = [];
+    apiClient.defaults.adapter = async config => {
+      attempts.push([config.url, config.headers.get('Authorization')]);
+      return adapter(config);
+    };
+    return attempts;
+  }
+
+  it.each([200, 401, 403, 404, 409, 422, 429, 503])(
+    'reports replay status %i after one successful refresh',
+    async status => {
+      let replayError: AxiosError | undefined;
+      const attempts = serve(async config => {
+        if (config.url === '/auth/refresh') {
+          expect(config.method).toBe('post');
+          expect(JSON.parse(config.data)).toEqual({ refresh_token: 'old-refresh' });
+          return {
+            status: 200, statusText: 'OK', headers: {}, config,
+            data: { access_token: 'new-access', refresh_token: 'new-refresh' },
+          };
+        }
+        if (config.headers.get('Authorization') === 'Bearer old-access') {
+          throw apiError(config, 401, 'initial_unauthorized');
+        }
+        if (status === 200) {
+          return { data: ['replayed'], status, statusText: 'OK', headers: {}, config };
+        }
+        replayError = apiError(config, status, 'replay_error');
+        throw replayError;
+      });
+
+      const request = apiClient.get('/novels');
+      if (status === 200) {
+        await expect(request).resolves.toMatchObject({ status, data: ['replayed'] });
+      } else {
+        const error: unknown = await request.catch((caught: unknown) => caught);
+        expect.soft(error).toBe(replayError);
+        expect.soft(error).toMatchObject({ response: { status } });
+        expect.soft(getApiErrorCode(error)).toBe('replay_error');
+        expect.soft(getApiErrorMessage(error, 'fallback')).toBe('API error: replay_error');
+      }
+
+      expect(attempts).toEqual([
+        ['/novels', 'Bearer old-access'],
+        ['/auth/refresh', 'Bearer old-access'],
+        ['/novels', 'Bearer new-access'],
+      ]);
+      expectSession(
+        status === 401 ? null : 'new-access',
+        status === 401 ? null : 'new-refresh',
+      );
+    },
+  );
+
+  it('returns an ordinary 403 without refreshing or invalidating the session', async () => {
+    let denial: AxiosError | undefined;
+    const attempts = serve(async config => {
+      denial = apiError(config, 403, 'forbidden');
+      throw denial;
+    });
+
+    const error: unknown = await apiClient.get('/novels').catch((caught: unknown) => caught);
+    expect(error).toBe(denial);
+    expect(getApiErrorCode(error)).toBe('forbidden');
+    expect(attempts).toEqual([['/novels', 'Bearer old-access']]);
+    expectSession('old-access', 'old-refresh');
+  });
+
+  it.each([401, 403, 503])('handles refresh failure status %i without replaying', async status => {
+    let originalError: AxiosError | undefined;
+    let refreshError: AxiosError | undefined;
+    const attempts = serve(async config => {
+      if (config.url === '/auth/refresh') {
+        refreshError = apiError(config, status, 'refresh_failed');
+        throw refreshError;
+      }
+      originalError = apiError(config, 401, 'initial_unauthorized');
+      throw originalError;
+    });
+
+    const error: unknown = await apiClient.get('/novels').catch((caught: unknown) => caught);
+    const transient = status === 503;
+    expect(error).toBe(transient ? refreshError : originalError);
+    expect(error).toMatchObject({ response: { status: transient ? 503 : 401 } });
+    expect(getApiErrorCode(error)).toBe(transient ? 'refresh_failed' : 'initial_unauthorized');
+    expect(attempts).toEqual([
+      ['/novels', 'Bearer old-access'],
+      ['/auth/refresh', 'Bearer old-access'],
+    ]);
+    expectSession(transient ? 'old-access' : null, transient ? 'old-refresh' : null);
+  });
+
+  it.each([200, 403])('preserves a newer principal after refresh returns %i late', async status => {
+    let originalError: AxiosError | undefined;
+    const attempts = serve(async config => {
+      if (config.url === '/auth/refresh') {
+        localStorage.setItem('auth_token', 'access-b');
+        localStorage.setItem('refresh_token', 'refresh-b');
+        queryClient.clear();
+        sessionStorage.removeItem(pendingKey);
+        queryClient.setQueryData(['private-b'], 'marker-b');
+        sessionStorage.setItem(worldTurnPendingStorageKey('user-b', 'novel-b'), 'pending-b');
+        if (status === 403) throw apiError(config, status, 'refresh_failed');
+        return {
+          status, statusText: 'OK', headers: {}, config,
+          data: { access_token: 'late-access', refresh_token: 'late-refresh' },
+        };
+      }
+      originalError = apiError(config, 401, 'initial_unauthorized');
+      throw originalError;
+    });
+
+    const request = apiClient.get('/novels');
+    if (status === 200) {
+      await expect(request).rejects.toThrow(/principal changed/i);
+    } else {
+      const error: unknown = await request.catch((caught: unknown) => caught);
+      expect(error).toBe(originalError);
+    }
+
+    expect(attempts).toEqual([
+      ['/novels', 'Bearer old-access'],
+      ['/auth/refresh', 'Bearer old-access'],
+    ]);
+    expect(localStorage.getItem('auth_token')).toBe('access-b');
+    expect(localStorage.getItem('refresh_token')).toBe('refresh-b');
+    expect(queryClient.getQueryData(['private-b'])).toBe('marker-b');
+    expect(sessionStorage.getItem(worldTurnPendingStorageKey('user-b', 'novel-b'))).toBe('pending-b');
   });
 });

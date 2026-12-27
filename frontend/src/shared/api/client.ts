@@ -193,17 +193,18 @@ apiClient.interceptors.response.use(
 
     if (canRefresh) {
       config._sessionRefreshAttempted = true;
+      let accessToken: string | undefined;
       try {
-        const accessToken = await refreshSessionForAccessToken(failedAccessToken);
-        config.headers = AxiosHeaders.from(config.headers);
-        config.headers.set('Authorization', `Bearer ${accessToken}`);
-        return await apiClient.request(config);
+        accessToken = await refreshSessionForAccessToken(failedAccessToken);
       } catch (refreshError) {
         if (!isDefinitiveRefreshRejection(refreshError)) {
           return Promise.reject(refreshError);
         }
-        // The failing request is invalidated only when it still belongs to the
-        // current principal. A late response from an older principal is inert.
+      }
+      if (accessToken !== undefined) {
+        config.headers = AxiosHeaders.from(config.headers);
+        config.headers.set('Authorization', `Bearer ${accessToken}`);
+        return apiClient.request(config);
       }
     }
 

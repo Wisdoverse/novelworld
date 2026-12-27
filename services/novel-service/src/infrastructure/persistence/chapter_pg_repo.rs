@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::prelude::FromRow;
@@ -409,6 +409,26 @@ impl ChapterRepository for ChapterPgRepository {
         .await?;
 
         Ok(row.map(Chapter::from))
+    }
+
+    async fn find_by_numbers(&self, novel_id: Uuid, numbers: &[i32]) -> Result<Vec<Chapter>> {
+        if numbers.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let rows = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sqlx::query_as::<_, ChapterRow>(
+                "SELECT * FROM chapters WHERE novel_id = $1 AND chapter_number = ANY($2)",
+            )
+            .bind(novel_id)
+            .bind(numbers)
+            .fetch_all(&self.pool),
+        )
+        .await
+        .context("chapter evidence read deadline exceeded")??;
+
+        Ok(rows.into_iter().map(Chapter::from).collect())
     }
 
     async fn search_lore(

@@ -48,7 +48,7 @@ use crate::domain::services::{
 use crate::domain::services::{
     character_extractor::{
         build_chunk_extraction_prompt, build_extraction_prompt,
-        build_representative_sample_with_limit, build_scan_plan, chunk_response_schema,
+        build_representative_sample_and_source_bytes, build_scan_plan, chunk_response_schema,
         count_scan_chunks, find_first_appearance, json_object_payload, merge_extractions,
         needs_chunk_scan, source_name_offset, summary_response_schema, validate_chunk_extraction,
         validate_extraction, ChunkExtractionResult, ExtractionResult, ScanChunk,
@@ -172,8 +172,20 @@ async fn extract_character_summary(
     title: &str,
     chapters: &[Chapter],
 ) -> Result<ExtractionResult> {
+    let mut last_truncation = None;
     for sample_limit in [8_000, 4_000, 2_000] {
-        let sample_text = build_representative_sample_with_limit(chapters, sample_limit);
+        let (sample_text, source_bytes) =
+            build_representative_sample_and_source_bytes(chapters, sample_limit);
+        if let Some((previous_source_bytes, _)) = &last_truncation {
+            if source_bytes == 0 || source_bytes >= *previous_source_bytes {
+                continue;
+            }
+            warn!(
+                sample_limit,
+                reason = "character_summary_truncated",
+                "retrying smaller character summary sample"
+            );
+        }
         let prompt = build_extraction_prompt(title, &sample_text);
         match validated_json(
             llm,
@@ -187,19 +199,15 @@ async fn extract_character_summary(
         .await
         {
             Ok(result) => return Ok(result),
-            Err(error)
-                if import_error::<LlmOutputTruncated>(&error).is_some() && sample_limit > 2_000 =>
-            {
-                warn!(
-                    sample_limit,
-                    reason = "character_summary_truncated",
-                    "retrying smaller character summary sample"
-                );
+            Err(error) if import_error::<LlmOutputTruncated>(&error).is_some() => {
+                last_truncation = Some((source_bytes, error));
             }
             Err(error) => return Err(error),
         }
     }
-    unreachable!("bounded summary fallback returns or succeeds")
+    Err(last_truncation
+        .expect("the first summary dispatch returned truncation")
+        .1)
 }
 
 async fn extract_character_scan_chunk(
@@ -309,6 +317,195 @@ mod validated_json_tests {
             .unwrap_err();
         assert!(error.is::<ImportBudgetExceeded>());
         assert_eq!(llm.0.load(Ordering::Relaxed), 1);
+    }
+
+    const VALID_SUMMARY: &str =
+        r#"{"characters":[],"relationships":[],"world_summary":"world","genre":"fantasy"}"#;
+
+    struct SummaryScript {
+        replies: Mutex<VecDeque<Result<String>>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl SummaryScript {
+        fn new(replies: impl IntoIterator<Item = Result<String>>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into_iter().collect()),
+                prompts: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn assert_prompts(&self, expected: &[String]) {
+            assert!(
+                self.replies.lock().unwrap().is_empty(),
+                "script not exhausted"
+            );
+            let prompts = self.prompts.lock().unwrap();
+            assert_eq!(prompts.len(), expected.len(), "summary dispatch count");
+            for (index, (prompt, expected)) in prompts.iter().zip(expected).enumerate() {
+                assert!(
+                    prompt == expected,
+                    "wrong summary prompt at dispatch {index}"
+                );
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmPort for SummaryScript {
+        async fn chat_json(&self, _: Uuid, _: NovelLlmTask, _: &str) -> Result<String> {
+            panic!("summary dispatch must use the schema-aware port");
+        }
+
+        async fn chat_json_with_schema(
+            &self,
+            user_id: Uuid,
+            task: NovelLlmTask,
+            prompt: &str,
+            name: &str,
+            schema: &serde_json::Value,
+        ) -> Result<String> {
+            assert_eq!(user_id, Uuid::nil());
+            assert!(matches!(task, NovelLlmTask::CharacterExtraction));
+            assert_eq!(name, CHARACTER_SUMMARY_SCHEMA_VERSION);
+            assert_eq!(*schema, summary_response_schema());
+            self.prompts.lock().unwrap().push(prompt.into());
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected summary dispatch")
+        }
+    }
+
+    fn summary_truncated(dispatch: usize) -> Result<String> {
+        Err(LlmOutputTruncated(anyhow::anyhow!("output limit at dispatch {dispatch}")).into())
+    }
+
+    #[tokio::test]
+    async fn character_summary_only_dispatches_distinct_nonempty_samples() {
+        for (chars, expected_chars) in [
+            (100, &[100][..]),
+            (661, &[661]),
+            (662, &[662]),
+            (663, &[663, 662]),
+            (1_000, &[1_000, 662]),
+            (1_328, &[1_328, 662]),
+            (1_329, &[1_329, 662]),
+            (1_330, &[1_330, 1_329, 662]),
+            (1_600, &[1_600, 1_329, 662]),
+            (2_661, &[2_661, 1_329, 662]),
+            (2_662, &[2_662, 1_329, 662]),
+            (2_663, &[2_662, 1_329, 662]),
+        ] {
+            let chapters = [Chapter::new(Uuid::nil(), 7, None, "漢".repeat(chars))];
+            let llm = SummaryScript::new((1..=expected_chars.len()).map(summary_truncated));
+            let budget = ImportLlmDispatchBudget::new(4);
+            let error = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+                .await
+                .unwrap_err();
+            let truncated = import_error::<LlmOutputTruncated>(&error).unwrap();
+            assert_eq!(
+                truncated.0.to_string(),
+                format!("output limit at dispatch {}", expected_chars.len())
+            );
+            let expected = expected_chars
+                .iter()
+                .map(|&len| {
+                    build_extraction_prompt("test", &format!("Chapter 7:\n{}", "漢".repeat(len)))
+                })
+                .collect::<Vec<_>>();
+            llm.assert_prompts(&expected);
+            assert_eq!(
+                budget.remaining.load(Ordering::Relaxed),
+                4 - expected.len(),
+                "{chars} Han characters"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn character_summary_skips_headers_only_fallback() {
+        let chapters: Vec<_> = (1..=142)
+            .map(|number| Chapter::new(Uuid::nil(), number, None, "漢".into()))
+            .collect();
+        let llm = SummaryScript::new([summary_truncated(1)]);
+        let budget = ImportLlmDispatchBudget::new(3);
+        let error = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+            .await
+            .unwrap_err();
+        assert!(import_error::<LlmOutputTruncated>(&error).is_some());
+        let sample = (1..=142)
+            .map(|number| format!("Chapter {number}:\n漢"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        llm.assert_prompts(&[build_extraction_prompt("test", &sample)]);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn character_summary_skips_equal_middle_and_charges_the_final_dispatch() {
+        let chapters = [Chapter::new(Uuid::nil(), 7, None, "漢".repeat(1_000))];
+        let ordinary =
+            build_extraction_prompt("test", &format!("Chapter 7:\n{}", "漢".repeat(1_000)));
+        let smaller = build_extraction_prompt("test", &format!("Chapter 7:\n{}", "漢".repeat(662)));
+
+        let llm = SummaryScript::new([summary_truncated(1), Ok(VALID_SUMMARY.into())]);
+        let budget = ImportLlmDispatchBudget::new(2);
+        let result = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+            .await
+            .unwrap();
+        assert_eq!(result.world_summary, "world");
+        llm.assert_prompts(&[ordinary.clone(), smaller]);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 0);
+
+        let llm = SummaryScript::new([summary_truncated(1)]);
+        let budget = ImportLlmDispatchBudget::new(1);
+        let error = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+            .await
+            .unwrap_err();
+        assert!(import_error::<ImportBudgetExceeded>(&error).is_some());
+        llm.assert_prompts(&[ordinary]);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn character_summary_preserves_ordinary_and_correction_dispatch() {
+        let chapters = [
+            Chapter::new(Uuid::nil(), 1, None, "é".repeat(3_000)),
+            Chapter::new(Uuid::nil(), 2, None, "Skipped chapter".into()),
+            Chapter::new(Uuid::nil(), 3, None, "漢".repeat(1_000)),
+            Chapter::new(Uuid::nil(), 4, None, "a".repeat(3_000)),
+        ];
+        let ordinary = build_extraction_prompt(
+            "test",
+            &format!(
+                "Chapter 1:\n{}\n\nChapter 3:\n{}\n\nChapter 4:\n{}",
+                "é".repeat(1_326),
+                "漢".repeat(884),
+                "a".repeat(2_653)
+            ),
+        );
+        let invalid = "{}";
+        let validation_error = serde_json::from_str::<ExtractionResult>(invalid).unwrap_err();
+        let correction = format!("{ordinary}\n\nCORRECTION REQUIRED: the previous response failed validation: {validation_error}. Return a new JSON object that fixes this error. Do not repeat the rejected value.");
+        let llm = SummaryScript::new([Ok(invalid.into()), Ok(VALID_SUMMARY.into())]);
+        let budget = ImportLlmDispatchBudget::new(3);
+        let result = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+            .await
+            .unwrap();
+        assert_eq!(result.world_summary, "world");
+        llm.assert_prompts(&[ordinary.clone(), correction]);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 1);
+
+        let llm = SummaryScript::new([Err(anyhow::anyhow!("synthetic transport failure"))]);
+        let budget = ImportLlmDispatchBudget::new(3);
+        let error = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "synthetic transport failure");
+        llm.assert_prompts(&[ordinary]);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 2);
     }
 
     struct InvalidThenValid {
@@ -877,6 +1074,10 @@ mod translation_tests {
             let mut chapter = Chapter::new(novel_id, number, None, self.content.clone());
             chapter.id = self.id;
             Ok(Some(chapter))
+        }
+
+        async fn find_by_numbers(&self, _: Uuid, _: &[i32]) -> Result<Vec<Chapter>> {
+            unreachable!("translation only looks up a single chapter")
         }
 
         async fn search_lore(
@@ -2625,6 +2826,14 @@ impl NovelCommandHandler {
                     async move {
                         let chunk_index = i32::try_from(chunk.chunk_index)
                             .map_err(|_| anyhow::anyhow!("canon chunk index exceeds i32"))?;
+                        let parse = |raw: &str| {
+                            let mut extraction = canon_story_extractor::parse_chunk(raw, &chunk)?;
+                            canon_story_extractor::canonicalize_character_references(
+                                &mut extraction,
+                                characters,
+                            )?;
+                            Ok::<_, canon_story_extractor::CanonExtractionError>(extraction)
+                        };
                         if let Some(checkpoint) = canon_repo
                             .find_import_checkpoint(
                                 novel_id,
@@ -2636,15 +2845,7 @@ impl NovelCommandHandler {
                             )
                             .await?
                         {
-                            match canon_story_extractor::parse_chunk(&checkpoint, &chunk).and_then(
-                                |mut extraction| {
-                                    canon_story_extractor::canonicalize_character_references(
-                                        &mut extraction,
-                                        characters,
-                                    )?;
-                                    Ok(extraction)
-                                },
-                            ) {
+                            match parse(&checkpoint) {
                                 Ok(extraction) => {
                                     info!(
                                         novel_id = %novel_id,
@@ -2685,15 +2886,7 @@ impl NovelCommandHandler {
                                 )
                                 .await
                                 .map_err(CanonProviderFailed)?;
-                            match canon_story_extractor::parse_chunk(&raw, &chunk).and_then(
-                                |mut extraction| {
-                                    canon_story_extractor::canonicalize_character_references(
-                                        &mut extraction,
-                                        characters,
-                                    )?;
-                                    Ok(extraction)
-                                },
-                            ) {
+                            match parse(&raw) {
                                 Ok(parsed) => {
                                     extraction = Some(parsed);
                                     break;
@@ -3650,17 +3843,25 @@ impl ReadingProgressHandler {
         novel_id: Uuid,
         chapter_numbers: HashSet<i32>,
     ) -> std::result::Result<HashMap<i32, Chapter>, ReadingProgressError> {
-        let mut chapter_numbers = chapter_numbers.into_iter().collect::<Vec<_>>();
-        chapter_numbers.sort_unstable();
-        let mut chapters = HashMap::with_capacity(chapter_numbers.len());
-        for chapter_number in chapter_numbers {
-            if let Some(chapter) = self
-                .chapter_repo
-                .find_by_number(novel_id, chapter_number)
-                .await
-                .map_err(ReadingProgressError::Internal)?
+        if chapter_numbers.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let numbers = chapter_numbers.iter().copied().collect::<Vec<_>>();
+        let rows = self
+            .chapter_repo
+            .find_by_numbers(novel_id, &numbers)
+            .await
+            .map_err(ReadingProgressError::Internal)?;
+        let mut chapters = HashMap::with_capacity(rows.len());
+        for chapter in rows {
+            let number = chapter.chapter_number;
+            if chapter.novel_id != novel_id
+                || !chapter_numbers.contains(&number)
+                || chapters.insert(number, chapter).is_some()
             {
-                chapters.insert(chapter_number, chapter);
+                return Err(ReadingProgressError::Internal(anyhow::anyhow!(
+                    "chapter evidence query returned invalid rows"
+                )));
             }
         }
         Ok(chapters)
@@ -4134,13 +4335,6 @@ impl ReadingProgressHandler {
                 );
             }
             let chapters = self.source_chapters_for(novel_id, chapter_numbers).await?;
-            if chapters.iter().any(|(number, chapter)| {
-                chapter.novel_id != novel_id || chapter.chapter_number != *number
-            }) {
-                return Err(ReadingProgressError::Internal(anyhow::anyhow!(
-                    "source relationship chapter scope is invalid"
-                )));
-            }
             let names = known_character_names(&characters);
             let proven = characters
                 .iter()
@@ -4748,6 +4942,7 @@ mod reading_progress_handler_tests {
 
     struct TestChapterRepository {
         chapters: HashMap<i32, Chapter>,
+        batch_result: Option<Result<Vec<Chapter>, &'static str>>,
         calls: CallLog,
     }
 
@@ -4781,6 +4976,21 @@ mod reading_progress_handler_tests {
                 .get(&number)
                 .filter(|chapter| chapter.novel_id == novel_id)
                 .cloned())
+        }
+
+        async fn find_by_numbers(&self, novel_id: Uuid, numbers: &[i32]) -> Result<Vec<Chapter>> {
+            let mut numbers = numbers.to_vec();
+            numbers.sort_unstable();
+            self.calls.push(format!("evidence:{numbers:?}"));
+            if let Some(result) = &self.batch_result {
+                return result.clone().map_err(anyhow::Error::msg);
+            }
+            Ok(numbers
+                .iter()
+                .filter_map(|number| self.chapters.get(number))
+                .filter(|chapter| chapter.novel_id == novel_id)
+                .cloned()
+                .collect())
         }
 
         async fn search_lore(
@@ -4926,6 +5136,14 @@ mod reading_progress_handler_tests {
                 .as_ref()
                 .filter(|model| model.novel_id == novel_id)
                 .cloned())
+        }
+        async fn find_series_clues(
+            &self,
+            _: &[Uuid],
+        ) -> Result<
+            std::collections::BTreeMap<Uuid, crate::domain::services::series_matching::BookClues>,
+        > {
+            unreachable!("unused test repository method")
         }
         async fn begin_game_rule_generation(
             &self,
@@ -5110,6 +5328,7 @@ mod reading_progress_handler_tests {
                 .into_iter()
                 .map(|chapter| (chapter.chapter_number, chapter))
                 .collect(),
+            batch_result: None,
             calls: calls.clone(),
         });
         let character_repo = Arc::new(TestCharacterRepository {
@@ -5344,7 +5563,7 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:1",
             "chapter:1",
-            "chapter:1",
+            "evidence:[1]",
             "novel",
             "progress:1",
         ]);
@@ -5372,7 +5591,7 @@ mod reading_progress_handler_tests {
             "characters",
             "progress:1",
             "chapter:1",
-            "chapter:1",
+            "evidence:[1]",
             "novel",
             "progress:1",
         ]);
@@ -5500,6 +5719,59 @@ mod reading_progress_handler_tests {
     }
 
     #[tokio::test]
+    async fn source_chapter_batch_omits_missing_rows_and_rejects_bad_results() {
+        let novel_id = Uuid::new_v4();
+        let chapter = Chapter::new(novel_id, 3, None, "Third chapter".into());
+        let (mut handler, calls, _, _, _) = handler(
+            ready_novel(novel_id, 3),
+            &[],
+            vec![],
+            vec![chapter.clone()],
+            vec![],
+        );
+        assert!(handler
+            .source_chapters_for(novel_id, HashSet::new())
+            .await
+            .unwrap()
+            .is_empty());
+        calls.assert_eq(&[]);
+
+        let chapters = handler
+            .source_chapters_for(novel_id, HashSet::from([1, 3]))
+            .await
+            .unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[&3].id, chapter.id);
+        calls.assert_eq(&["evidence:[1, 3]"]);
+
+        for result in [
+            Ok(vec![Chapter::new(
+                Uuid::new_v4(),
+                3,
+                None,
+                "Foreign".into(),
+            )]),
+            Ok(vec![Chapter::new(novel_id, 2, None, "Unexpected".into())]),
+            Ok(vec![chapter.clone(), chapter]),
+            Err("database unavailable"),
+        ] {
+            calls.clear();
+            handler.chapter_repo = Arc::new(TestChapterRepository {
+                chapters: HashMap::new(),
+                batch_result: Some(result),
+                calls: calls.clone(),
+            });
+            assert!(matches!(
+                handler
+                    .source_chapters_for(novel_id, HashSet::from([1, 3]))
+                    .await,
+                Err(ReadingProgressError::Internal(_))
+            ));
+            calls.assert_eq(&["evidence:[1, 3]"]);
+        }
+    }
+
+    #[tokio::test]
     async fn source_relationship_graph_is_scoped_and_rechecks_progress_after_source_io() {
         let novel_id = Uuid::new_v4();
         let partial_user = Uuid::new_v4();
@@ -5562,7 +5834,7 @@ mod reading_progress_handler_tests {
             "chapter:1",
             "canon:1",
             "characters",
-            "chapter:1",
+            "evidence:[1]",
             "novel",
             "progress:1",
         ]);
@@ -5579,8 +5851,7 @@ mod reading_progress_handler_tests {
             "chapter:2",
             "canon:1",
             "characters",
-            "chapter:1",
-            "chapter:2",
+            "evidence:[1, 2]",
             "novel",
             "progress:1",
         ]);
@@ -5791,7 +6062,7 @@ mod reading_progress_handler_tests {
             "progress:1",
             "chapter:1",
             "characters",
-            "chapter:1",
+            "evidence:[1]",
             "progress:1",
         ]);
     }
@@ -5879,6 +6150,7 @@ mod reading_progress_handler_tests {
                         .into_iter()
                         .map(|chapter| (chapter.chapter_number, chapter))
                         .collect(),
+                    batch_result: None,
                     calls: calls.clone(),
                 }),
                 character_repo: Arc::new(TestCharacterRepository {
