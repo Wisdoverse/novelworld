@@ -291,6 +291,15 @@ cargo test --locked -p agent-service --lib nonstreaming_completion_keeps_its_lea
 cargo test --locked -p agent-service --lib lease_loss_aborts_a_blocked_commit
 ```
 
+Run the Agent chat revision histories with
+`cargo test --locked -p agent-service --lib chat_world_revision_histories`.
+Both chat paths cover stable and unavailable final context and each single-byte
+revision change with either updated branch facts or no branch context. The histories
+check the captured prompt, failed attempts, stream termination, and same-key retry.
+They use a scripted model and a fixed sequence of context reads. Real
+PostgreSQL race coverage lives in the integration suite. Provider quality
+requires separate evidence.
+
 For monitoring configuration or notification changes, run:
 
 ```bash
