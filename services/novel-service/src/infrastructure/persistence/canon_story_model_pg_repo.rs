@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -16,6 +17,7 @@ use crate::domain::{
         BeginGameRuleGeneration, CanonExtractionCheckpoint, CanonStoryModelRepository,
         MAX_GAME_RULE_GENERATION_ATTEMPTS,
     },
+    services::series_matching::BookClues,
 };
 
 pub struct PgCanonStoryModelRepository {
@@ -224,6 +226,32 @@ impl CanonStoryModelRepository for PgCanonStoryModelRepository {
         .fetch_optional(&self.pool)
         .await?;
         row.map(CanonStoryModelRow::into_domain).transpose()
+    }
+
+    async fn find_series_clues(&self, novel_ids: &[Uuid]) -> Result<BTreeMap<Uuid, BookClues>> {
+        let mut clues = novel_ids
+            .iter()
+            .map(|&id| (id, BookClues::default()))
+            .collect::<BTreeMap<_, _>>();
+        let mut rows = sqlx::query_as::<_, CanonStoryModelRow>(
+            r#"SELECT latest.*
+               FROM unnest($1::uuid[]) AS scope(novel_id)
+               CROSS JOIN LATERAL (
+                   SELECT id, novel_id, model_version, schema_version,
+                          prompt_version, content, created_at
+                   FROM canon_story_models
+                   WHERE novel_id = scope.novel_id
+                   ORDER BY model_version DESC
+                   LIMIT 1
+               ) AS latest"#,
+        )
+        .bind(novel_ids)
+        .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await? {
+            let model = row.into_domain()?;
+            clues.insert(model.novel_id, BookClues::from_model(&model));
+        }
+        Ok(clues)
     }
 
     async fn begin_game_rule_generation(
