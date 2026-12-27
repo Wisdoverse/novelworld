@@ -129,6 +129,8 @@ export function useWorldTurnConfirmation(
           && (confirmation.memory_projection_status === 'saved'
             || confirmation.memory_projection_status === 'skipped'));
       if (!terminal) return { confirmation };
+      const key = narrativeKeys.openWorld(novelId);
+      const beforeRefresh = queryClient.getQueryState<OpenWorldView | null>(key);
       try {
         const { data: refreshedWorld } = await apiClient.get<OpenWorldView>(
           `/narrative/${novelId}/world`, { signal, timeout: 5_000 },
@@ -137,11 +139,13 @@ export function useWorldTurnConfirmation(
         if (!isOpenWorldInScope(refreshedWorld, userId, novelId)) {
           throw new WorldTurnConfirmationUnknownError('The latest world belongs to another reader');
         }
-        // A cancelled query or cleared session must never repopulate another
-        // principal's world cache with a late confirmation response.
-        const key = narrativeKeys.openWorld(novelId);
-        const current = queryClient.getQueryData<OpenWorldView | null>(key);
+        const currentState = queryClient.getQueryState<OpenWorldView | null>(key);
+        const current = currentState?.data;
         if (!isOpenWorldInScope(current, userId, novelId)
+          || current !== beforeRefresh?.data
+          // An equivalent read can confirm an unresolved request without changing the cache reference.
+          || (currentState?.dataUpdateCount !== beforeRefresh?.dataUpdateCount
+            && (current.recoverable_turn || current.journal.some(entry => entry.memory_projection_status === 'pending')))
           || current.session.turn_number > refreshedWorld.session.turn_number
           || Date.parse(current.world_state.updated_at) > Date.parse(refreshedWorld.world_state.updated_at)) {
           return { confirmation };

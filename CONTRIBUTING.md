@@ -548,6 +548,11 @@ It does not prove that a feature has the correct semantic owner, that runtime
 loading succeeds, or that user-visible behavior is correct; type, unit, build,
 and applicable browser gates remain required.
 
+Run `pnpm test PlayerEntryForm` to check the original-player form with
+`requestSubmit()`. The component tests inspect the exact callback payload and
+verify that blocked forms make no callback. The template and submit mutations
+are mocked. Browser checks cover the player entry flow against scripted routes.
+
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
 changes. Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:

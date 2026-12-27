@@ -5,13 +5,28 @@ pub const SERIES_MATCH_PROMPT_VERSION: &str = "series-match-v3";
 // ponytail: 256-name ceiling; use a bounded overlap scan if real shelves exceed it.
 pub const MAX_PRIVATE_NAMES_PER_BOOK: usize = 256;
 
-pub fn chapter_one_entities(model: &CanonStoryModel) -> Vec<String> {
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct BookClues {
+    pub chapter_one: Vec<String>,
+    pub private_all: Option<Vec<String>>,
+}
+
+impl BookClues {
+    pub fn from_model(model: &CanonStoryModel) -> Self {
+        Self {
+            chapter_one: chapter_one_entities(model),
+            private_all: whole_book_entities(model),
+        }
+    }
+}
+
+fn chapter_one_entities(model: &CanonStoryModel) -> Vec<String> {
     attested_names(model, true, 6).expect("chapter-one names are capped")
 }
 
 /// Private matching evidence. The application never puts these names in a
 /// provider projection or response; some are first attested after chapter 1.
-pub fn whole_book_entities(model: &CanonStoryModel) -> Option<Vec<String>> {
+fn whole_book_entities(model: &CanonStoryModel) -> Option<Vec<String>> {
     attested_names(model, false, MAX_PRIVATE_NAMES_PER_BOOK)
 }
 
@@ -219,18 +234,22 @@ mod tests {
             whole_book_entities(&model).unwrap(),
             vec!["伦敦", "后文秘密", "混合秘密"]
         );
-        for index in 0..MAX_PRIVATE_NAMES_PER_BOOK {
-            let name = format!("后续地点{index}");
+        for count in 4..=257 {
+            let name = format!("后续地点{count}");
             model.content.locations.push(CanonLocation {
                 id: name.clone(),
                 name: name.clone(),
                 description: "source".into(),
                 evidence: evidence(&[9], &name),
             });
-            if index == 193 {
-                assert_eq!(whole_book_entities(&model).unwrap().len(), 197);
+            if [128, 129, 197, 255, 256, 257].contains(&count) {
+                let clues = BookClues::from_model(&model);
+                assert_eq!(clues.chapter_one, ["伦敦"]);
+                assert_eq!(
+                    clues.private_all.as_ref().map(Vec::len),
+                    (count <= 256).then_some(count)
+                );
             }
         }
-        assert!(whole_book_entities(&model).is_none());
     }
 }
