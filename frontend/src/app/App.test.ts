@@ -1,10 +1,9 @@
-import { beforeEach as beforeLocaleTest } from 'vitest';
 import { setLocale } from '@/shared/lib/i18n';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAuthStore } from '@/features/auth';
 import { useChatStore } from '@/features/character-chat';
 import { apiClient } from '@/shared/api/client';
@@ -33,10 +32,10 @@ vi.mock('@/pages/reader', () => {
 });
 
 
-function renderAppRoutes(initialEntries = ['/']) {
+function renderAppRoutes(initialEntries = ['/'], client = new QueryClient()) {
   return render(React.createElement(
     QueryClientProvider,
-    { client: new QueryClient() },
+    { client },
     React.createElement(
       MemoryRouter,
       { initialEntries },
@@ -47,6 +46,7 @@ function renderAppRoutes(initialEntries = ['/']) {
 
 beforeEach(() => {
   localStorage.clear();
+  setLocale('zh-CN');
   useAuthStore.setState({ user: null, loading: false, authStatus: 'idle' });
 });
 
@@ -168,21 +168,6 @@ describe('setup status', () => {
     request.mockRestore();
   });
 
-  it('routes the journey registration destination to registration mode', async () => {
-    // Module transformation is setup, not the route/auth behavior under test.
-    await import('@/pages/home');
-    await import('@/pages/login');
-    const request = vi.spyOn(apiClient, 'get').mockResolvedValue({
-      data: { contract: 4, configured: true, admin_configured: true, llm_configured: false },
-    });
-    renderAppRoutes();
-
-    expect(await screen.findByRole('heading', { name: /进入故事.*成为其中的玩家/ })).toBeTruthy();
-    fireEvent.click(await screen.findByRole('button', { name: /开始你的旅程/ }));
-    expect(await screen.findByRole('heading', { name: '创建账号' })).toBeTruthy();
-    request.mockRestore();
-  });
-
   it('restores an authenticated session before guarding a refreshed shelf route', async () => {
     localStorage.setItem('auth_token', 'stored-token');
     useAuthStore.setState({ user: null });
@@ -273,6 +258,66 @@ describe('setup status', () => {
   }, 15_000);
 });
 
+describe.each([
+  {
+    locale: 'zh-CN',
+    homeHeading: /进入故事.*成为其中的玩家/,
+    startButton: /开始你的旅程/,
+    registerHeading: '创建账号',
+    loginHeading: '登录 NovelWorld',
+  },
+  {
+    locale: 'en',
+    homeHeading: /Enter the story,.*become a player/,
+    startButton: 'Start your journey',
+    registerHeading: 'Create account',
+    loginHeading: 'Sign in to NovelWorld',
+  },
+] as const)('signed-out routes ($locale)', ({
+  locale, homeHeading, startButton, registerHeading, loginHeading,
+}) => {
+  beforeAll(async () => {
+    await Promise.all([import('@/pages/home'), import('@/pages/login')]);
+  });
+  beforeEach(() => setLocale(locale));
+  afterEach(() => vi.restoreAllMocks());
+
+  async function renderConfiguredRoute(path: string, page: Promise<unknown>) {
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      data: { contract: 4, configured: true, admin_configured: true, llm_configured: false },
+    });
+    const client = new QueryClient();
+    renderAppRoutes([path], client);
+
+    const setup = client.getQueryCache().find({ queryKey: runtimeConfigKeys.setup })?.promise;
+    expect(setup).toBeDefined();
+    await act(async () => {
+      await Promise.all([setup, page]);
+      await new Promise<void>(resolve => notifyManager.schedule(resolve));
+    });
+  }
+
+  it('opens registration from the home start button', async () => {
+    await renderConfiguredRoute('/', import('@/pages/home'));
+
+    expect(screen.getByRole('heading', { name: homeHeading })).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: startButton }));
+      await import('@/pages/login');
+    });
+
+    expect(screen.getByRole('heading', { name: registerHeading })).toBeTruthy();
+  });
+
+  it.each([
+    ['/register', registerHeading],
+    ['/login', loginHeading],
+  ])('uses the correct mode when opening %s directly', async (path, heading) => {
+    await renderConfiguredRoute(path, import('@/pages/login'));
+    expect(screen.getByRole('heading', { name: heading })).toBeTruthy();
+  });
+});
+
 it('only mounts a pending reader for the current route and principal', async () => {
   const request = vi.spyOn(apiClient, 'get').mockImplementation(async (url) => {
     if (url === '/setup/status') {
@@ -317,6 +362,3 @@ it('only mounts a pending reader for the current route and principal', async () 
   expect(await screen.findByText('reader for principal-b')).toBeTruthy();
   request.mockRestore();
 });
-
-// Retain Chinese journey assertions; English defaults have separate coverage.
-beforeLocaleTest(() => setLocale('zh-CN'));

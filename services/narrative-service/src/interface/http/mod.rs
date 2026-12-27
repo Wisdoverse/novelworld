@@ -1205,91 +1205,78 @@ mod principal_contract_tests {
     }
 
     #[tokio::test]
-    async fn game_rule_generation_errors_preserve_retry_and_budget_contracts() {
-        let in_progress = narrative_error_response(NarrativeError::GameRulesInProgress {
-            retry_after_seconds: 5,
-        });
-        assert_eq!(in_progress.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            in_progress.headers().get(RETRY_AFTER).unwrap(),
-            HeaderValue::from_static("5"),
-        );
-        let body = axum::body::to_bytes(in_progress.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({
-                "error": {
-                    "code": "game_rule_generation_in_progress",
-                    "message": "Game rule template generation is in progress"
-                }
-            }),
-        );
-
-        let exhausted = narrative_error_response(NarrativeError::GameRulesExhausted);
-        assert_eq!(exhausted.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let body = axum::body::to_bytes(exhausted.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({
-                "error": {
-                    "code": "game_rule_generation_exhausted",
-                    "message": "Game rule template generation budget is exhausted"
-                }
-            }),
-        );
-    }
-
-    #[tokio::test]
-    async fn game_rules_hidden_by_progress_return_a_content_free_422() {
-        let response = narrative_error_response(NarrativeError::GameRulesUnavailableAtProgress);
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(!response.headers().contains_key(RETRY_AFTER));
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({"error": {
-                "code": "game_rules_unavailable_at_progress",
-                "message": "Game rules are not yet available at current reading progress"
-            }}),
-        );
-    }
-
-    #[tokio::test]
-    async fn insufficient_canonical_sources_return_a_content_free_422() {
-        let response = narrative_error_response(NarrativeError::GameRuleSourcesUnavailable);
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({"error": {
-                "code": "game_rule_sources_unavailable",
-                "message": "Canonical sources cannot support game rules"
-            }}),
-        );
-    }
-
-    #[tokio::test]
-    async fn unavailable_canon_returns_a_stable_content_free_conflict() {
-        let response = narrative_error_response(NarrativeError::GameRuleCanonUnavailable);
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({"error": {
-                "code": "canon_unavailable",
-                "message": "Canonical novel analysis is not ready"
-            }}),
-        );
+    async fn game_rule_errors_keep_the_exact_public_response() {
+        let conflict = StatusCode::CONFLICT;
+        let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+        for (error, status, code, message, retry_after) in [
+            (
+                NarrativeError::GameRulesInProgress {
+                    retry_after_seconds: 5,
+                },
+                conflict,
+                "game_rule_generation_in_progress",
+                "Game rule template generation is in progress",
+                Some("5"),
+            ),
+            (
+                NarrativeError::GameRulesExhausted,
+                unprocessable,
+                "game_rule_generation_exhausted",
+                "Game rule template generation budget is exhausted",
+                None,
+            ),
+            (
+                NarrativeError::GameRulesUnavailableAtProgress,
+                unprocessable,
+                "game_rules_unavailable_at_progress",
+                "Game rules are not yet available at current reading progress",
+                None,
+            ),
+            (
+                NarrativeError::GameRuleSourcesUnavailable,
+                unprocessable,
+                "game_rule_sources_unavailable",
+                "Canonical sources cannot support game rules",
+                None,
+            ),
+            (
+                NarrativeError::GameRuleCanonUnavailable,
+                conflict,
+                "canon_unavailable",
+                "Canonical novel analysis is not ready",
+                None,
+            ),
+            (
+                NarrativeError::SeriesSourcePending,
+                conflict,
+                "series_rule_source_unavailable",
+                "Generate advanced rules in the source novel first",
+                None,
+            ),
+            (
+                NarrativeError::SeriesBackgroundPending,
+                conflict,
+                "series_background_pending",
+                "Confirm the shared series background before using shared rules",
+                None,
+            ),
+        ] {
+            let response = narrative_error_response(error);
+            assert_eq!(response.status(), status, "status for {code}");
+            assert_eq!(
+                response.headers().get(RETRY_AFTER),
+                retry_after.map(HeaderValue::from_static).as_ref(),
+                "Retry-After for {code}",
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"error": {"code": code, "message": message}}),
+                "body for {code}",
+            );
+        }
     }
 
     #[tokio::test]
