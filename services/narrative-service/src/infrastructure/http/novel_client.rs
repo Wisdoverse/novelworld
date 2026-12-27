@@ -845,45 +845,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_series_prerequisites_keep_specific_errors_across_http() {
-        use axum::{routing::post, Json, Router};
-
-        for (code, background_pending) in [
-            ("series_rule_source_unavailable", false),
-            ("series_background_pending", true),
-        ] {
-            let app = Router::new().route(
-                "/internal/novels/{id}/game-rules",
-                post(move || async move {
-                    (
-                        axum::http::StatusCode::CONFLICT,
-                        Json(serde_json::json!({"error": {"code": code}})),
-                    )
-                }),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let client = NovelServiceClient::new(format!("http://{address}"), "test-token".into());
-            let result = client
-                .request_game_rule_template(NOVEL_ID, USER_ID, BASIC_GAME_RULE_PROMPT_VERSION)
-                .await;
-            assert!(if background_pending {
-                matches!(
-                    result,
-                    Err(GameRuleTemplateRequestError::SeriesBackgroundPending)
-                )
-            } else {
-                matches!(
-                    result,
-                    Err(GameRuleTemplateRequestError::SeriesSourcePending)
-                )
-            });
-            server.abort();
-        }
-    }
-
-    #[tokio::test]
     async fn game_rule_http_calls_reject_a_different_returned_prompt_version() {
         use axum::{
             routing::{get, post},
@@ -1142,84 +1103,125 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn game_rules_progress_rejection_is_distinct_from_service_failure() {
-        use axum::{http::StatusCode, routing::post, Json, Router};
+    async fn game_rule_http_status_code_and_retry_hint_classify_errors() {
+        use axum::{
+            http::{HeaderMap, HeaderValue, StatusCode},
+            routing::post,
+            Json, Router,
+        };
+        use serde_json::json;
+        use std::mem::discriminant;
+        use GameRuleTemplateRequestError::*;
 
-        for (status, code, hidden, sources_unavailable, canon_unavailable) in [
+        const PRIVATE_DETAIL: &str = "private upstream detail";
+        let conflict = StatusCode::CONFLICT;
+        let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+        let cases = [
             (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "game_rules_unavailable_at_progress",
-                true,
-                false,
-                false,
+                unprocessable,
+                "game_rule_generation_exhausted",
+                Some(Exhausted),
             ),
             (
-                StatusCode::BAD_GATEWAY,
+                unprocessable,
                 "game_rules_unavailable_at_progress",
-                false,
-                false,
-                false,
+                Some(UnavailableAtProgress),
             ),
             (
-                StatusCode::UNPROCESSABLE_ENTITY,
+                unprocessable,
                 "game_rule_sources_unavailable",
-                false,
-                true,
-                false,
+                Some(SourcesUnavailable),
+            ),
+            (conflict, "canon_unavailable", Some(CanonUnavailable)),
+            (
+                conflict,
+                "series_rule_source_unavailable",
+                Some(SeriesSourcePending),
             ),
             (
-                StatusCode::CONFLICT,
-                "canon_unavailable",
-                false,
-                false,
-                true,
+                conflict,
+                "series_background_pending",
+                Some(SeriesBackgroundPending),
             ),
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "unknown_error",
-                false,
-                false,
-                false,
-            ),
-        ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let app = Router::new().route(
-                "/internal/novels/{id}/game-rules",
-                post(move || async move {
-                    (
-                        status,
-                        Json(serde_json::json!({"error": {
-                            "code": code, "message": "private upstream detail"
-                        }})),
-                    )
-                }),
-            );
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let client = NovelServiceClient::new(format!("http://{address}"), "test-token".into());
-            let error = client
-                .request_game_rule_template(
-                    NOVEL_ID,
-                    USER_ID,
-                    crate::domain::entities::game_rules::BASIC_GAME_RULE_PROMPT_VERSION,
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(
-                matches!(error, GameRuleTemplateRequestError::UnavailableAtProgress),
-                hidden
-            );
-            assert_eq!(
-                matches!(error, GameRuleTemplateRequestError::SourcesUnavailable),
-                sources_unavailable
-            );
-            assert_eq!(
-                matches!(error, GameRuleTemplateRequestError::CanonUnavailable),
-                canon_unavailable
-            );
-            assert!(!error.to_string().contains("private upstream detail"));
-            server.abort();
+            (conflict, "game_rule_generation_in_progress", None),
+            (unprocessable, "unknown_error", None),
+        ];
+
+        let reply = Arc::new(Mutex::new(None));
+        let next_reply = reply.clone();
+        let app = Router::new().route(
+            "/internal/novels/{id}/game-rules",
+            post(move || {
+                let response = next_reply.lock().unwrap().take().expect("scripted reply");
+                async move { response }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NovelServiceClient::new(format!("http://{address}"), "test-token".into());
+        let generic = discriminant(&Unavailable(anyhow!("unavailable")));
+
+        for (typed_status, code, typed_error) in cases {
+            for status in [conflict, unprocessable, StatusCode::BAD_GATEWAY] {
+                for (hint, delay) in [
+                    (None, None),
+                    (Some("5"), Some(5)),
+                    (Some("13"), Some(13)),
+                    (Some("0"), None),
+                    (Some("invalid"), None),
+                ] {
+                    let context = (status, code, hint);
+                    let mut headers = HeaderMap::new();
+                    if let Some(hint) = hint {
+                        headers.insert(RETRY_AFTER, HeaderValue::from_static(hint));
+                    }
+                    let mut body = json!({"error": {"code": code, "message": PRIVATE_DETAIL}});
+                    if status == conflict
+                        && hint.is_none()
+                        && matches!(
+                            typed_error,
+                            Some(SeriesSourcePending | SeriesBackgroundPending)
+                        )
+                    {
+                        body = json!({"error": {"code": code}});
+                    }
+                    *reply.lock().unwrap() = Some((status, headers, Json(body)));
+
+                    let error = client
+                        .request_game_rule_template(
+                            NOVEL_ID,
+                            USER_ID,
+                            BASIC_GAME_RULE_PROMPT_VERSION,
+                        )
+                        .await
+                        .unwrap_err();
+                    let delay = delay.filter(|_| status == conflict);
+                    let actual_delay = match error {
+                        InProgress {
+                            retry_after_seconds,
+                        } => Some(retry_after_seconds),
+                        _ => None,
+                    };
+                    assert_eq!(actual_delay, delay, "Retry-After for {context:?}");
+                    if delay.is_none() {
+                        let expected = typed_error
+                            .as_ref()
+                            .filter(|_| status == typed_status)
+                            .map_or(generic, discriminant);
+                        assert_eq!(
+                            discriminant(&error),
+                            expected,
+                            "classification for {context:?}: {error:?}"
+                        );
+                    }
+                    for detail in [error.to_string(), format!("{error:?}")] {
+                        assert!(!detail.contains(PRIVATE_DETAIL), "{context:?}");
+                    }
+                }
+            }
         }
+        server.abort();
     }
 
     fn progress() -> ReadingProgressResponse {
