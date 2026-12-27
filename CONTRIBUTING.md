@@ -117,6 +117,13 @@ Add one concise immutable comment for that event or decision.
 Before deleting an obsolete comment, preserve unique audit and no-rerun evidence.
 Before deletion, migrate inbound links.
 
+Start with the
+[historical repair evidence index](https://github.com/Wisdoverse/novelworld/issues/847).
+Record new evidence in the owning issue. Preserve the original commit and its
+parent. Name the predicate and its witness. Record the evidence class, bounds,
+and a counterexample or negative control. Keep mixed items open until each
+predicate has evidence.
+
 During the current private rapid-iteration phase,
 [human acceptance is not required](./docs/QUALIFICATION_POLICY.md#rapid-iteration-acceptance).
 Follow [small-team review](#small-team-review) and all affected automated/required
