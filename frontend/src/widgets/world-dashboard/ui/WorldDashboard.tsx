@@ -187,7 +187,7 @@ export function WorldDashboard({
   useEffect(() => {
     const data = confirmation.data;
     if (turn.isPending || confirmation.isFetching || confirmation.isError
-      || !pendingRequest || !data?.refreshedWorld
+      || serverPendingKey || !pendingRequest || !data?.refreshedWorld
       || data.confirmation.turn_id !== pendingRequest.idempotencyKey) return;
     const fresh = data.refreshedWorld;
     if (fresh.player.user_id !== view.player.user_id || fresh.player.novel_id !== novelId) return;
@@ -195,22 +195,16 @@ export function WorldDashboard({
     // form can accept an action against its turn number and source context.
     if (view.world_state.updated_at !== fresh.world_state.updated_at
       || view.session.turn_number !== fresh.session.turn_number) return;
-    const authoritative = pendingRequestFromView(fresh);
-    if (authoritative) {
-      if (authoritative.idempotencyKey !== pendingRequest.idempotencyKey) {
-        rememberPendingRequest(authoritative);
-      }
-      return;
-    }
+    if (pendingRequestFromView(fresh)) return;
     if (data.confirmation.status === 'completed'
       && fresh.session.turn_number < pendingRequest.expectedTurnNumber + 1) return;
     clearPendingRequest(pendingRequest.idempotencyKey);
     setError(data.confirmation.status === 'failed'
       ? { key: 'The action failed before it changed your world. You can choose a new action.' } : undefined);
-  }, [confirmation.data, confirmation.isFetching, confirmation.isError, pendingRequest?.idempotencyKey, storageKey, view, turn.isPending]);
+  }, [confirmation.data, confirmation.isFetching, confirmation.isError, pendingRequest?.idempotencyKey, serverPendingKey, storageKey, view, turn.isPending]);
 
   useEffect(() => {
-    if (pendingRequest && view.journal.some(entry => (
+    if (!serverPendingKey && pendingRequest && view.journal.some(entry => (
       entry.turn_id === pendingRequest.idempotencyKey
       && (entry.memory_projection_status === 'saved'
         || entry.memory_projection_status === 'skipped')
@@ -218,7 +212,7 @@ export function WorldDashboard({
       clearPendingRequest(pendingRequest.idempotencyKey);
       setError(undefined);
     }
-  }, [pendingRequest, view.journal]);
+  }, [pendingRequest, serverPendingKey, view.journal]);
 
   useEffect(() => {
     if (!pendingRequest?.idempotencyKey || !onRefresh) return;

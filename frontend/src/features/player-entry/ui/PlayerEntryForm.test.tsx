@@ -1,6 +1,5 @@
-import { beforeEach as beforeLocaleTest } from 'vitest';
 import { setLocale } from '@/shared/lib/i18n';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AxiosError } from 'axios';
 import type { GameRuleTemplate } from '@/shared/types';
@@ -32,8 +31,64 @@ vi.mock('@/entities/narrative', () => ({
   }),
 }));
 
+const narrativeRules = {
+  mode: 'narrative',
+  canon_model_version: null,
+  template_schema_version: null,
+  template_prompt_version: null,
+  attributes: {},
+};
+
+const advancedRules = {
+  mode: 'advanced',
+  canon_model_version: 3,
+  template_schema_version: 1,
+  template_prompt_version: 'game-rules-v1',
+};
+
+function renderEntry({
+  checkpointChapter = 1,
+  locations = [{ id: 'temple', name: '破庙' }],
+  background = '独自行走江湖',
+  capabilities = ['听风'],
+} = {}) {
+  const onSubmit = vi.fn().mockResolvedValue(undefined);
+  const props = {
+    novelId: 'novel',
+    checkpointChapter,
+    unlockedThroughChapter: checkpointChapter,
+    locations,
+    isPending: false,
+    isTimelineLocked: false,
+    onCheckpointChange: vi.fn(),
+    onSubmit,
+  };
+  const { rerender } = render(<PlayerEntryForm {...props} />);
+  fireEvent.change(screen.getByLabelText('名字'), { target: { value: '燕七' } });
+  fireEvent.change(screen.getByLabelText('背景'), { target: { value: background } });
+  fireEvent.change(screen.getByLabelText('能力（用逗号分隔）'), { target: { value: capabilities.join('，') } });
+  const button = screen.getByRole<HTMLButtonElement>('button', { name: '进入故事' });
+  return {
+    onSubmit,
+    rerender,
+    props,
+    button,
+    form: button.form!,
+    advanced: screen.getByRole('checkbox', { name: /启用小说专属 D20/ }),
+    input: {
+      checkpoint_chapter: checkpointChapter,
+      name: '燕七',
+      background,
+      capabilities,
+      location_id: locations[0]?.id ?? null,
+      inventory: [],
+    },
+  };
+}
+
 describe('PlayerEntryForm advanced rules', () => {
   beforeEach(() => {
+    setLocale('zh-CN');
     mocks.error = null;
     template.novel_id = 'novel';
     template.series = undefined;
@@ -41,209 +96,115 @@ describe('PlayerEntryForm advanced rules', () => {
     mocks.mutate.mockImplementation((_input, options) => options.onSuccess(template));
   });
 
-  it('creates a character without an initial location when none are available', async () => {
-    const onSubmit = vi.fn().mockResolvedValue(undefined);
-    render(
-      <PlayerEntryForm
-        novelId="novel"
-        checkpointChapter={1}
-        unlockedThroughChapter={1}
-        locations={[]}
-        isPending={false}
-        isTimelineLocked={false}
-        onCheckpointChange={vi.fn()}
-        onSubmit={onSubmit}
-      />,
-    );
-
-    expect((screen.getByRole('combobox', { name: /初始地点/ }) as HTMLSelectElement).value)
-      .toBe('');
-    expect(screen.getByRole('button', { name: '进入故事' }).hasAttribute('disabled')).toBe(false);
-    fireEvent.change(screen.getByLabelText('名字'), { target: { value: '燕七' } });
-    fireEvent.change(screen.getByLabelText('背景'), { target: { value: '独自行走江湖' } });
-    fireEvent.change(screen.getByLabelText('能力（用逗号分隔）'), { target: { value: '听风' } });
-    fireEvent.click(screen.getByRole('button', { name: '进入故事' }));
-
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
-      name: '燕七',
-      location_id: null,
-    })));
+  it.each([
+    { scenario: 'without locations', locations: [] },
+    { scenario: 'with a selectable location', locations: [{ id: 'temple', name: '破庙' }] },
+  ])('accepts an unspecified location $scenario', ({ locations }) => {
+    const { form, input, onSubmit, button } = renderEntry({ locations });
+    const startingLocation = screen.getByRole<HTMLSelectElement>('combobox', { name: /初始地点/ });
+    if (locations.length) fireEvent.change(startingLocation, { target: { value: '' } });
+    expect(startingLocation.value).toBe('');
+    expect(button.disabled).toBe(false);
+    act(() => form.requestSubmit());
+    expect(onSubmit.mock.calls).toEqual([[{ ...input, location_id: null, rules: narrativeRules }]]);
   });
 
-  it('explains locked rules and lets the reader return to narrative mode', () => {
-    mocks.error = new AxiosError('Request failed', undefined, undefined, undefined, {
-      status: 422,
-      data: { error: { code: 'game_rules_unavailable_at_progress', message: 'upstream message' } },
-    } as never);
-    render(
-      <PlayerEntryForm
-        novelId="novel"
-        checkpointChapter={1}
-        unlockedThroughChapter={1}
-        locations={[{ id: 'temple', name: '破庙' }]}
-        isPending={false}
-        isTimelineLocked={false}
-        onCheckpointChange={vi.fn()}
-        onSubmit={vi.fn()}
-      />,
-    );
-    const advanced = screen.getByRole('checkbox', { name: /启用小说专属 D20/ });
+  it.each([
+    ['game_rules_unavailable_at_progress', 422, '小说专属规则引用了尚未解锁的章节。请继续阅读后重试，也可关闭高级项，以纯叙事模式进入故事。'],
+    ['game_rule_sources_unavailable', 422, '当前小说的世界规则不足以生成基础检定。可关闭高级项，以纯叙事模式进入故事。'],
+    ['series_rule_source_unavailable', 409, '系列来源书的 D20 规则尚未生成。可先以纯叙事模式进入故事，或在书架的系列管理中生成来源书规则。'],
+    ['series_background_pending', 409, '请先在书架的系列管理中确认共享世界背景，再启用系列 D20 规则。也可关闭高级项，以纯叙事模式进入故事。'],
+    ['canon_unavailable', 409, '小说解析尚未完成，请等待解析成功后生成规则。'],
+  ])('blocks rejected template %s until the reader switches modes', (code, status, message) => {
+    mocks.mutate.mockImplementation(() => {
+      mocks.error = new AxiosError('Request failed', undefined, undefined, undefined, {
+        status,
+        data: { error: { code, message: 'upstream message' } },
+      } as never);
+    });
+    const { advanced, form, input, onSubmit, props, rerender, button } = renderEntry();
     fireEvent.click(advanced);
-    expect(screen.getByRole('alert').textContent).toContain('尚未解锁的章节');
+    expect(mocks.mutate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '生成小说专属规则' }));
+    rerender(<PlayerEntryForm {...props} />);
+    expect(screen.getByRole('alert').textContent).toBe(message);
     expect(screen.queryByText('upstream message')).toBeNull();
+    expect(form.checkValidity()).toBe(true);
+    act(() => form.requestSubmit());
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(button.disabled).toBe(true);
+
     fireEvent.click(advanced);
     expect(screen.queryByRole('alert')).toBeNull();
-    expect(screen.getByRole('button', { name: '进入故事' }).hasAttribute('disabled')).toBe(false);
-    expect(mocks.mutate).not.toHaveBeenCalled();
-  });
-
-  it('explains when canonical sources cannot support advanced rules', () => {
-    mocks.error = new AxiosError('Request failed', undefined, undefined, undefined, {
-      status: 422,
-      data: { error: { code: 'game_rule_sources_unavailable', message: 'upstream message' } },
-    } as never);
-    render(
-      <PlayerEntryForm
-        novelId="novel"
-        checkpointChapter={1}
-        unlockedThroughChapter={1}
-        locations={[{ id: 'temple', name: '破庙' }]}
-        isPending={false}
-        isTimelineLocked={false}
-        onCheckpointChange={vi.fn()}
-        onSubmit={vi.fn()}
-      />,
-    );
-    fireEvent.click(screen.getByRole('checkbox', { name: /启用小说专属 D20/ }));
-    expect(screen.getByRole('alert').textContent).toBe(
-      '当前小说的世界规则不足以生成基础检定。可关闭高级项，以纯叙事模式进入故事。',
-    );
-    expect(screen.queryByText('upstream message')).toBeNull();
-  });
-
-  it('keeps narrative entry available while series source rules are pending', () => {
-    mocks.error = new AxiosError('Request failed', undefined, undefined, undefined, {
-      status: 409,
-      data: { error: { code: 'series_rule_source_unavailable', message: 'upstream message' } },
-    } as never);
-    render(
-      <PlayerEntryForm
-        novelId="novel"
-        checkpointChapter={1}
-        unlockedThroughChapter={1}
-        locations={[{ id: 'temple', name: '破庙' }]}
-        isPending={false}
-        isTimelineLocked={false}
-        onCheckpointChange={vi.fn()}
-        onSubmit={vi.fn()}
-      />,
-    );
-    fireEvent.click(screen.getByRole('checkbox', { name: /启用小说专属 D20/ }));
-    expect(screen.getByRole('alert').textContent).toContain('系列来源书的 D20 规则尚未生成');
-    fireEvent.click(screen.getByRole('checkbox', { name: /启用小说专属 D20/ }));
-    expect(screen.getByRole('button', { name: '进入故事' }).hasAttribute('disabled')).toBe(false);
-    expect(mocks.mutate).not.toHaveBeenCalled();
-  });
-
-  it('explains that pending shared background blocks series D20 rules', () => {
-    mocks.error = new AxiosError('Request failed', undefined, undefined, undefined, {
-      status: 409,
-      data: { error: { code: 'series_background_pending', message: 'upstream message' } },
-    } as never);
-    render(
-      <PlayerEntryForm
-        novelId="novel"
-        checkpointChapter={1}
-        unlockedThroughChapter={1}
-        locations={[{ id: 'temple', name: '破庙' }]}
-        isPending={false}
-        isTimelineLocked={false}
-        onCheckpointChange={vi.fn()}
-        onSubmit={vi.fn()}
-      />,
-    );
-    fireEvent.click(screen.getByRole('checkbox', { name: /启用小说专属 D20/ }));
-    expect(screen.getByRole('alert').textContent).toContain('确认共享世界背景');
-    fireEvent.click(screen.getByRole('checkbox', { name: /启用小说专属 D20/ }));
-    expect(screen.getByRole('button', { name: '进入故事' }).hasAttribute('disabled')).toBe(false);
-  });
-
-  it('asks the reader to wait while the novel canon is still being analyzed', () => {
-    mocks.error = new AxiosError('Request failed', undefined, undefined, undefined, {
-      status: 409,
-      data: { error: { code: 'canon_unavailable', message: 'upstream message' } },
-    } as never);
-    render(
-      <PlayerEntryForm
-        novelId="novel"
-        checkpointChapter={1}
-        unlockedThroughChapter={1}
-        locations={[{ id: 'temple', name: '破庙' }]}
-        isPending={false}
-        isTimelineLocked={false}
-        onCheckpointChange={vi.fn()}
-        onSubmit={vi.fn()}
-      />,
-    );
-    fireEvent.click(screen.getByRole('checkbox', { name: /启用小说专属 D20/ }));
-    expect(screen.getByRole('alert').textContent).toBe(
-      '小说解析尚未完成，请等待解析成功后生成规则。',
-    );
-    expect(screen.queryByText('upstream message')).toBeNull();
-  });
-
-  it('allocates a shared template and submits only valid custom integer scores', async () => {
-    const onSubmit = vi.fn().mockResolvedValue(undefined);
-    render(
-      <PlayerEntryForm
-        novelId="novel"
-        checkpointChapter={2}
-        unlockedThroughChapter={2}
-        locations={[{ id: 'temple', name: '破庙' }]}
-        isPending={false}
-        isTimelineLocked={false}
-        onCheckpointChange={vi.fn()}
-        onSubmit={onSubmit}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole('checkbox', { name: /启用小说专属 D20/ }));
-    fireEvent.click(screen.getByRole('button', { name: '生成小说专属规则' }));
+    expect(button.disabled).toBe(false);
+    act(() => form.requestSubmit());
+    expect(onSubmit.mock.calls).toEqual([[{ ...input, rules: narrativeRules }]]);
     expect(mocks.mutate).toHaveBeenCalledOnce();
-    expect(screen.getByText('属性点 20 / 20')).toBeTruthy();
+  });
 
-    fireEvent.change(screen.getByLabelText('名字'), { target: { value: '燕七' } });
-    fireEvent.change(screen.getByLabelText('背景'), { target: { value: '破庙里的落魄刀客' } });
-    fireEvent.change(screen.getByLabelText('能力（用逗号分隔）'), { target: { value: '听风，辨穴' } });
-
-    const scores = screen.getAllByRole('spinbutton');
-    fireEvent.change(scores[0], { target: { value: '13' } });
-    fireEvent.change(scores[1], { target: { value: '7' } });
-    expect(screen.getByRole('button', { name: '进入故事' }).hasAttribute('disabled')).toBe(true);
-    expect(screen.getByRole('alert').textContent).toContain('8–12 的整数');
-
-    fireEvent.change(scores[0], { target: { value: '12' } });
-    fireEvent.change(scores[1], { target: { value: '8' } });
-    fireEvent.click(screen.getByRole('button', { name: '进入故事' }));
-
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({
-      checkpoint_chapter: 2,
-      name: '燕七',
+  it.each([
+    ['a missing template', null, true, false],
+    ['an unspent budget', [9, 10], true, false],
+    ['an overspent budget', [11, 10], true, false],
+    ['the default allocation', [10, 10], true, true],
+    ['an integer at each limit', [12, 8], true, true],
+    ['out-of-range integers with the exact total', [13, 7], false, false],
+    ['fractions with the exact total', [10.5, 9.5], false, false],
+  ] as const)('checks native submission with %s', (scenario, scores, nativeValid, accepted) => {
+    const { advanced, form, input, onSubmit, button } = renderEntry({
+      checkpointChapter: 2,
       background: '破庙里的落魄刀客',
       capabilities: ['听风', '辨穴'],
-      location_id: 'temple',
-      inventory: [],
-      rules: {
-        mode: 'advanced',
-        canon_model_version: 3,
-        template_schema_version: 1,
-        template_prompt_version: 'game-rules-v1',
-        attributes: { qinggong: 12, jianghu: 8 },
-      },
-    }));
+    });
+    fireEvent.click(advanced);
+    if (scores) {
+      fireEvent.click(screen.getByRole('button', { name: '生成小说专属规则' }));
+      expect(mocks.mutate).toHaveBeenCalledOnce();
+      expect(screen.getByText('属性点 20 / 20')).toBeTruthy();
+      screen.getAllByRole('spinbutton').forEach((input, index) => {
+        fireEvent.change(input, { target: { value: String(scores[index]) } });
+      });
+    }
+    expect(form.checkValidity()).toBe(nativeValid);
+    // Exercise the same submit guard when native validation blocks the score.
+    form.noValidate = !nativeValid;
+    act(() => form.requestSubmit());
+    expect(onSubmit.mock.calls).toEqual(accepted && scores ? [[{
+      ...input,
+      rules: { ...advancedRules, attributes: { qinggong: scores[0], jianghu: scores[1] } },
+    }]] : []);
+    expect(button.disabled).toBe(!accepted);
+    if (scores && !accepted) expect(screen.getByRole('alert').textContent).toContain('8–12 的整数');
+
+    if (scenario === 'out-of-range integers with the exact total') {
+      form.noValidate = false;
+      const [qinggong, jianghu] = screen.getAllByRole('spinbutton');
+      fireEvent.change(qinggong, { target: { value: '12' } });
+      fireEvent.change(jianghu, { target: { value: '8' } });
+      expect(form.checkValidity()).toBe(true);
+      expect(button.disabled).toBe(false);
+      expect(screen.queryByRole('alert')).toBeNull();
+      fireEvent.click(button);
+      expect(onSubmit.mock.calls).toEqual([[{
+        ...input,
+        rules: { ...advancedRules, attributes: { qinggong: 12, jianghu: 8 } },
+      }]]);
+    }
   });
 
-  it('submits the exact series binding while keeping the template source novel', async () => {
+  it.each(['isPending', 'isTimelineLocked'] as const)('blocks native submission when %s', lock => {
+    const { advanced, form, onSubmit, props, rerender, button } = renderEntry();
+    fireEvent.click(advanced);
+    fireEvent.click(screen.getByRole('button', { name: '生成小说专属规则' }));
+    expect(button.disabled).toBe(false);
+    rerender(<PlayerEntryForm {...props} {...{ [lock]: true }} />);
+    expect(form.checkValidity()).toBe(true);
+    act(() => form.requestSubmit());
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(button.disabled).toBe(true);
+  });
+
+  it('submits the exact series binding while keeping the template source novel', () => {
     template.novel_id = 'source-novel';
     template.series = {
       binding: { series_id: 'series-1', revision: 1 },
@@ -251,39 +212,20 @@ describe('PlayerEntryForm advanced rules', () => {
       name: '山海系列',
       background: '共享的基础世界背景',
     };
-    const onSubmit = vi.fn().mockResolvedValue(undefined);
-    render(
-      <PlayerEntryForm
-        novelId="novel"
-        checkpointChapter={1}
-        unlockedThroughChapter={1}
-        locations={[{ id: 'temple', name: '破庙' }]}
-        isPending={false}
-        isTimelineLocked={false}
-        onCheckpointChange={vi.fn()}
-        onSubmit={onSubmit}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole('checkbox', { name: /启用小说专属 D20/ }));
+    const { advanced, form, input, onSubmit } = renderEntry({ background: '角色自己的经历' });
+    fireEvent.click(advanced);
     fireEvent.click(screen.getByRole('button', { name: '生成小说专属规则' }));
     expect(screen.getByText('系列共享基础规则：山海系列')).toBeTruthy();
     expect(screen.getByText(/规则出处来自系列来源书。角色属性点、装备和阅读进度仍各自独立。/)).toBeTruthy();
-    fireEvent.change(screen.getByLabelText('名字'), { target: { value: '燕七' } });
-    fireEvent.change(screen.getByLabelText('背景'), { target: { value: '角色自己的经历' } });
-    fireEvent.change(screen.getByLabelText('能力（用逗号分隔）'), { target: { value: '听风' } });
-    fireEvent.click(screen.getByRole('button', { name: '进入故事' }));
-
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
-      rules: expect.objectContaining({
-        mode: 'advanced',
-        canon_model_version: 3,
+    act(() => form.requestSubmit());
+    expect(onSubmit.mock.calls).toEqual([[{
+      ...input,
+      rules: {
+        ...advancedRules,
+        attributes: { qinggong: 10, jianghu: 10 },
         series_binding: { series_id: 'series-1', revision: 1 },
-      }),
-    })));
+      },
+    }]]);
     expect(template.novel_id).toBe('source-novel');
   });
 });
-
-// This suite retains the Simplified Chinese journey; locale tests cover the English default.
-beforeLocaleTest(() => setLocale('zh-CN'));

@@ -446,6 +446,23 @@ The study covers local database work on synthetic data. Chat latency,
 production throughput, and concurrent build cost need separate measurements.
 [Protocol, plans, raw samples, and reproduction instructions](https://github.com/Wisdoverse/novelworld/issues/831).
 
+## Agent summary input preparation
+
+An optimized local run compared the borrowed formatter with `b2e6795` across
+ten synthetic input shapes and 12 matched blocks per shape. Each call validated
+a committed message window and formatted its summary input. An independent
+reference matched every output digest and length.
+
+Median paired thread CPU speedups were 2.02× for ordinary English and 2.61×
+for ordinary Chinese. At the synthetic four-byte limits for both roles, the
+median paired speedup was 3.19×, with individual ratios from 0.47× to 4.68×.
+Allocation requests fell from 78 to 14 per input. Cumulative allocated bytes
+fell from 1,805,537 to 193,684 per input.
+
+The measurement covers local input preparation. PostgreSQL, provider calls,
+publication, and end-to-end latency require separate evidence.
+[Measurement issue](https://github.com/Wisdoverse/novelworld/issues/851)
+
 ## First world turn timing
 
 The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
@@ -805,6 +822,40 @@ in five, six, and six of eight pairs, respectively. The runs measure synthetic
 lookup CPU. Scheduling contention limits elapsed-time conclusions.
 [Protocol, ranges, and reproduction archive](https://github.com/Wisdoverse/novelworld/issues/823)
 
+### Scanned character profile merge CPU
+
+Import merges character profiles in source order before it ranks and retains
+up to 50 profiles. The resolver uses linear lookup through 50 candidates.
+If the cast grows beyond 50, it builds a temporary index for the rest of the
+profile merge. Exact canonical names take precedence. An alias link must
+identify exactly one distinct owner across both lookup directions.
+
+Relationship endpoints resolve after the cap. A shared alias can become unique
+when its other owners fall outside the retained cast. The index adds transient
+memory for normalized names and aliases. Ranking still sorts the full cast.
+A profile still keeps its lexical spellings in source order for source checks.
+
+Nine alternating pairs of optimized complete merge calls used matching inputs
+and produced matching serialized output hashes. For 9,600 distinct profiles
+with one alias each, median thread CPU fell from 3,491.814 to 29.637 ms.
+The median paired speedup was 127.161×, with a range of 95.573× to 146.344×.
+Allocation requests increased from 144,017 to 163,243 per call. Cumulative
+requested bytes increased from 21,585,335 to 24,163,887 per call.
+
+| Fixture | Median paired CPU speedup |
+| --- | ---: |
+| 9,600 distinct profiles without aliases | 29.380× |
+| 320 distinct profiles with aliases | 6.401× |
+| Ordinary cast, 64 mentions and 22 retained profiles | 1.038× |
+| Repeated cast, 288 mentions and 12 retained profiles | 0.914× |
+| Repeated cast, 6,400 mentions and 32 retained profiles | 1.013× |
+
+The 12-profile repeat took 9.37% more CPU in the median paired comparison.
+The results support the large-cast optimization and measure CPU for one merge
+call. Import elapsed time, readiness, and provider quality require separate
+evidence. Revert the resolver, its differential tests, and this section together.
+[Comparison protocol](https://github.com/Wisdoverse/novelworld/issues/844)
+
 ## Deferred to H5
 
 The `novelworld_durable_commit_acknowledgements_total` counter records
@@ -1101,6 +1152,12 @@ metadata and bounded chapter-1 location/faction names; it does not send
 raw excerpts, summaries or later plot. The optional pinned private endpoint
 rejects state overflow instead of silently truncating it. A runtime upgrade
 alone does not qualify matching accuracy.
+
+Novel reads the latest Canon models for the target and at most 128 authorized
+Ready shelf candidates in one PostgreSQL statement. The Canon read has a
+five-second deadline and no retries. A missing model contributes no evidence.
+An unreadable latest model fails the request before dispatch. Oversized
+shelves abstain before the Canon read.
 
 The dialog offers manual association and an explicit DeepSeek second opinion.
 Ordinary recognition never triggers a paid fallback. The second opinion requires

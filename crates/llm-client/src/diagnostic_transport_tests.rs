@@ -1005,46 +1005,148 @@ async fn successful_sync_requires_matching_usage_and_settlement_ack() {
 }
 
 #[tokio::test]
-async fn attempt_allowance_precedes_grants_and_counts_retries_and_fallback() {
-    for allowance in [None, Some(1), Some(2), Some(3), Some(5)] {
-        let control = LocalHttp::start(control_reply).await;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let provider = LocalHttp::start(move |_, _| {
-            match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 | 2 => Some((429, "application/json", b"{}".to_vec())),
-                1 => json_reply(completion("", true)),
-                3 => Some((503, "application/json", b"{}".to_vec())),
-                _ => json_reply(completion("ok", true)),
+async fn chat_grant_sequence_across_retries_and_json_fallback() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Reply {
+        RateLimited,
+        Unavailable,
+        EmptyJson,
+        Complete,
+    }
+    use Reply::*;
+
+    let failures = [RateLimited, Unavailable, RateLimited, Unavailable];
+    let mut histories = vec![
+        (false, vec![RateLimited, Complete], 2),
+        (true, vec![EmptyJson, Complete], 2),
+        (
+            true,
+            vec![RateLimited, EmptyJson, RateLimited, Unavailable, Complete],
+            5,
+        ),
+        (false, [failures.as_slice(), &[Complete]].concat(), 4),
+    ];
+    for split in 0..=failures.len() {
+        let (before, after) = failures.split_at(split);
+        histories.push((
+            true,
+            [before, &[EmptyJson], after, &[Complete]].concat(),
+            if after.is_empty() { 4 } else { 5 },
+        ));
+    }
+
+    for (starts_json, script, terminal) in histories {
+        for allowance in [None, Some(1), Some(2), Some(3), Some(4), Some(5)] {
+            let case = format!("json={starts_json}, replies={script:?}, allowance={allowance:?}");
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let control_events = events.clone();
+            let control = LocalHttp::start(move |path, body| {
+                control_events
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), body.clone()));
+                control_reply(path, body)
+            })
+            .await;
+            let provider_events = events.clone();
+            let provider_script = script.clone();
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let provider = LocalHttp::start(move |path, body| {
+                provider_events
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), body.clone()));
+                let index = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match provider_script.get(index) {
+                    Some(RateLimited) => Some((429, "application/json", b"{}".to_vec())),
+                    Some(Unavailable) => Some((503, "application/json", b"{}".to_vec())),
+                    Some(EmptyJson) => json_reply(completion("", true)),
+                    Some(Complete) => {
+                        let mut response = completion("ok", true);
+                        response["usage"]["prompt_tokens"] = json!(11);
+                        json_reply(response)
+                    }
+                    None => Some((400, "application/json", b"{}".to_vec())),
+                }
+            })
+            .await;
+            let mut request = request();
+            request.json_mode = starts_json;
+            request.max_attempts = allowance;
+            let result = client(&control, &provider)
+                .chat_with_deadline(
+                    request,
+                    Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+                )
+                .await;
+
+            let expected = allowance.map_or(terminal, |cap| terminal.min(cap as usize));
+            let events = events.lock().unwrap();
+            let mut observed = events.iter();
+            let mut ids = std::collections::HashSet::new();
+            let mut json_mode = starts_json;
+            for reply in &script[..expected] {
+                let (event, grant) = observed.next().expect(&case);
+                let budget_id = grant["binding"]["budget_id"].as_str().expect(&case);
+                let control_path = format!("/internal/llm-budget/{budget_id}");
+                assert_eq!(*event, format!("{control_path}/reserve"), "{case}");
+                assert_eq!(grant["operation"], "setup_connection", "{case}");
+                let id = grant["attempt_id"].as_str().expect(&case);
+                assert!(
+                    Uuid::parse_str(id).is_ok() && ids.insert(id),
+                    "{case}: reused or invalid grant {id}"
+                );
+                let (event, body) = observed.next().expect(&case);
+                assert_eq!(event, "/v1/chat/completions", "{case}");
+                assert_eq!(
+                    body.get("response_format"),
+                    json_mode.then(|| json!({"type": "json_object"})).as_ref(),
+                    "{case}",
+                );
+                if matches!(reply, EmptyJson | Complete) {
+                    let (event, settlement) = observed.next().expect(&case);
+                    assert_eq!(*event, format!("{control_path}/settle"), "{case}");
+                    assert_eq!(settlement["attempt_id"], id, "{case}");
+                    assert_eq!(settlement["binding"], grant["binding"], "{case}");
+                    assert_eq!(
+                        settlement["usage"],
+                        json!({
+                            "model": budget::profile().model,
+                            "input_tokens": if *reply == EmptyJson { 10 } else { 11 },
+                            "output_tokens": 2,
+                            "cached_input_tokens": null,
+                        }),
+                        "{case}"
+                    );
+                    json_mode = false;
+                }
             }
-        })
-        .await;
-        let mut request = request().json();
-        if let Some(allowance) = allowance {
-            request = request.max_attempts(allowance);
+            assert!(
+                observed.next().is_none(),
+                "{case}: unexpected events in {events:?}"
+            );
+
+            if expected < terminal {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("allowance exhausted"),
+                    "{case}"
+                );
+            } else if script[terminal - 1] == Complete {
+                assert_eq!(result.expect(&case).content, "ok", "{case}");
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<crate::LlmApiError>()
+                        .map(|error| error.status),
+                    Some(503),
+                    "{case}: {error:?}",
+                );
+            }
         }
-        let result = client(&control, &provider).chat(request).await;
-        let expected = allowance.unwrap_or(5) as usize;
-        if expected == 5 {
-            assert_eq!(result.unwrap().content, "ok");
-        } else {
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("allowance exhausted"));
-        }
-        assert_eq!(provider.count(), expected);
-        let records = control.requests.lock().unwrap();
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| record.get("operation").is_some())
-                .count(),
-            expected
-        );
-        assert_eq!(
-            records.len(),
-            expected + usize::from(expected >= 2) + usize::from(expected == 5)
-        );
     }
 }
 
@@ -1067,46 +1169,6 @@ async fn invalid_or_stream_attempt_allowances_never_reserve_or_dispatch() {
     assert!(error.to_string().contains("non-streaming chat"));
     assert_eq!(control.count(), 0);
     assert_eq!(provider.count(), 0);
-}
-
-#[tokio::test]
-async fn retry_and_json_fallback_require_fresh_reservations() {
-    for fallback in [false, true] {
-        let control = LocalHttp::start(control_reply).await;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let provider = LocalHttp::start(move |_, _| {
-            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                if fallback {
-                    json_reply(completion("", true))
-                } else {
-                    Some((429, "application/json", b"{}".to_vec()))
-                }
-            } else {
-                json_reply(completion("ok", true))
-            }
-        })
-        .await;
-        let mut request = request();
-        request.json_mode = fallback;
-        assert_eq!(
-            client(&control, &provider)
-                .chat(request)
-                .await
-                .unwrap()
-                .content,
-            "ok"
-        );
-        assert_eq!(provider.count(), 2);
-        let records = control.requests.lock().unwrap();
-        let ids: Vec<_> = records
-            .iter()
-            .filter(|request| request.get("operation").is_some())
-            .map(|request| request["attempt_id"].clone())
-            .collect();
-        assert_eq!(ids.len(), 2);
-        assert_ne!(ids[0], ids[1]);
-        assert_eq!(records.len(), if fallback { 4 } else { 3 });
-    }
 }
 
 #[tokio::test]
