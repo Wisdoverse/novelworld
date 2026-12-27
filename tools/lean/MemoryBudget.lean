@@ -1,0 +1,119 @@
+import Init
+
+namespace NovelWorld.MemoryBudget
+
+inductive Layer where
+  | short
+  | mid
+  | long
+  | permanent
+  deriving DecidableEq, Repr
+
+structure Value where
+  layer : Layer
+  scalarCount : Nat
+  encodedPrefixChars : Nat → Nat
+
+-- Costs inside the quotes may include escapes. Brackets, quotes, and commas
+-- count as one scalar each, independent of the bytes in the original value.
+def encodedChars (values : List Value) : Nat :=
+  2 + (values.map fun value => 2 + value.encodedPrefixChars value.scalarCount).sum +
+    (values.length - 1)
+
+def halve (value : Value) : Value :=
+  { value with scalarCount := value.scalarCount / 2 }
+
+def work : List Value → Nat
+  | [] => 0
+  | value :: rest => 1 + value.scalarCount + work rest
+
+-- The last candidate is the head of the reversed list.
+def fitReversed (budget : Nat) (values : List Value) : List Value :=
+  if encodedChars values.reverse ≤ budget then values
+  else
+    match values with
+    | [] => []
+    | [only] => if only.scalarCount = 0 then [] else fitReversed budget [halve only]
+    | _ :: next :: rest => fitReversed budget (next :: rest)
+termination_by work values
+decreasing_by
+  · have shorter : only.scalarCount / 2 < only.scalarCount := Nat.div_lt_self (by omega) (by decide)
+    simp [work, halve]
+    omega
+  · simp [work]
+    omega
+
+def retain (budget itemLimit : Nat) (candidates : List Value) : List Value :=
+  (fitReversed budget (candidates.take itemLimit).reverse).reverse
+
+theorem reversed_budget (budget : Nat) (admissible : 2 ≤ budget) (values : List Value) :
+    encodedChars (fitReversed budget values).reverse ≤ budget := by
+  fun_induction fitReversed budget values <;> simp_all [encodedChars]
+
+theorem retained_budget (budget itemLimit : Nat) (admissible : 2 ≤ budget) (candidates : List Value) :
+    encodedChars (retain budget itemLimit candidates) ≤ budget :=
+  reversed_budget budget admissible (candidates.take itemLimit).reverse
+
+theorem reversed_layer_suffix (budget : Nat) (values : List Value) :
+    ∃ removed, removed ++ (fitReversed budget values).map Value.layer = values.map Value.layer := by
+  fun_induction fitReversed budget values
+  · exact ⟨[], rfl⟩
+  · exact ⟨[], rfl⟩
+  · exact ⟨[_], rfl⟩
+  · rename_i only _ _ ih
+    simpa [halve] using ih
+  · rename_i head next rest _ ih
+    obtain ⟨removed, exactSuffix⟩ := ih
+    exact ⟨head.layer :: removed, by simp [exactSuffix]⟩
+
+theorem capped_layer_prefix (budget itemLimit : Nat) (values : List Value) :
+    ∃ removed, (retain budget itemLimit values).map Value.layer ++ removed =
+      (values.take itemLimit).map Value.layer := by
+  obtain ⟨removed, exactSuffix⟩ := reversed_layer_suffix budget (values.take itemLimit).reverse
+  exact ⟨removed.reverse, by
+    simpa [retain, List.reverse_append, List.map_reverse] using congrArg List.reverse exactSuffix⟩
+
+theorem retained_layers_prefix (budget itemLimit : Nat) (values : List Value) :
+    ∃ removed, (retain budget itemLimit values).map Value.layer ++ removed = values.map Value.layer := by
+  obtain ⟨withinLimit, layerPrefix⟩ := capped_layer_prefix budget itemLimit values
+  refine ⟨withinLimit ++ (values.drop itemLimit).map Value.layer, ?_⟩
+  rw [← List.append_assoc, layerPrefix, ← List.map_append, List.take_append_drop]
+
+def longCount (layers : List Layer) : Nat := layers.countP (fun layer => decide (layer = .long))
+
+def selectedLong (candidates selected : List Value) : Nat :=
+  longCount ((candidates.take selected.length).map Value.layer)
+
+theorem selected_long_exact (budget itemLimit : Nat) (candidates : List Value) :
+    selectedLong candidates (retain budget itemLimit candidates) =
+      longCount ((retain budget itemLimit candidates).map Value.layer) := by
+  obtain ⟨removed, layerPrefix⟩ := retained_layers_prefix budget itemLimit candidates
+  unfold selectedLong
+  rw [List.map_take, ← layerPrefix]
+  simp
+
+def fullPermanent : Value := ⟨.permanent, 3996, id⟩
+def smallLong : Value := ⟨.long, 1, id⟩
+def escaped : Value := ⟨.permanent, 3, fun chars => 2 * chars⟩
+def fullAfterEscapes : Value := ⟨.long, 3987, id⟩
+def oversizedLong : Value := ⟨.long, 4000, fun chars => chars + min chars 3⟩
+
+example : encodedChars [fullPermanent] = 4000 := by decide
+example : encodedChars [fullPermanent, smallLong] = 4004 := by decide
+example : encodedChars [escaped, fullAfterEscapes] = 4000 := by decide
+example : encodedChars [oversizedLong] = 4007 := by decide
+example : (retain 4000 5 [fullPermanent]).map Value.scalarCount = [3996] := by
+  simp [retain, fitReversed, encodedChars, fullPermanent]
+
+example : (retain 4000 5 [oversizedLong]).map Value.scalarCount = [2000] := by
+  simp [retain, fitReversed, encodedChars, oversizedLong, halve]
+example : (retain 4000 5 [oversizedLong]).map Value.layer = [.long] := by
+  simp [retain, fitReversed, encodedChars, oversizedLong, halve]
+example : (retain 4000 5 [fullPermanent, smallLong]).map Value.layer = [.permanent] := by
+  simp [retain, fitReversed, encodedChars, fullPermanent, smallLong]
+
+example : selectedLong [fullPermanent, smallLong] (retain 4000 5 [fullPermanent, smallLong]) = 0 := by
+  simp [selectedLong, longCount, retain, fitReversed, encodedChars, fullPermanent, smallLong]
+example : longCount ([fullPermanent, smallLong].map Value.layer) = 1 := by decide
+
+end NovelWorld.MemoryBudget
