@@ -4887,80 +4887,83 @@ async fn rewound_exact_replay_stops_before_agent_for_a_witnessed_turn() {
 
 #[tokio::test]
 async fn pending_projection_recovers_after_agent_returns_without_replaying_the_turn() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let (turn_id, _) = fixture.prepare_pending_witnessed_turn();
-    let handler = fixture.handler();
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Scan {
+        IdentityLost,
+        Rewound,
+        AgentUnavailable,
+        AckLost,
+        Ready,
+    }
+    use MemoryProjectionStatus::{Pending, Saved};
+    use Ordering::SeqCst;
+    use Scan::*;
 
-    fixture.self_identity.store(false, Ordering::SeqCst);
-    assert_eq!(
-        handler
-            .reconcile_pending_memory_projections_once(&running())
-            .await
-            .unwrap(),
-        0
-    );
-    fixture.self_identity.store(true, Ordering::SeqCst);
-    fixture.current_chapter.store(1, Ordering::SeqCst);
-    assert_eq!(
-        handler
-            .reconcile_pending_memory_projections_once(&running())
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 0);
+    let states = [IdentityLost, Rewound, AgentUnavailable, AckLost, Ready];
+    let schedules = states.into_iter().flat_map(|first| {
+        states
+            .into_iter()
+            .flat_map(move |second| states.map(|third| [first, second, third, Ready, Ready]))
+    });
+    for schedule in schedules {
+        let fixture = Arc::new(ToctouFixture::new(false));
+        let (turn_id, _) = fixture.prepare_pending_witnessed_turn();
+        let handler = fixture.handler();
+        let journey_namespace = Uuid::from_u128(0x4d5f_215d_111c_5f25_8614_71e8_5f8a_3e63);
+        let expected_fact = [Uuid::new_v5(&journey_namespace, turn_id.as_bytes())];
+        let mut facts: &[Uuid] = &[];
+        let mut attempts = 0;
+        let mut saved = false;
+        for (pass, state) in schedule.into_iter().enumerate() {
+            let prefix = &schedule[..=pass];
+            let chapter = if state == Rewound {
+                1
+            } else {
+                fixture.source_chapter
+            };
+            fixture.current_chapter.store(chapter, SeqCst);
+            fixture.self_identity.store(state != IdentityLost, SeqCst);
+            fixture
+                .agent_memory_available
+                .store(state != AgentUnavailable, SeqCst);
+            fixture
+                .lose_agent_memory_ack
+                .store(state == AckLost, SeqCst);
 
-    fixture
-        .current_chapter
-        .store(fixture.source_chapter, Ordering::SeqCst);
-    fixture
-        .agent_memory_available
-        .store(false, Ordering::SeqCst);
+            let reconciled = !saved && state == Ready;
+            attempts += match (saved, state) {
+                (false, AgentUnavailable | AckLost) => 3,
+                (false, Ready) => 1,
+                _ => 0,
+            };
+            if !saved && matches!(state, AckLost | Ready) {
+                facts = &expected_fact;
+            }
+            saved |= reconciled;
 
-    assert_eq!(
-        handler
-            .reconcile_pending_memory_projections_once(&running())
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        *fixture.memory_projection_status.lock().unwrap(),
-        MemoryProjectionStatus::Pending
-    );
-    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 3);
-    assert_eq!(fixture.finish_projection_calls.load(Ordering::SeqCst), 0);
-
-    fixture.agent_memory_available.store(true, Ordering::SeqCst);
-    assert_eq!(
-        handler
-            .reconcile_pending_memory_projections_once(&running())
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        *fixture.memory_projection_status.lock().unwrap(),
-        MemoryProjectionStatus::Saved
-    );
-    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 4);
-    assert_eq!(fixture.finish_projection_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        *fixture.saved_memory_ids.lock().unwrap(),
-        vec![journey_memory_id(turn_id)]
-    );
-
-    assert_eq!(
-        handler
-            .reconcile_pending_memory_projections_once(&running())
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 4);
-    assert_eq!(fixture.begin_turn_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
+            let actual = handler
+                .reconcile_pending_memory_projections_once(&running())
+                .await
+                .unwrap();
+            let agent_calls = fixture.agent_memory_calls.load(SeqCst);
+            let finishes = fixture.finish_projection_calls.load(SeqCst);
+            assert_eq!(
+                (actual, agent_calls, finishes),
+                (usize::from(reconciled), attempts, usize::from(saved)),
+                "reconciled turns, Agent calls, and projection finishes after {prefix:?}",
+            );
+            let status = *fixture.memory_projection_status.lock().unwrap();
+            let ids = fixture.saved_memory_ids.lock().unwrap();
+            assert_eq!(
+                (status, ids.as_slice()),
+                (if saved { Saved } else { Pending }, facts),
+                "projection status and fact IDs after {prefix:?}",
+            );
+            assert_eq!(fixture.begin_turn_calls.load(SeqCst), 0);
+            assert_eq!(fixture.complete_turn_calls.load(SeqCst), 0);
+            assert_eq!(fixture.provider_calls.load(SeqCst), 0);
+        }
+    }
 }
 
 #[tokio::test]
