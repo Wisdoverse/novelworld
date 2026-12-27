@@ -353,6 +353,10 @@ with two accounts and up to two attempts. The check exhausts each bounded model
 and requires named traces for reachable scenarios and deliberate changes that
 break an invariant.
 
+For Lean proofs over arbitrary finite traces, see the
+[durable protocol proof guide](./tools/lean/README.md) and run
+`bash tools/lean/check.sh`.
+
 The world model assumes a consistent choice projection and explicit source
 coordinates. It allows one authorized, adjacent advance for the same reader
 and novel. Admission abstracts the checks that authorize the next chapter.
