@@ -409,18 +409,20 @@ fn encode_permanent_memory_data<'a>(
     serde_json::to_string(&selected_legacy).unwrap_or_else(|_| "[]".into())
 }
 
-fn build_summary_input(messages: &[ChatMessage]) -> String {
+fn build_summary_input<'a>(messages: impl DoubleEndedIterator<Item = &'a ChatMessage>) -> String {
     let mut remaining = MAX_SUMMARY_INPUT_CHARS;
     let mut lines = Vec::new();
-    for message in messages.iter().rev() {
+    for message in messages.rev() {
         let prefix = format!("{}: ", message.role);
         let separator = usize::from(!lines.is_empty());
         let prefix_chars = prefix.chars().count() + separator;
         if prefix_chars >= remaining {
             break;
         }
-        let content = truncate_chars(&message.content, remaining - prefix_chars);
-        remaining -= prefix_chars + content.chars().count();
+        let mut chars = message.content.chars();
+        let content_chars = chars.by_ref().take(remaining - prefix_chars).count();
+        let content = &message.content[..message.content.len() - chars.as_str().len()];
+        remaining -= prefix_chars + content_chars;
         lines.push(format!("{prefix}{content}"));
     }
     lines.reverse();
@@ -570,14 +572,17 @@ impl MemoryManager {
                         .take(SEMANTIC_SEARCH_LIMIT)
                         .collect::<Vec<_>>();
                     if !similar.is_empty() {
-                        selected.long = similar
-                            .iter()
-                            .filter(|(layer, _)| *layer == MemoryLayer::Long)
-                            .count();
-                        let semantic_context = encode_untrusted_memory_data(
+                        let selected_semantic = bounded_untrusted_memory_values(
                             similar.iter().map(|(_, content)| content.as_str()),
                             SEMANTIC_SEARCH_LIMIT,
                         );
+                        selected.long = similar
+                            .iter()
+                            .take(selected_semantic.len())
+                            .filter(|(layer, _)| *layer == MemoryLayer::Long)
+                            .count();
+                        let semantic_context = serde_json::to_string(&selected_semantic)
+                            .unwrap_or_else(|_| "[]".into());
                         messages.push((
                             "system".into(),
                             format!(
@@ -702,15 +707,11 @@ impl MemoryManager {
         sources: &[crate::domain::repositories::SummarySource],
     ) -> Result<String> {
         window.validate_sources(sources)?;
-        let messages = sources
-            .iter()
-            .map(|source| source.message.clone())
-            .collect::<Vec<_>>();
         self.llm
             .summarize(
                 window.user_id,
                 "你是一个对话摘要助手。请将以下对话压缩为2-3句话的摘要，保留关键信息和情感变化。",
-                &build_summary_input(&messages),
+                &build_summary_input(sources.iter().map(|source| &source.message)),
             )
             .await
     }
@@ -1306,34 +1307,106 @@ mod tests {
     }
 
     #[test]
-    fn summary_input_keeps_recent_unicode_within_budget() {
-        let user_id = Uuid::new_v4();
-        let character_id = Uuid::new_v4();
-        let novel_id = Uuid::new_v4();
-        let messages = vec![
+    fn summary_input_preserves_exact_unicode_budget() {
+        let limit = 24_000;
+        let message = |role: &str, content| {
             ChatMessage::new(
-                user_id,
-                character_id,
-                novel_id,
-                "user".into(),
-                "旧".repeat(MAX_SUMMARY_INPUT_CHARS),
+                Uuid::nil(),
+                Uuid::nil(),
+                Uuid::nil(),
+                role.into(),
+                content,
                 None,
                 Some(1),
-            ),
-            ChatMessage::new(
-                user_id,
-                character_id,
-                novel_id,
-                "character".into(),
-                "最新内容".into(),
-                None,
-                Some(1),
-            ),
-        ];
+            )
+        };
+        let prefix = |item: &ChatMessage| match item.role.as_str() {
+            "user" => "user: ",
+            "character" => "character: ",
+            role => panic!("unexpected summary role {role}"),
+        };
+        let check = |case: &str, messages: &[ChatMessage]| {
+            let lines = messages
+                .iter()
+                .map(|item| {
+                    let prefix = prefix(item);
+                    let chars = prefix
+                        .chars()
+                        .chain(item.content.chars())
+                        .collect::<Vec<_>>();
+                    (prefix.len(), chars)
+                })
+                .collect::<Vec<_>>();
+            // Count the complete newer lines, including a separator for each one.
+            let mut newer: usize = lines.iter().map(|(_, line)| line.len() + 1).sum();
+            let expected = lines
+                .into_iter()
+                .filter_map(|(prefix_width, line)| {
+                    newer -= line.len() + 1;
+                    (newer + prefix_width < limit)
+                        .then(|| line.into_iter().take(limit - newer).collect::<String>())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let actual = build_summary_input(messages.iter());
+            assert!(
+                actual == expected,
+                "{case}: expected {} bytes, got {}",
+                expected.len(),
+                actual.len()
+            );
+        };
 
-        let input = build_summary_input(&messages);
-        assert!(input.chars().count() <= MAX_SUMMARY_INPUT_CHARS);
-        assert!(input.contains("最新内容"));
+        let varied = (0..20)
+            .map(|index| {
+                let role = if index % 2 == 0 { "user" } else { "character" };
+                let content = ["", "短句", "é🧭e\u{301}", "一\n\n二", "line\n"][index % 5];
+                message(role, content.repeat(index + 1))
+            })
+            .collect::<Vec<_>>();
+        for end in 0..=varied.len() {
+            check(
+                &format!("ordinary prefix of {end} messages"),
+                &varied[..end],
+            );
+        }
+
+        let mut padded = varied.clone();
+        for boundary in 0..varied.len() - 1 {
+            let newer: usize = varied[boundary + 1..]
+                .iter()
+                .map(|item| prefix(item).len() + item.content.chars().count() + 1)
+                .sum();
+            let exact = limit - newer - prefix(&varied[boundary]).len();
+            for padding in [exact - 1, exact, exact + 1] {
+                padded.last_mut().unwrap().content =
+                    format!("{}{}", varied.last().unwrap().content, "🧭".repeat(padding));
+                check(
+                    &format!("prefix boundary {boundary}, padding {padding}"),
+                    &padded,
+                );
+            }
+        }
+
+        let chinese = [
+            message("user", "旧".repeat(limit)),
+            message("character", "最新内容".into()),
+        ];
+        let original = format!("user: {}\ncharacter: 最新内容", "旧".repeat(23_978));
+        assert!(
+            build_summary_input(chinese.iter()) == original,
+            "Chinese example"
+        );
+
+        let full = (0..10)
+            .flat_map(|_| {
+                [
+                    message("user", "🧭".repeat(4_000)),
+                    message("character", format!("开{}\n尾", "🧭".repeat(31_997))),
+                ]
+            })
+            .collect::<Vec<_>>();
+        check("twenty maximum-length messages", &full);
     }
 
     #[test]
@@ -1763,6 +1836,157 @@ mod tests {
 
         assert_eq!(selection.mid, selected.len());
         assert!(selection.mid < 5);
+    }
+
+    #[tokio::test]
+    async fn selected_long_count_matches_only_the_retained_semantic_entries() {
+        let direct = memory(MemoryLayer::Permanent, "已直接注入的永久记忆");
+        let direct_duplicate = memory(MemoryLayer::Long, &direct.content);
+        let mut invisible = memory(MemoryLayer::Long, "读者尚不可见的记忆");
+        invisible.chapter_number = Some(2);
+        invisible.persona_source_chapter_high_water = Some(2);
+
+        let full = "记".repeat(3_996);
+        let small = "忆";
+        let memory_of_key = "读者答应把钥匙交给守门人";
+        let reader_fact = "读者已经把药交给了医生";
+        let escaped = "\"\\\n";
+        let exact_pair = "实".repeat(3_987);
+        let oversized = format!("{escaped}{}", "长".repeat(3_997));
+        let truncated = format!("{escaped}{}", "长".repeat(1_997));
+
+        let json = |values: &[&str]| serde_json::to_string(values).unwrap();
+        assert_eq!(json(&[&full]).chars().count(), 4_000);
+        assert_eq!(json(&[&full, small]).chars().count(), 4_004);
+        assert_eq!(json(&[escaped, &exact_pair]).chars().count(), 4_000);
+        assert_eq!(json(&[&oversized]).chars().count(), 4_007);
+
+        use crate::domain::entities::memory::MemoryLayer::{Long, Permanent};
+        for (case, input, retained, expected_long) in [
+            (
+                "permanent fills the budget",
+                vec![(Permanent, full.as_str()), (Long, small)],
+                vec![full.as_str()],
+                0,
+            ),
+            (
+                "long fills the budget",
+                vec![(Long, full.as_str()), (Permanent, small)],
+                vec![full.as_str()],
+                1,
+            ),
+            (
+                "permanent then long at the exact limit",
+                vec![
+                    (Permanent, escaped),
+                    (Long, exact_pair.as_str()),
+                    (Long, small),
+                ],
+                vec![escaped, exact_pair.as_str()],
+                1,
+            ),
+            (
+                "long then permanent at the exact limit",
+                vec![
+                    (Long, exact_pair.as_str()),
+                    (Permanent, escaped),
+                    (Long, small),
+                ],
+                vec![exact_pair.as_str(), escaped],
+                1,
+            ),
+            (
+                "truncated first long retains its layer",
+                vec![(Long, oversized.as_str()), (Permanent, small)],
+                vec![truncated.as_str()],
+                1,
+            ),
+            (
+                "truncated first permanent retains its layer",
+                vec![(Permanent, oversized.as_str()), (Long, small)],
+                vec![truncated.as_str()],
+                0,
+            ),
+            (
+                "mixed layers with a duplicate long candidate",
+                vec![
+                    (Permanent, reader_fact),
+                    (Long, reader_fact),
+                    (Long, memory_of_key),
+                ],
+                vec![reader_fact, memory_of_key],
+                1,
+            ),
+            ("all candidates pre-filtered", vec![], vec![], 0),
+        ] {
+            let semantic = [invisible.clone(), direct.clone(), direct_duplicate.clone()]
+                .into_iter()
+                .chain(
+                    input
+                        .into_iter()
+                        .map(|(layer, content)| memory(layer, content)),
+                )
+                .collect();
+            let (context, selection) = PromptMemoryRepo {
+                permanent: vec![direct.clone()],
+                mid: vec![memory(MemoryLayer::Mid, "先前的对话摘要")],
+                semantic,
+            }
+            .self_reader_context()
+            .await
+            .unwrap();
+            let expected_json = (!retained.is_empty()).then(|| json(&retained));
+            let actual_json = context
+                .iter()
+                .find(|(_, content)| content.starts_with("## 相关记忆（语义检索）"))
+                .and_then(|(_, content)| content.lines().last());
+            assert_eq!(actual_json, expected_json.as_deref(), "{case}");
+            assert_eq!(selection.long, expected_long, "{case}");
+            assert_eq!(selection.permanent, 1, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_long_count_covers_every_layer_assignment() {
+        let contents = ["钥匙", "客栈", "承诺", "药箱", "渡口"];
+        let expected_json = serde_json::to_string(&contents).unwrap();
+        for long_mask in 0_u32..(1 << contents.len()) {
+            let semantic = contents
+                .iter()
+                .enumerate()
+                .map(|(index, content)| {
+                    let layer = if long_mask & (1 << index) != 0 {
+                        MemoryLayer::Long
+                    } else {
+                        MemoryLayer::Permanent
+                    };
+                    memory(layer, content)
+                })
+                .collect();
+            let (context, selection) = PromptMemoryRepo {
+                permanent: vec![],
+                mid: vec![],
+                semantic,
+            }
+            .self_reader_context()
+            .await
+            .unwrap();
+            let actual_json = context
+                .iter()
+                .find(|(_, content)| content.starts_with("## 相关记忆（语义检索）"))
+                .and_then(|(_, content)| content.lines().last());
+            assert_eq!(
+                actual_json,
+                Some(expected_json.as_str()),
+                "mask {long_mask}"
+            );
+            assert_eq!(
+                selection.long,
+                long_mask.count_ones() as usize,
+                "mask {long_mask}"
+            );
+            assert_eq!(selection.permanent, 0, "mask {long_mask}");
+        }
     }
 
     #[tokio::test]

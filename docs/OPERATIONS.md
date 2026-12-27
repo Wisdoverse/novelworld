@@ -446,6 +446,23 @@ The study covers local database work on synthetic data. Chat latency,
 production throughput, and concurrent build cost need separate measurements.
 [Protocol, plans, raw samples, and reproduction instructions](https://github.com/Wisdoverse/novelworld/issues/831).
 
+## Agent summary input preparation
+
+An optimized local run compared the borrowed formatter with `b2e6795` across
+ten synthetic input shapes and 12 matched blocks per shape. Each call validated
+a committed message window and formatted its summary input. An independent
+reference matched every output digest and length.
+
+Median paired thread CPU speedups were 2.02× for ordinary English and 2.61×
+for ordinary Chinese. At the synthetic four-byte limits for both roles, the
+median paired speedup was 3.19×, with individual ratios from 0.47× to 4.68×.
+Allocation requests fell from 78 to 14 per input. Cumulative allocated bytes
+fell from 1,805,537 to 193,684 per input.
+
+The measurement covers local input preparation. PostgreSQL, provider calls,
+publication, and end-to-end latency require separate evidence.
+[Measurement issue](https://github.com/Wisdoverse/novelworld/issues/851)
+
 ## First world turn timing
 
 The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
@@ -999,6 +1016,12 @@ preserve terminal import history and use a separately authorized successful
 import/attachment followed by supported shelf removal.
 
 ### Advanced D20 entry reports unavailable
+
+The [Novel client test](../services/narrative-service/src/infrastructure/http/novel_client.rs)
+checks status, code, and retry hints over loopback HTTP. The
+[Narrative response test](../services/narrative-service/src/interface/http/mod.rs)
+checks exact public responses. Live service, provider, browser, and upgrade
+behavior requires separate evidence.
 
 Inspect the typed response before treating this as a service outage.
 `422 game_rules_unavailable_at_progress` for v1 means the immutable template

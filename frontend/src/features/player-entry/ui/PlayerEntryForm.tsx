@@ -55,6 +55,7 @@ export function PlayerEntryForm({
   const advancedReady = resolutionMode === 'narrative'
     || Boolean(gameRules && scoresValid && assignedPoints === gameRules.point_budget);
   const controlsLocked = isPending || isTimelineLocked;
+  const canSubmit = !controlsLocked && advancedReady;
 
   useEffect(() => {
     if (locationId !== null && !locations.some(location => location.id === locationId)) {
@@ -64,7 +65,7 @@ export function PlayerEntryForm({
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (isPending || isTimelineLocked) return;
+    if (!canSubmit) return;
     try {
       await onSubmit({
         checkpoint_chapter: checkpointChapter,
@@ -276,7 +277,7 @@ export function PlayerEntryForm({
         {error ? <p role="alert" className="text-sm text-[#b3261e]">{error}</p> : null}
         <button
           type="submit"
-          disabled={controlsLocked || !advancedReady}
+          disabled={!canSubmit}
           className="primary-action"
         >
           {isPending ? t("Entering the world…") : t("Enter the story")}

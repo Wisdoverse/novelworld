@@ -1,3 +1,5 @@
+mod common;
+
 use agent_service::{
     application::handlers::{AgentCommandHandler, AgentRequestError, ChatResult},
     domain::{
@@ -21,6 +23,7 @@ use agent_service::{
         },
     },
 };
+use common::{connect_test_pool, db_url};
 use narrative_service::domain::{
     entities::{
         game_rules::{
@@ -93,11 +96,6 @@ use std::{
 };
 use tokio::sync::Semaphore;
 use uuid::Uuid;
-
-fn db_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://test:test@localhost:25432/novelworld_test".into())
-}
 
 struct CausalChatCharacter {
     user_id: Uuid,
@@ -447,11 +445,7 @@ fn transition(chapter: i32, rendered_narrative: impl Into<String>) -> NarrativeT
 
 #[tokio::test]
 async fn accepted_import_already_has_durable_chapters_and_claim() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
         .bind(user_id)
@@ -501,11 +495,7 @@ async fn accepted_import_already_has_durable_chapters_and_claim() {
 
 #[tokio::test]
 async fn shared_novel_has_private_shelves_progress_and_worlds() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let uploader = insert_test_user(&pool, "shared-uploader").await;
     let reader = insert_test_user(&pool, "shared-reader").await;
     let mut novel = Novel::create(uploader, "One canonical novel".into(), None);
@@ -697,11 +687,7 @@ async fn shared_novel_has_private_shelves_progress_and_worlds() {
 
 #[tokio::test]
 async fn startup_recovery_claims_a_pending_import() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
         .bind(user_id)
@@ -759,11 +745,7 @@ async fn startup_recovery_claims_a_pending_import() {
 
 #[tokio::test]
 async fn import_acceptance_queues_while_parser_is_busy_without_consuming_a_claim() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "queued-upload").await;
     let handler = blocking_import_handler(&pool, None);
     let parse_slot = handler
@@ -815,11 +797,7 @@ async fn import_acceptance_queues_while_parser_is_busy_without_consuming_a_claim
 
 #[tokio::test]
 async fn batch_import_acceptance_is_atomic() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let user_id = insert_test_user(&pool, "batch-import").await;
     let first = Novel::create(user_id, "First batch novel".into(), None);
     let second = Novel::create(user_id, "Second batch novel".into(), None);
@@ -1066,11 +1044,7 @@ fn writer_equivalence_cases(seed: u64) -> Vec<(&'static str, Vec<Chapter>)> {
 
 #[tokio::test]
 async fn batched_chapter_writer_matches_the_per_row_reference() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let user_id = insert_test_user(&pool, "writer-equivalence").await;
     let repo = NovelPgRepository::new(pool.clone());
     for seed in [0x728_0001_u64, 0x728_0002, 0x728_0003] {
@@ -1212,11 +1186,7 @@ async fn replacement_state(pool: &PgPool, novel_id: Uuid) -> serde_json::Value {
 
 #[tokio::test]
 async fn import_writer_failure_in_the_final_chunk_batch_rolls_back() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let user_id = insert_test_user(&pool, "writer-rollback").await;
     let repo = NovelPgRepository::new(pool.clone());
     let mut previous = Novel::create(user_id, "Previous chapters".into(), None);
@@ -1332,11 +1302,7 @@ async fn import_writer_failure_in_the_final_chunk_batch_rolls_back() {
 
 #[tokio::test]
 async fn late_duplicate_chapter_id_fails_with_unique_violation() {
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(1).await;
     let user_id = insert_test_user(&pool, "writer-duplicate").await;
     let novel = Novel::create(user_id, "Duplicate chapter id".into(), None);
     let mut chapters = (1..=130)
@@ -1480,11 +1446,7 @@ async fn durable_import_claim_is_recoverable_and_attempt_fenced() {
             .find_map(|line| line.strip_prefix(&key).map(|value| value.parse().unwrap()))
             .unwrap_or(0)
     };
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let user_id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
         .bind(user_id)
@@ -1771,11 +1733,7 @@ async fn seed_gapped_novel(
 
 #[tokio::test]
 async fn resumed_import_with_gapped_chapters_fails_with_reupload_guidance() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id) =
         seed_gapped_novel(&pool, "error", Some(("chapters", "pending"))).await;
 
@@ -1937,11 +1895,7 @@ async fn insert_test_user(pool: &PgPool, label: &str) -> Uuid {
 
 #[tokio::test]
 async fn chapter_translation_cache_is_durable_single_owner_fenced_and_cascades() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "chapter-translation-cache").await;
     let novel_id = Uuid::new_v4();
     let chapter_id = Uuid::new_v4();
@@ -2121,11 +2075,7 @@ async fn chapter_translation_cache_is_durable_single_owner_fenced_and_cascades()
 
 #[tokio::test]
 async fn narrative_node_first_writer_is_immutable_under_concurrent_and_repeated_save() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "private-node-first-writer").await;
     let novel_id = Uuid::new_v4();
     sqlx::query(
@@ -2305,11 +2255,7 @@ async fn import_chapter_snapshot(pool: &PgPool, novel_id: Uuid) -> serde_json::V
 async fn boundary_repair_budget_protects_durable_chapters_and_lore_chunks() {
     use std::fmt::Write as _;
 
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "boundary-repair-budget").await;
     let chapter_repo = ChapterPgRepository::new(pool.clone());
     let prose = "The travelers share supplies as they cross the island. ";
@@ -2401,11 +2347,7 @@ static SOURCE_DELETION_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 #[tokio::test]
 async fn retained_import_accepts_at_source_stage_and_replays_chapters() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "retained-replay").await;
     let text = retained_novel_text();
     let (storage, gate) = FakeSourceStorage::gated(bytes::Bytes::from(text.clone()));
@@ -2466,11 +2408,7 @@ async fn retained_import_accepts_at_source_stage_and_replays_chapters() {
 #[tokio::test]
 async fn source_stage_jobs_are_claimable_at_the_source_boundary() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "source-claim").await;
     let mut novel = Novel::create(user_id, "Source claim".into(), None);
     novel.retain_source_file(format!("source-files/{user_id}/{}", novel.id));
@@ -2522,11 +2460,7 @@ async fn seed_failed_source_import(pool: &PgPool, user_id: Uuid, novel: &Novel) 
 #[tokio::test]
 async fn source_stage_retry_stores_distinct_recovery_guidance() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "source-retry-guidance").await;
     for (storage, code, guidance) in [
         (
@@ -2578,11 +2512,7 @@ async fn source_stage_retry_stores_distinct_recovery_guidance() {
 #[tokio::test]
 async fn replayed_chapter_replacement_is_fenced_and_replaces_legacy_rows() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "replay-fence").await;
     let mut novel = Novel::create(user_id, "Fenced replay".into(), None);
     novel.retain_source_file(format!("source-files/{user_id}/{}", novel.id));
@@ -2681,11 +2611,7 @@ async fn replayed_chapter_replacement_is_fenced_and_replaces_legacy_rows() {
 #[tokio::test]
 async fn failed_source_import_retries_from_the_retained_object() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "source-retry").await;
     let mut novel = Novel::create(user_id, "Retried source".into(), None);
     novel.retain_source_file(format!("source-files/{user_id}/{}", novel.id));
@@ -2713,11 +2639,7 @@ async fn failed_source_import_retries_from_the_retained_object() {
 
 #[tokio::test]
 async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "import-budget").await;
     let repo = NovelPgRepository::new(pool.clone());
     let contender = NovelPgRepository::new(pool.clone());
@@ -2895,11 +2817,7 @@ async fn complete_import_rejects_gapped_chapters_with_matching_count() {
             .find_map(|line| line.strip_prefix(&key).map(|value| value.parse().unwrap()))
             .unwrap_or(0)
     };
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let (_, novel_id) =
         seed_gapped_novel(&pool, "parsing", Some(("enriched", "in_progress"))).await;
     sqlx::query("INSERT INTO characters (novel_id, name) VALUES ($1, 'Gapped hero')")
@@ -2984,11 +2902,7 @@ async fn complete_import_rejects_gapped_chapters_with_matching_count() {
 
 #[tokio::test]
 async fn import_character_snapshot_is_atomic_and_attempt_fenced() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let user_id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
         .bind(user_id)
@@ -3132,11 +3046,7 @@ async fn import_character_snapshot_is_atomic_and_attempt_fenced() {
 #[tokio::test]
 async fn source_file_cleanup_waits_for_shared_novel_deletion() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let user_id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
         .bind(user_id)
@@ -3239,11 +3149,7 @@ async fn source_file_cleanup_waits_for_shared_novel_deletion() {
 #[tokio::test]
 async fn claimed_source_cleanup_fences_a_late_import_commit() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let user_id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
         .bind(user_id)
@@ -3302,11 +3208,7 @@ async fn claimed_source_cleanup_fences_a_late_import_commit() {
 #[tokio::test]
 async fn acceptance_failure_requeues_cleanup_after_a_late_put() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "late-source-put").await;
     let uploaded_key = Arc::new(Mutex::new(None));
     let storage = Arc::new(CleanupWinsDuringPut {
@@ -3398,11 +3300,7 @@ async fn acceptance_failure_requeues_cleanup_after_a_late_put() {
 
 #[tokio::test]
 async fn canon_story_models_are_versioned_and_immutable() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
@@ -3721,11 +3619,7 @@ fn test_basic_game_rule_template(novel_id: Uuid) -> GameRuleTemplate {
 
 #[tokio::test]
 async fn game_rule_versions_preserve_ready_rows_and_share_consumed_budget() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user, novel) = seed_game_rule_model(&pool, "game-rule-versions").await;
     let repo = PgCanonStoryModelRepository::new(pool.clone());
     let v1 = test_game_rule_template(novel);
@@ -3840,11 +3734,7 @@ async fn game_rule_versions_preserve_ready_rows_and_share_consumed_budget() {
 
 #[tokio::test]
 async fn concurrent_game_rule_versions_have_one_owner_and_never_refill_budget() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user, novel) = seed_game_rule_model(&pool, "game-rule-cross-prompt").await;
     let repo = PgCanonStoryModelRepository::new(pool.clone());
     let (a, b) = tokio::join!(
@@ -3950,11 +3840,7 @@ impl LlmPort for ForbiddenGameRuleLlm {
 
 #[tokio::test]
 async fn missing_basic_mechanics_preflight_consumes_no_claim_or_provider_call() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user, novel) = seed_game_rule_model(&pool, "game-rule-no-mechanics").await;
     let llm = Arc::new(ForbiddenGameRuleLlm(std::sync::atomic::AtomicUsize::new(0)));
     let mut handler = blocking_import_handler(&pool, None);
@@ -4014,11 +3900,7 @@ async fn missing_basic_mechanics_preflight_consumes_no_claim_or_provider_call() 
 
 #[tokio::test]
 async fn game_rule_generation_is_single_owner_fenced_bounded_and_immutable() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id) = seed_game_rule_model(&pool, "game-rule-contract").await;
     let repository = PgCanonStoryModelRepository::new(pool.clone());
 
@@ -4232,11 +4114,7 @@ async fn wait_for_blocked_query(pool: &PgPool, needle: &str) {
 
 #[tokio::test]
 async fn reading_progress_creation_and_identity_transition_are_atomic() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();
     let future_character_id = Uuid::new_v4();
@@ -4466,11 +4344,7 @@ async fn reading_progress_creation_and_identity_transition_are_atomic() {
 
 #[tokio::test]
 async fn permanent_candidate_buckets_bound_legacy_without_starving_uuid_v5() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();
     let character_id = Uuid::new_v4();
@@ -4557,11 +4431,7 @@ async fn permanent_candidate_buckets_bound_legacy_without_starving_uuid_v5() {
 
 #[tokio::test]
 async fn chat_history_is_scoped_by_the_committed_reader_identity() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();
     let conversation_character_id = Uuid::new_v4();
@@ -4996,11 +4866,7 @@ async fn production_repositories_match_fresh_schema() {
             .find_map(|line| line.strip_prefix(&key).map(|value| value.parse().unwrap()))
             .unwrap_or(0)
     };
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     assert!(PgReadinessProbe::new(pool.clone()).is_ready().await);
 
     let user_id = Uuid::new_v4();
@@ -6773,11 +6639,7 @@ async fn production_repositories_match_fresh_schema() {
 
 #[tokio::test]
 async fn player_checkpoint_race_elects_exactly_one_timeline() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
@@ -6854,11 +6716,7 @@ async fn player_checkpoint_race_elects_exactly_one_timeline() {
 
 #[tokio::test]
 async fn open_world_and_choice_race_linearizes_without_partial_commit() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
@@ -7023,11 +6881,7 @@ async fn open_world_and_choice_race_linearizes_without_partial_commit() {
 
 #[tokio::test]
 async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
@@ -7284,11 +7138,7 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
 
 #[tokio::test]
 async fn world_turn_complete_rechecks_durable_choice_projection() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, context) = seed_world_turn(&pool).await;
     let turn_repo = PgWorldTurnRepository::new(pool.clone());
     let claim = world_turn_claim(user_id, novel_id);
@@ -7418,11 +7268,7 @@ async fn seed_character(pool: &PgPool, novel_id: Uuid) -> Uuid {
 
 #[tokio::test]
 async fn postgres_memory_layer_pages_partition_the_visible_order() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let (reader, book) = seed_ready_novel(&pool, "memory-pages", "Memory pages").await;
     let (other_reader, other_book) =
         seed_ready_novel(&pool, "memory-pages-hidden", "Hidden memories").await;
@@ -7535,11 +7381,7 @@ async fn postgres_memory_layer_pages_partition_the_visible_order() {
 
 #[tokio::test]
 async fn postgres_chat_and_memory_provenance_is_noninterfering() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let (reader, book) = seed_ready_novel(&pool, "provenance-reader", "Shared book").await;
     let (other_reader, other_book) =
         seed_ready_novel(&pool, "provenance-other-reader", "Other book").await;
@@ -7808,11 +7650,7 @@ async fn postgres_chat_and_memory_provenance_is_noninterfering() {
 
 #[tokio::test]
 async fn player_creation_replay_preserves_evolved_attributes() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id) = seed_ready_novel(&pool, "evolved-player", "Evolved player").await;
     let repo = PgWorldStateRepository::new(pool.clone());
     repo.get_or_create(user_id, novel_id).await.unwrap();
@@ -7927,11 +7765,7 @@ fn lock_bound_player(user_id: Uuid, novel_id: Uuid) -> PlayerEntity {
 
 #[tokio::test]
 async fn player_creation_row_lock_wait_is_bounded_and_writes_nothing() {
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(1).await;
     let (user_id, novel_id) = seed_ready_novel(&pool, "player-lock", "Player lock bound").await;
     let repo = PgWorldStateRepository::new(pool.clone());
     let before = world_state_row(&pool, user_id, novel_id).await;
@@ -7964,11 +7798,7 @@ async fn player_creation_row_lock_wait_is_bounded_and_writes_nothing() {
 
 #[tokio::test]
 async fn world_entry_row_lock_wait_is_bounded_and_writes_nothing() {
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(1).await;
     let (user_id, novel_id) = seed_ready_novel(&pool, "world-lock", "World lock bound").await;
     let repo = PgWorldStateRepository::new(pool.clone());
     repo.get_or_create(user_id, novel_id).await.unwrap();
@@ -8202,11 +8032,7 @@ async fn world_turn_acquire(repo: &PgWorldTurnRepository, claim: &WorldTurnClaim
 
 #[tokio::test]
 async fn chat_branch_commit_during_provider_generation_is_revision_fenced() {
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(8).await;
     let (user_id, novel_id) =
         seed_ready_novel(&pool, "branch-chat-race", "Branch chat revision race").await;
     let character_id = seed_character(&pool, novel_id).await;
@@ -8259,11 +8085,7 @@ async fn chat_branch_commit_during_provider_generation_is_revision_fenced() {
 
 #[tokio::test]
 async fn chat_world_turn_commit_during_provider_generation_is_revision_fenced() {
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(8).await;
     let (user_id, novel_id, context) = seed_world_turn(&pool).await;
     let character_id = seed_character(&pool, novel_id).await;
     let (chat_turn_id, _revision_before, llm, chat) = begin_blocked_chat(
@@ -8293,11 +8115,7 @@ async fn chat_world_turn_commit_during_provider_generation_is_revision_fenced() 
 
 #[tokio::test]
 async fn world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, _) = seed_world_turn(&pool).await;
     let (other_user_id, other_novel_id, _) = seed_world_turn(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
@@ -8375,11 +8193,7 @@ async fn world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims() {
 
 #[tokio::test]
 async fn world_turn_confirmation_reads_projection_states_without_returning_content() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let scan_guard = pending_projection_scan_guard(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     for terminal in [
@@ -8446,11 +8260,7 @@ async fn world_turn_confirmation_reads_projection_states_without_returning_conte
 
 #[tokio::test]
 async fn world_turn_concurrent_same_key_acquires_exactly_once() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, _context) = seed_world_turn(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let claim = world_turn_claim(user_id, novel_id);
@@ -8505,11 +8315,7 @@ async fn world_turn_completed_key_replays_and_cannot_commit_twice() {
             .find_map(|line| line.strip_prefix(&key).map(|value| value.parse().unwrap()))
             .unwrap_or(0)
     };
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, context) = seed_world_turn(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let claim = world_turn_claim(user_id, novel_id);
@@ -8577,11 +8383,7 @@ async fn world_turn_pending_projection_blocks_only_new_keys_until_terminal() {
         MemoryProjectionStatus::Saved,
         MemoryProjectionStatus::Skipped,
     ] {
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&db_url())
-            .await
-            .unwrap();
+        let pool = connect_test_pool(4).await;
         let scan_guard = pending_projection_scan_guard(&pool).await;
         let (user_id, novel_id, context) = seed_world_turn(&pool).await;
         let repo = PgWorldTurnRepository::new(pool.clone());
@@ -8690,11 +8492,7 @@ async fn world_turn_pending_projection_blocks_only_new_keys_until_terminal() {
 
 #[tokio::test]
 async fn pending_projection_scan_rotates_past_an_unresolved_batch() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let scan_guard = pending_projection_scan_guard(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let mut turns = Vec::new();
@@ -8751,11 +8549,7 @@ async fn pending_projection_scan_rotates_past_an_unresolved_batch() {
 
 #[tokio::test]
 async fn malformed_pending_projection_does_not_block_a_valid_candidate() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let scan_guard = pending_projection_scan_guard(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let mut turns = Vec::new();
@@ -8827,11 +8621,7 @@ async fn malformed_pending_projection_does_not_block_a_valid_candidate() {
 
 #[tokio::test]
 async fn world_turn_pending_projection_keeps_the_unique_slot_across_commit() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, _context) = seed_world_turn(&pool).await;
     let repo = Arc::new(PgWorldTurnRepository::new(pool.clone()));
     let original = world_turn_claim(user_id, novel_id);
@@ -8896,11 +8686,7 @@ async fn world_turn_pending_projection_keeps_the_unique_slot_across_commit() {
 
 #[tokio::test]
 async fn world_turn_persists_and_exactly_replays_the_server_action_check() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, context) = seed_world_turn(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let resolution = ActionCheck {
@@ -8980,11 +8766,7 @@ fn pending_world_turn_check() -> ActionCheck {
 
 #[tokio::test]
 async fn world_turn_adjudication_cas_freezes_exact_resolution_before_commit_and_replay() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, context) = seed_world_turn(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let pending = pending_world_turn_check();
@@ -9089,11 +8871,7 @@ async fn world_turn_adjudication_cas_freezes_exact_resolution_before_commit_and_
 
 #[tokio::test]
 async fn world_turn_adjudication_reclaim_fences_old_attempt_and_preserves_frozen_fallback() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, _) = seed_world_turn(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let pending = pending_world_turn_check();
@@ -9159,11 +8937,7 @@ async fn world_turn_adjudication_reclaim_fences_old_attempt_and_preserves_frozen
 
 #[tokio::test]
 async fn legacy_world_turn_replays_and_remains_in_the_journal() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, context) = seed_world_turn(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let claim = world_turn_claim(user_id, novel_id);
@@ -9199,11 +8973,7 @@ async fn legacy_world_turn_replays_and_remains_in_the_journal() {
 
 #[tokio::test]
 async fn world_turn_renew_fences_stale_attempts() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, _context) = seed_world_turn(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let claim = world_turn_claim(user_id, novel_id);
@@ -9237,11 +9007,7 @@ async fn world_turn_renew_fences_stale_attempts() {
 
 #[tokio::test]
 async fn world_turn_expired_lease_is_reclaimed_or_superseded() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, _context) = seed_world_turn(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let claim = world_turn_claim(user_id, novel_id);
@@ -9296,11 +9062,7 @@ async fn world_turn_expired_lease_is_reclaimed_or_superseded() {
 
 #[tokio::test]
 async fn world_turn_failed_key_reclaim_supersedes_expired_other_owner() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, _context) = seed_world_turn(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let failed = world_turn_claim(user_id, novel_id);
@@ -9347,11 +9109,7 @@ async fn world_turn_failed_key_reclaim_supersedes_expired_other_owner() {
 
 #[tokio::test]
 async fn world_turn_failed_key_reclaim_preserves_live_other_owner() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (user_id, novel_id, _context) = seed_world_turn(&pool).await;
     let repo = PgWorldTurnRepository::new(pool.clone());
     let failed = world_turn_claim(user_id, novel_id);
@@ -9404,11 +9162,7 @@ async fn world_turn_failed_key_reclaim_preserves_live_other_owner() {
 
 #[tokio::test]
 async fn world_turn_generated_journals_rebuild_each_reader_state() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let (owner, novel) = seed_ready_novel(&pool, "world-turn", "World turn contract").await;
     let reader = insert_test_user(&pool, "world-turn-reader").await;
     let catalog = NovelPgRepository::new(pool.clone());
@@ -9784,11 +9538,7 @@ fn summary_test_handler(
 async fn summary_windows_recover_unsent_sources_and_fence_terminal_outcomes() {
     let _summary_test = SUMMARY_TEST_LOCK.lock().await;
     use agent_service::domain::repositories::{SummaryOutcome, SummaryWindowRepository};
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(5).await;
     let scope = summary_test_scope(&pool).await;
     let repository = PgChatRepository::new(pool.clone());
     let summary = Arc::new(RecordingSummary {
@@ -10081,11 +9831,7 @@ impl agent_service::domain::repositories::SummaryWindowRepository for SummaryLos
 async fn summary_worker_lost_ack_never_creates_a_second_logical_call() {
     let _summary_test = SUMMARY_TEST_LOCK.lock().await;
     use agent_service::domain::repositories::SummaryWindowRepository;
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(5).await;
     let (_, stopped) = tokio::sync::watch::channel(false);
     for dispatch in [true, false] {
         let scope = summary_test_scope(&pool).await;
@@ -10217,11 +9963,7 @@ impl agent_service::domain::ports::MessageCache for UnavailableSummaryCache {
 #[tokio::test]
 async fn summary_worker_preserves_eligibility_and_optional_cache_boundaries() {
     let _summary_test = SUMMARY_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(5).await;
     let scope = summary_test_scope(&pool).await;
     let repository = PgChatRepository::new(pool.clone());
     let (_, stopped) = tokio::sync::watch::channel(false);
@@ -10355,11 +10097,7 @@ async fn summary_worker_preserves_eligibility_and_optional_cache_boundaries() {
 async fn summary_worker_invalid_sources_outputs_and_collision_are_terminal() {
     use agent_service::domain::repositories::SummaryWindowRepository;
     let _summary_test = SUMMARY_TEST_LOCK.lock().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(5).await;
     let (_, stopped) = tokio::sync::watch::channel(false);
     for (case, output) in [
         ("source", None),
@@ -10444,11 +10182,7 @@ mod world_series_contract;
 
 #[tokio::test]
 async fn private_series_rules_preserve_provenance_budget_and_erasure() {
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(8).await;
     let (user, source) = seed_game_rule_model(&pool, "series-contract").await;
     let other = insert_test_user(&pool, "series-contract-other").await;
     world_series_contract::run(&pool, user, other, source).await;
@@ -10481,11 +10215,7 @@ mod community_series_contract;
 
 #[tokio::test]
 async fn community_series_consensus_preserves_consent_privacy_and_erasure() {
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(8).await;
     let (recipient, source) = seed_game_rule_model(&pool, "community-recipient").await;
     let mut donors = Vec::new();
     for i in 0..4 {
@@ -10556,11 +10286,7 @@ async fn world_source_exact_replay_keeps_history_new_turn_uses_new_source_and_er
     use narrative_service::domain::entities::world_source::{
         WorldSourceCommand, WorldSourceError, WorldSourceReceipt,
     };
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(5).await;
     let (user, novel, context) = seed_world_turn(&pool).await;
     let states = PgWorldStateRepository::new(pool.clone());
     let turns = PgWorldTurnRepository::new(pool.clone());
@@ -10759,11 +10485,7 @@ async fn world_source_exact_replay_keeps_history_new_turn_uses_new_source_and_er
 #[tokio::test]
 async fn world_source_completion_reclaim_and_supersession_share_world_first_lock_order() {
     use narrative_service::domain::entities::world_source::{WorldSourceCommand, WorldSourceError};
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(8).await;
     for mode in ["complete", "reclaim", "supersede"] {
         let (user, novel, context) = seed_world_turn(&pool).await;
         let turns = PgWorldTurnRepository::new(pool.clone());
@@ -10883,11 +10605,7 @@ async fn source_wait_for_database_lock(observer: &PgPool, name: &str) {
 #[tokio::test]
 async fn world_source_deterministic_database_queue_proves_both_admission_reservation_orders() {
     use narrative_service::domain::entities::world_source::{WorldSourceCommand, WorldSourceError};
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     for source_first in [true, false] {
         let (user, novel, _) = seed_world_turn(&pool).await;
         let source_name = format!("nw467-source-{}", Uuid::new_v4());
@@ -10976,11 +10694,7 @@ async fn world_source_deterministic_database_queue_proves_both_admission_reserva
 
 #[tokio::test]
 async fn world_source_complete_and_expired_reclaim_database_queue_has_no_reverse_order_deadlock() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     for reclaim_first in [true, false] {
         let (user, novel, context) = seed_world_turn(&pool).await;
         let claim = world_turn_claim(user, novel);
@@ -11216,11 +10930,7 @@ async fn seed_prompt_checkpoint(
 
 #[tokio::test]
 async fn canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let old_chunk = "canon-chunk-v12";
     let old_grouping = "canon-event-grouping-v5";
     let old_model = "canon-chunk-v12+event-grouping-v5";
@@ -11351,11 +11061,7 @@ async fn canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints()
 
 #[tokio::test]
 async fn canon_current_checkpoint_recovery_replaces_invalid_evidence_and_resumes() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let canon = PgCanonStoryModelRepository::new(pool.clone());
     let chunk_version = canon_story_extractor::CANON_CHUNK_PROMPT_VERSION;
     let grouping_version = canon_story_extractor::CANON_EVENT_SELECTION_PROMPT_VERSION;
