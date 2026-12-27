@@ -223,6 +223,7 @@ Push and pull-request CI select jobs from the complete change set:
 | Tauri shell | Desktop contract and backend (includes Tauri dependency audit) |
 | PostgreSQL schema/migrations | Backend, integration, desktop contract, production smoke |
 | Launchers | Unix and Windows launcher contracts |
+| Lean proof directory or `.agents/skills/novelworld-invariants/SKILL.md` | Lean proofs in the policy job |
 | Shared build/configuration, workflows, or unknown paths | Full suite |
 
 `tools/ci_scope.py` owns the conservative routing rules. Mixed changes take the
@@ -233,6 +234,11 @@ scope detector or failed selected check blocks merging even when unrelated jobs
 are skipped. Manual verification (`make verify`) and reusable release CI run
 the full suite. Docker image publication and portable builds retain their
 existing release/manual triggers.
+
+When CI selects Lean, the policy job runs `bash tools/lean/check.sh` after verifying
+the pinned Linux toolchain archive. Proof failures block the required aggregate
+check. The Lean result covers the proof models. Review that the models still
+match the implementation.
 
 ### Backend
 
