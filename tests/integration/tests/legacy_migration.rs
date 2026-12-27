@@ -1,5 +1,8 @@
+mod common;
+
 use agent_service::domain::ports::ReadinessProbe;
 use agent_service::infrastructure::persistence::PgReadinessProbe;
+use common::{connect_test_pool, db_url};
 use narrative_service::{
     domain::ports::ReadinessProbe as NarrativeReadinessPort,
     infrastructure::persistence::PgReadinessProbe as NarrativePgReadinessProbe,
@@ -102,11 +105,6 @@ const PRE_ZERO_COST_DIAGNOSTIC_COST_MIGRATION: &str =
 /// Migration 0012 as released before 0039: it reinstalls the weak choice checks.
 const PRE_REQUIRED_VALUES_TRANSITION_MIGRATION: &str =
     include_str!("../fixtures/pre_0039_narrative_transitions.sql");
-
-fn db_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://test:test@localhost:25432/novelworld_test".into())
-}
 
 const ALL_MIGRATIONS: &[&str] = &[
     RUNTIME_MIGRATION,
@@ -321,11 +319,7 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
     };
     use novel_service::infrastructure::persistence::novel_pg_repo::NovelPgRepository;
 
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_lore_replay WITH (FORCE)")
         .execute(&admin)
         .await
@@ -509,11 +503,7 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
 
 #[tokio::test]
 async fn full_migration_replay_preserves_incomplete_progress_and_terminal_imports() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_progress_replay WITH (FORCE)")
         .execute(&admin)
         .await
@@ -751,11 +741,7 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
 
 #[tokio::test]
 async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_legacy_progress_missing_status WITH (FORCE)")
         .execute(&admin)
         .await
@@ -851,11 +837,7 @@ async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
 
 #[tokio::test]
 async fn current_snapshot_replays_after_shared_uploader_deletion() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_restore_replay WITH (FORCE)")
         .execute(&admin)
         .await
@@ -1042,11 +1024,7 @@ async fn current_snapshot_replays_after_shared_uploader_deletion() {
 
 #[tokio::test]
 async fn fresh_schema_matches_replayable_chat_turn_contract() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_fresh_contract WITH (FORCE)")
         .execute(&admin)
         .await
@@ -2175,11 +2153,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
 
 #[tokio::test]
 async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_chat_revision_contract WITH (FORCE)")
         .execute(&admin)
         .await
@@ -2430,11 +2404,7 @@ async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
 
 #[tokio::test]
 async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_projection_contract WITH (FORCE)")
         .execute(&admin)
         .await
@@ -2665,11 +2635,7 @@ async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
 
 #[tokio::test]
 async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_legacy_contract WITH (FORCE)")
         .execute(&admin)
         .await
@@ -3829,11 +3795,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
 
 #[tokio::test]
 async fn world_source_progression_migration_replays_without_rewriting_origin_or_legacy_turns() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     let database = "novelworld_source_progression_migration";
     sqlx::query("CREATE DATABASE novelworld_source_progression_migration")
         .execute(&admin)
@@ -4349,11 +4311,7 @@ mod zero_cost_diagnostic {
 
     #[tokio::test]
     async fn zero_cost_reservations_work_on_fresh_and_upgraded_schemas_and_replay() {
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&db_url())
-            .await
-            .unwrap();
+        let admin = connect_test_pool(1).await;
         let zero_bound = "CHECK (((reservation_cost_micro_cny >= 0) \
                           AND (reservation_cost_micro_cny <= 4292608)))";
 
@@ -4457,6 +4415,23 @@ mod zero_cost_diagnostic {
     }
 }
 
+fn json_shapes(
+    text: &str,
+    object: serde_json::Value,
+) -> [(&'static str, Option<serde_json::Value>); 7] {
+    use serde_json::json;
+
+    [
+        ("SQL NULL", None),
+        ("JSON null", Some(json!(null))),
+        ("boolean", Some(json!(true))),
+        ("number", Some(json!(1))),
+        ("string", Some(json!(text))),
+        ("array", Some(json!([]))),
+        ("object", Some(object)),
+    ]
+}
+
 mod world_turn_completion {
     use super::*;
     use serde_json::{json, Value};
@@ -4511,19 +4486,21 @@ mod world_turn_completion {
         json!({"marker": PAYLOAD_MARKER})
     }
 
-    /// Every completed transition/result pair the check must reject.
-    fn invalid_pairs() -> Vec<(Option<Value>, Option<Value>)> {
-        vec![
-            (None, Some(object())),
-            (Some(object()), None),
-            (None, None),
-            (Some(Value::Null), Some(object())),
-            (Some(object()), Some(Value::Null)),
-            (Some(json!([])), Some(object())),
-            (Some(object()), Some(json!("text"))),
-            (Some(json!(1)), Some(object())),
-            (Some(object()), Some(json!(true))),
-        ]
+    fn invalid_pairs() -> Vec<(String, Option<Value>, Option<Value>)> {
+        let shapes = json_shapes("text", object());
+        let mut pairs = Vec::new();
+        for (transition_kind, transition) in &shapes {
+            for (result_kind, result) in &shapes {
+                if *transition_kind != "object" || *result_kind != "object" {
+                    pairs.push((
+                        format!("{transition_kind} transition, {result_kind} result"),
+                        transition.clone(),
+                        result.clone(),
+                    ));
+                }
+            }
+        }
+        pairs
     }
 
     /// In progress, failed, then completed with each projection state.
@@ -4705,30 +4682,39 @@ mod world_turn_completion {
     /// Rejects every malformed completed turn on INSERT and UPDATE, and
     /// accepts every valid branch.
     async fn assert_completion_contract(pool: &sqlx::PgPool) {
+        let invalid = invalid_pairs();
         for projection in PROJECTIONS {
-            for (transition, result) in invalid_pairs() {
-                let case = format!("insert {projection} {transition:?} {result:?}");
-                let outcome = insert(pool, &completed(transition, result, projection)).await;
-                assert_rejected(outcome, &case);
+            for (case, transition, result) in &invalid {
+                let turn = completed(transition.clone(), result.clone(), projection);
+                assert_rejected(
+                    insert(pool, &turn).await,
+                    &format!("insert {projection}: {case}"),
+                );
             }
         }
 
+        let valid = valid_turns();
         let mut accepted = Vec::new();
-        for turn in valid_turns() {
-            accepted.push(insert(pool, &turn).await.unwrap());
+        for turn in &valid {
+            accepted.push(insert(pool, turn).await.unwrap());
         }
         let before = turns_hash(pool).await;
-        for (transition, result) in invalid_pairs() {
-            let outcome = sqlx::query(
-                "UPDATE public.world_turns SET status = 'completed', lease_expires_at = NULL, \
-                     transition = $2, result = $3, completed_at = NOW() WHERE id = $1",
-            )
-            .bind(accepted[0])
-            .bind(transition.clone())
-            .bind(result.clone())
-            .execute(pool)
-            .await;
-            assert_rejected(outcome, &format!("complete {transition:?} {result:?}"));
+        const COMPLETE: &str =
+            "UPDATE public.world_turns SET status = 'completed', lease_expires_at = NULL, \
+                 transition = $2, result = $3, completed_at = NOW(), memory_projection_status = $4::text, \
+                 memory_projection_completed_at = CASE WHEN $4::text <> 'pending' THEN NOW() END \
+             WHERE id = $1";
+        for projection in PROJECTIONS {
+            for (case, transition, result) in &invalid {
+                let outcome = sqlx::query(COMPLETE)
+                    .bind(accepted[0])
+                    .bind(transition)
+                    .bind(result)
+                    .bind(projection)
+                    .execute(pool)
+                    .await;
+                assert_rejected(outcome, &format!("complete {projection}: {case}"));
+            }
         }
         for column in ["transition", "result"] {
             for completed_turn in &accepted[2..] {
@@ -4742,6 +4728,18 @@ mod world_turn_completion {
             }
         }
         assert_eq!(turns_hash(pool).await, before);
+        for projection in PROJECTIONS {
+            let in_progress = insert(pool, &valid[0]).await.unwrap();
+            let outcome = sqlx::query(COMPLETE)
+                .bind(in_progress)
+                .bind(object())
+                .bind(object())
+                .bind(projection)
+                .execute(pool)
+                .await
+                .unwrap();
+            assert_eq!(outcome.rows_affected(), 1);
+        }
     }
 
     /// Readiness requires the exact strict check, rejects the weak one, and
@@ -4773,19 +4771,15 @@ mod world_turn_completion {
         assert_eq!(turns_hash(pool).await, before);
         assert_eq!(definition(pool).await, STRICT_STATE_CHECK);
         assert!(ready(pool).await);
-        for (transition, result) in invalid_pairs() {
+        for (case, transition, result) in invalid_pairs() {
             let outcome = insert(pool, &completed(transition, result, "pending")).await;
-            assert_rejected(outcome, "after replay");
+            assert_rejected(outcome, &format!("after replay: {case}"));
         }
     }
 
     #[tokio::test]
     async fn completed_world_turns_require_object_transition_and_result() {
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&db_url())
-            .await
-            .unwrap();
+        let admin = connect_test_pool(1).await;
 
         // Fresh schema: init.sql only.
         let fresh = database(&admin, "novelworld_world_turn_fresh", FRESH_SCHEMA).await;
@@ -4808,11 +4802,7 @@ mod world_turn_completion {
 
     #[tokio::test]
     async fn malformed_completed_turns_abort_the_migration_unchanged() {
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&db_url())
-            .await
-            .unwrap();
+        let admin = connect_test_pool(1).await;
         let pool = pre_fix_database(&admin, "novelworld_world_turn_malformed").await;
         // The weak check stores these rows: SQL NULL makes it unknown.
         let malformed = [(None, Some(object())), (Some(object()), None), (None, None)];
@@ -4931,19 +4921,16 @@ mod required_choice_and_template_values {
         WEAK_TEMPLATE_CHECK,
     ];
 
-    /// Each required key with a value of the wrong JSON type.
-    fn required_keys() -> [(&'static str, Value); 8] {
-        [
-            ("prompt_version", json!(1)),
-            ("canon_model_version", json!("1")),
-            ("canonical_checkpoint_chapter", json!("1")),
-            ("rendered_narrative", json!(1)),
-            ("events", json!({})),
-            ("relationship_changes", json!({})),
-            ("location_changes", json!({})),
-            ("thread_changes", json!({})),
-        ]
-    }
+    const REQUIRED_KEYS: [&str; 8] = [
+        "prompt_version",
+        "canon_model_version",
+        "canonical_checkpoint_chapter",
+        "rendered_narrative",
+        "events",
+        "relationship_changes",
+        "location_changes",
+        "thread_changes",
+    ];
 
     /// A complete transition whose narrative matches the stored consequence.
     fn transition() -> Value {
@@ -4972,12 +4959,12 @@ mod required_choice_and_template_values {
 
     /// Transitions without a required key. The weak checks accept every one.
     fn missing_keys() -> Vec<(String, Value)> {
-        let mut cases: Vec<(String, Value)> = required_keys()
+        let mut cases: Vec<(String, Value)> = REQUIRED_KEYS
             .into_iter()
-            .map(|(key, _)| (format!("missing {key}"), with(key, None)))
+            .map(|key| (format!("missing {key}"), with(key, None)))
             .collect();
         let mut none = transition();
-        for (key, _) in required_keys() {
+        for key in REQUIRED_KEYS {
             none.as_object_mut().unwrap().remove(key);
         }
         cases.push(("every required key missing".into(), none));
@@ -4987,20 +4974,31 @@ mod required_choice_and_template_values {
     /// Every transition the transition check must reject.
     fn invalid_transitions() -> Vec<(String, Value)> {
         let mut cases = missing_keys();
-        for (key, wrong) in required_keys() {
-            cases.push((format!("JSON null {key}"), with(key, Some(Value::Null))));
-            cases.push((format!("wrong type {key}"), with(key, Some(wrong))));
-        }
+        let valid = transition();
+        let shapes = json_shapes("1", json!({}));
         cases.push((
             "missing schema_version".into(),
             with("schema_version", None),
         ));
+        for key in ["schema_version"].into_iter().chain(REQUIRED_KEYS) {
+            for (kind, value) in &shapes {
+                if let Some(value) = value {
+                    if std::mem::discriminant(value) != std::mem::discriminant(&valid[key]) {
+                        cases.push((format!("{kind} {key}"), with(key, Some(value.clone()))));
+                    }
+                }
+            }
+        }
+        cases.push(("empty transition".into(), json!({})));
         cases.push((
             "schema_version 2".into(),
             with("schema_version", Some(json!(2))),
         ));
-        cases.push(("JSON null transition".into(), Value::Null));
-        cases.push(("array transition".into(), json!([])));
+        cases.extend(shapes.into_iter().filter_map(|(kind, value)| {
+            value
+                .filter(|value| !value.is_object())
+                .map(|value| (format!("{kind} transition"), value))
+        }));
         cases
     }
 
@@ -5016,17 +5014,6 @@ mod required_choice_and_template_values {
                 "mismatched narrative".into(),
                 with("rendered_narrative", Some(json!("another narrative"))),
             ),
-        ]
-    }
-
-    /// Ready content the template state check must reject.
-    fn invalid_ready_content() -> Vec<Option<Value>> {
-        vec![
-            None,
-            Some(Value::Null),
-            Some(json!([])),
-            Some(json!("text")),
-            Some(json!(1)),
         ]
     }
 
@@ -5261,7 +5248,7 @@ mod required_choice_and_template_values {
                     .await;
             assert_rejected(outcome, &both, &format!("update {case}"));
         }
-        for (key, _) in required_keys() {
+        for key in REQUIRED_KEYS {
             let outcome = sqlx::query(
                 "UPDATE public.user_choices SET transition = transition - $2 WHERE id = $1",
             )
@@ -5279,9 +5266,10 @@ mod required_choice_and_template_values {
     /// immutability trigger are unchanged.
     async fn assert_template_contract(pool: &sqlx::PgPool) {
         let mut connection = pool.acquire().await.unwrap();
-        for content in invalid_ready_content() {
+        let shapes = json_shapes("text", json!({"marker": PAYLOAD_MARKER}));
+        for (kind, content) in shapes.iter().filter(|(kind, _)| *kind != "object") {
             let outcome = insert_template(&mut connection, "ready", content.clone()).await;
-            assert_rejected(outcome, &[TEMPLATE_CHECK], &format!("ready {content:?}"));
+            assert_rejected(outcome, &[TEMPLATE_CHECK], &format!("insert ready {kind}"));
         }
         let generating = insert_template(&mut connection, "generating", None)
             .await
@@ -5297,17 +5285,20 @@ mod required_choice_and_template_values {
         .await
         .unwrap();
         let before = rows_hash(pool).await;
-        for content in invalid_ready_content() {
-            let outcome = sqlx::query(
-                "UPDATE public.novel_game_rule_templates SET status = 'ready', \
-                     lease_expires_at = NULL, content = $2, completed_at = NOW() \
-                 WHERE novel_id = $1",
-            )
-            .bind(generating)
-            .bind(content.clone())
-            .execute(pool)
-            .await;
-            assert_rejected(outcome, &[TEMPLATE_CHECK], &format!("complete {content:?}"));
+        const COMPLETE: &str = "UPDATE public.novel_game_rule_templates SET status = 'ready', \
+                 lease_expires_at = NULL, content = $2, completed_at = NOW() \
+             WHERE novel_id = $1";
+        for (kind, content) in shapes.into_iter().filter(|(kind, _)| *kind != "object") {
+            let outcome = sqlx::query(COMPLETE)
+                .bind(generating)
+                .bind(content)
+                .execute(pool)
+                .await;
+            assert_rejected(
+                outcome,
+                &[TEMPLATE_CHECK],
+                &format!("complete template {kind}"),
+            );
         }
         let immutable = sqlx::query(
             "UPDATE public.novel_game_rule_templates SET content = '{}'::jsonb \
@@ -5322,6 +5313,13 @@ mod required_choice_and_template_values {
             Some("55000")
         );
         assert_eq!(rows_hash(pool).await, before);
+        let outcome = sqlx::query(COMPLETE)
+            .bind(generating)
+            .bind(json!({"marker": PAYLOAD_MARKER}))
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(outcome.rows_affected(), 1);
     }
 
     /// Readiness requires both exact strict choice checks, rejects each weak
@@ -5442,11 +5440,7 @@ mod required_choice_and_template_values {
 
     #[tokio::test]
     async fn choices_and_ready_templates_require_every_value() {
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&db_url())
-            .await
-            .unwrap();
+        let admin = connect_test_pool(1).await;
 
         // Fresh schema: init.sql only.
         let fresh = database(&admin, "novelworld_required_values_fresh", FRESH_SCHEMA).await;
@@ -5491,11 +5485,7 @@ mod required_choice_and_template_values {
     #[tokio::test]
     async fn malformed_choices_and_templates_abort_the_migration_unchanged() {
         const NAME: &str = "novelworld_required_values_malformed";
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&db_url())
-            .await
-            .unwrap();
+        let admin = connect_test_pool(1).await;
         let pool = pre_fix_database(&admin, NAME).await;
         let mut connection = pool.acquire().await.unwrap();
         insert_choice(&mut connection, &transition()).await.unwrap();
