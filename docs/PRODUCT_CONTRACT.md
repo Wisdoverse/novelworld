@@ -227,6 +227,11 @@ Durable failure releases the lock only after the fresh world is visible. The
 reader then explains that the action left the world unchanged. Completed turns
 also require a terminal memory projection and the committed revision. Missing
 records, read errors, active turns, and pending projections keep the key.
+During the confirmation refresh, another read can change the cached world
+or verify that its request is still unresolved. The reader then keeps the
+confirmation status and checks again through read-only polling. The visible
+world keeps control of the recovery key while it shows an active turn or
+pending projection.
 Confirmation never reserves a turn or calls a provider. A separate explicit
 same-key resume preserves recovery for crashed or unreserved actions and
 remains subject to mutation/progress locks.

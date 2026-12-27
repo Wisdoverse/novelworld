@@ -1,11 +1,13 @@
 use anyhow::Result;
 use async_trait::async_trait;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::domain::entities::{
     canon_story_model::CanonStoryModel, chapter::Chapter, character::Character,
     game_rule_template::GameRuleTemplate, novel::Novel,
 };
+use crate::domain::services::series_matching::BookClues;
 use crate::domain::value_objects::{DeviationMode, ImportStage};
 
 /// `import-provider-budget-v1` (docs/LLM_PROVIDERS.md#import-provider-budget): a job must not be
@@ -279,6 +281,8 @@ pub trait CanonStoryModelRepository: Send + Sync {
         model_version: i32,
     ) -> Result<Option<CanonStoryModel>>;
     async fn find_latest(&self, novel_id: Uuid) -> Result<Option<CanonStoryModel>>;
+    /// Latest Canon clues for the authorized IDs, including empty entries for missing models.
+    async fn find_series_clues(&self, novel_ids: &[Uuid]) -> Result<BTreeMap<Uuid, BookClues>>;
     async fn begin_game_rule_generation(
         &self,
         novel_id: Uuid,

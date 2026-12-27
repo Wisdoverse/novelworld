@@ -29,3 +29,6 @@ llm-client.workspace = true
 metrics.workspace = true
 async-stream.workspace = true
 tokio-stream = "0.1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
