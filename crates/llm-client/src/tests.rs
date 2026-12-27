@@ -1554,50 +1554,103 @@ fn provider_failed_stream_never_finishes_after_partial_text() {
 }
 
 #[test]
-fn stepfun_stream_reports_only_terminal_cumulative_usage() {
+fn cumulative_stream_usage_is_invariant_at_every_byte_split() {
     futures::executor::block_on(async {
-        let mut transcript = String::new();
-        for (completion_tokens, reason, content) in [
-            (1, "", "你好"),
-            (2, "", "，"),
-            (3, "", "世界"),
-            (150, "stop", ""),
-        ] {
-            let payload = serde_json::json!({
-                "model": "step-3.5-flash",
-                "choices": [{"delta": {"content": content}, "finish_reason": reason}],
-                "usage": {"prompt_tokens": 83, "completion_tokens": completion_tokens, "total_tokens": 83 + completion_tokens}
-            });
-            transcript.push_str(&format!("data: {payload}\n\n"));
-        }
-        transcript.push_str("data: [DONE]\n\n");
-        let events: Result<Vec<_>> = decode(
-            vec![transcript.as_bytes().to_vec()],
-            openai::parse_stepfun_stream_frame,
-        )
-        .await
-        .into_iter()
-        .collect();
-        let events = events.unwrap();
-        let usage: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                ChatStreamEvent::Usage(usage) => Some(usage.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(usage, vec![crate::Usage::new(83, 150, None).unwrap()]);
-        assert_eq!(events.last(), Some(&ChatStreamEvent::Finished));
+        use serde_json::json;
+        use ChatStreamEvent::{Delta, Finished, ResponseModel, Usage};
 
-        // Other providers still expose duplicate reports to the client's strict guard.
-        let ordinary = decode(vec![transcript.into_bytes()], openai::parse_stream_frame).await;
-        assert_eq!(
-            ordinary
-                .iter()
-                .filter(|event| matches!(event, Ok(ChatStreamEvent::Usage(_))))
-                .count(),
-            4
+        let model = "step-3.5-flash";
+        let frame = |choices: serde_json::Value, usage: serde_json::Value| {
+            let payload = json!({
+                "model": model,
+                "choices": choices,
+                "usage": usage
+            });
+            format!("data: {payload}\r\n\r\n")
+        };
+        let choice = |content: &str, reason: Option<&str>| json!([{"delta": {"content": content}, "finish_reason": reason}]);
+        let report = |tokens: u32| json!({"prompt_tokens": 83, "completion_tokens": tokens, "total_tokens": 83 + tokens});
+        let usage =
+            |completion_tokens| Usage(crate::Usage::new(83, completion_tokens, None).unwrap());
+        let done = "data: [DONE]\r\n\r\n";
+        let stop = frame(choice("", Some("stop")), report(150));
+        let usage_only = frame(
+            json!([]),
+            json!({"prompt_tokens": 83, "completion_tokens": 150}),
         );
+        let mut malformed_report = report(2);
+        malformed_report["completion_tokens"] = json!("invalid");
+        let malformed = frame(choice("，", Some("")), malformed_report);
+
+        for (provider, parse, cumulative) in [
+            (
+                "StepFun",
+                openai::parse_stepfun_stream_frame as fn(_) -> _,
+                true,
+            ),
+            ("OpenAI-compatible", openai::parse_stream_frame, false),
+        ] {
+            let mut prefix = String::new();
+            let mut prefix_events = Vec::new();
+            let mut invalid = String::new();
+            let mut invalid_events = Vec::new();
+            for (tokens, content, reason) in [
+                (1, "你好", None),
+                (2, "，", Some("")),
+                (3, "世界", Some("")),
+            ] {
+                if tokens == 2 {
+                    invalid = format!("{prefix}{malformed}{stop}{done}");
+                    invalid_events = prefix_events.clone();
+                    invalid_events.push(None);
+                }
+                prefix.push_str(&frame(choice(content, reason), report(tokens)));
+                prefix_events.push(Some(ResponseModel(model.into())));
+                if !cumulative {
+                    prefix_events.push(Some(usage(tokens)));
+                }
+                prefix_events.push(Some(Delta(content.into())));
+            }
+
+            let mut terminal_events = prefix_events;
+            terminal_events.extend([Some(ResponseModel(model.into())), Some(usage(150))]);
+            let mut finished_events = terminal_events.clone();
+            finished_events.push(Some(Finished));
+            let mut incomplete_events = terminal_events;
+            incomplete_events.push(None);
+
+            for (case, transcript, expected) in [
+                (
+                    "stop",
+                    format!("{prefix}{stop}{done}").replace("\r\n", "\n"),
+                    &finished_events,
+                ),
+                (
+                    "usage-only",
+                    format!("{prefix}{usage_only}{done}"),
+                    &finished_events,
+                ),
+                (
+                    "missing sentinel",
+                    format!("{prefix}{stop}"),
+                    &incomplete_events,
+                ),
+                ("malformed intermediate usage", invalid, &invalid_events),
+            ] {
+                let bytes = transcript.as_bytes();
+                for split in 0..=bytes.len() {
+                    let actual: Vec<_> = decode(
+                        vec![bytes[..split].to_vec(), bytes[split..].to_vec()],
+                        parse,
+                    )
+                    .await
+                    .into_iter()
+                    .map(Result::ok)
+                    .collect();
+                    assert_eq!(&actual, expected, "{provider}, {case}, byte split {split}");
+                }
+            }
+        }
     });
 }
 

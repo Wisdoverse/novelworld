@@ -254,6 +254,10 @@ Run the branch retry property with
 It checks bounded response histories and reader authority before each retry.
 It uses local fixtures. PostgreSQL linearization and provider quality require separate evidence.
 
+Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
+to check the SSE decoder and provider parsers at every byte split. This
+synthetic test checks cumulative token accounting and failure handling offline.
+
 The backend architecture gate is static source evidence. It does not prove
 database grants, complete timeout/drain behavior, recovery drills, alerting,
 capacity, multi-replica safety, horizontal scaling, or public deployment.
