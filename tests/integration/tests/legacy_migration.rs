@@ -1,5 +1,8 @@
+mod common;
+
 use agent_service::domain::ports::ReadinessProbe;
 use agent_service::infrastructure::persistence::PgReadinessProbe;
+use common::{connect_test_pool, db_url};
 use narrative_service::{
     domain::ports::ReadinessProbe as NarrativeReadinessPort,
     infrastructure::persistence::PgReadinessProbe as NarrativePgReadinessProbe,
@@ -102,11 +105,6 @@ const PRE_ZERO_COST_DIAGNOSTIC_COST_MIGRATION: &str =
 /// Migration 0012 as released before 0039: it reinstalls the weak choice checks.
 const PRE_REQUIRED_VALUES_TRANSITION_MIGRATION: &str =
     include_str!("../fixtures/pre_0039_narrative_transitions.sql");
-
-fn db_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://test:test@localhost:25432/novelworld_test".into())
-}
 
 const ALL_MIGRATIONS: &[&str] = &[
     RUNTIME_MIGRATION,
@@ -321,11 +319,7 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
     };
     use novel_service::infrastructure::persistence::novel_pg_repo::NovelPgRepository;
 
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_lore_replay WITH (FORCE)")
         .execute(&admin)
         .await
@@ -509,11 +503,7 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
 
 #[tokio::test]
 async fn full_migration_replay_preserves_incomplete_progress_and_terminal_imports() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_progress_replay WITH (FORCE)")
         .execute(&admin)
         .await
@@ -751,11 +741,7 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
 
 #[tokio::test]
 async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_legacy_progress_missing_status WITH (FORCE)")
         .execute(&admin)
         .await
@@ -851,11 +837,7 @@ async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
 
 #[tokio::test]
 async fn current_snapshot_replays_after_shared_uploader_deletion() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_restore_replay WITH (FORCE)")
         .execute(&admin)
         .await
@@ -1042,11 +1024,7 @@ async fn current_snapshot_replays_after_shared_uploader_deletion() {
 
 #[tokio::test]
 async fn fresh_schema_matches_replayable_chat_turn_contract() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_fresh_contract WITH (FORCE)")
         .execute(&admin)
         .await
@@ -2175,11 +2153,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
 
 #[tokio::test]
 async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_chat_revision_contract WITH (FORCE)")
         .execute(&admin)
         .await
@@ -2430,11 +2404,7 @@ async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
 
 #[tokio::test]
 async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_projection_contract WITH (FORCE)")
         .execute(&admin)
         .await
@@ -2665,11 +2635,7 @@ async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
 
 #[tokio::test]
 async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_legacy_contract WITH (FORCE)")
         .execute(&admin)
         .await
@@ -3829,11 +3795,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
 
 #[tokio::test]
 async fn world_source_progression_migration_replays_without_rewriting_origin_or_legacy_turns() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     let database = "novelworld_source_progression_migration";
     sqlx::query("CREATE DATABASE novelworld_source_progression_migration")
         .execute(&admin)
@@ -4349,11 +4311,7 @@ mod zero_cost_diagnostic {
 
     #[tokio::test]
     async fn zero_cost_reservations_work_on_fresh_and_upgraded_schemas_and_replay() {
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&db_url())
-            .await
-            .unwrap();
+        let admin = connect_test_pool(1).await;
         let zero_bound = "CHECK (((reservation_cost_micro_cny >= 0) \
                           AND (reservation_cost_micro_cny <= 4292608)))";
 
@@ -4821,11 +4779,7 @@ mod world_turn_completion {
 
     #[tokio::test]
     async fn completed_world_turns_require_object_transition_and_result() {
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&db_url())
-            .await
-            .unwrap();
+        let admin = connect_test_pool(1).await;
 
         // Fresh schema: init.sql only.
         let fresh = database(&admin, "novelworld_world_turn_fresh", FRESH_SCHEMA).await;
@@ -4848,11 +4802,7 @@ mod world_turn_completion {
 
     #[tokio::test]
     async fn malformed_completed_turns_abort_the_migration_unchanged() {
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&db_url())
-            .await
-            .unwrap();
+        let admin = connect_test_pool(1).await;
         let pool = pre_fix_database(&admin, "novelworld_world_turn_malformed").await;
         // The weak check stores these rows: SQL NULL makes it unknown.
         let malformed = [(None, Some(object())), (Some(object()), None), (None, None)];
@@ -5490,11 +5440,7 @@ mod required_choice_and_template_values {
 
     #[tokio::test]
     async fn choices_and_ready_templates_require_every_value() {
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&db_url())
-            .await
-            .unwrap();
+        let admin = connect_test_pool(1).await;
 
         // Fresh schema: init.sql only.
         let fresh = database(&admin, "novelworld_required_values_fresh", FRESH_SCHEMA).await;
@@ -5539,11 +5485,7 @@ mod required_choice_and_template_values {
     #[tokio::test]
     async fn malformed_choices_and_templates_abort_the_migration_unchanged() {
         const NAME: &str = "novelworld_required_values_malformed";
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&db_url())
-            .await
-            .unwrap();
+        let admin = connect_test_pool(1).await;
         let pool = pre_fix_database(&admin, NAME).await;
         let mut connection = pool.acquire().await.unwrap();
         insert_choice(&mut connection, &transition()).await.unwrap();

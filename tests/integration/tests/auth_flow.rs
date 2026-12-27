@@ -1,3 +1,6 @@
+mod common;
+
+use common::{connect_test_pool, db_url};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::str::FromStr;
 use std::sync::{
@@ -48,18 +51,9 @@ impl PrivacyCleanupPort for RecordingPrivacyCleanup {
     }
 }
 
-fn db_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://test:test@localhost:25432/novelworld_test".into())
-}
-
 #[tokio::test]
 async fn initial_admin_is_durable_and_single_winner() {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_setup_contract WITH (FORCE)")
         .execute(&admin)
         .await
@@ -156,11 +150,7 @@ async fn initial_admin_is_durable_and_single_winner() {
 
 #[tokio::test]
 async fn account_erasure_fails_closed_cascades_owned_data_and_resets_final_setup() {
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin_pool = connect_test_pool(1).await;
     sqlx::query("DROP DATABASE IF EXISTS novelworld_erasure_contract WITH (FORCE)")
         .execute(&admin_pool)
         .await
@@ -567,11 +557,7 @@ async fn account_erasure_fails_closed_cascades_owned_data_and_resets_final_setup
 
 #[tokio::test]
 async fn test_refresh_token_lifecycle() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
 
     let user_id = Uuid::new_v4();
     let token_str = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -616,11 +602,7 @@ async fn test_refresh_token_lifecycle() {
 
 #[tokio::test]
 async fn test_reading_progress_upsert() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
 
     let user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();
@@ -680,11 +662,7 @@ async fn test_reading_progress_upsert() {
 
 #[tokio::test]
 async fn test_world_state_jsonb() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
 
     let user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();
