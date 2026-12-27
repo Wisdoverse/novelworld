@@ -259,6 +259,10 @@ The ready books have one to three chapters.
 The in-memory adapters check the returned graph or error and the exact operation order.
 Database isolation and HTTP caching require separate evidence.
 
+Run `cargo test --locked -p novel-service --lib novel_lease_` to check lease renewal.
+The tests use Tokio's paused clock and scripted repositories for imports and
+D20 rule generation. They check cadence, claim arguments, lease loss, and stopping.
+
 Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon_chunk`.
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.

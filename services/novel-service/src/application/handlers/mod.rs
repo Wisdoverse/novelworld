@@ -12,7 +12,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tracing::{error, info, warn, Instrument};
 use uuid::Uuid;
 
@@ -1661,9 +1661,8 @@ const MAX_IMPORT_APPLICATION_DISPATCHES: usize = 640;
 const MAX_IMPORT_LLM_DISPATCHES: usize = MAX_IMPORT_APPLICATION_DISPATCHES - MAX_AVATARS_PER_NOVEL;
 // A dense 24 KiB scan can shrink below 2 KiB before a typed failure.
 const MAX_CHARACTER_SCAN_SPLIT_DEPTH: usize = 4;
-const IMPORT_LEASE_HEARTBEAT: Duration = Duration::from_secs(30);
+const LEASE_HEARTBEAT: Duration = Duration::from_secs(30);
 const IMPORT_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
-const GAME_RULE_LEASE_HEARTBEAT: Duration = Duration::from_secs(30);
 
 fn shared_avatar_admission() -> Arc<Semaphore> {
     static ADMISSION: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -1727,145 +1726,72 @@ impl ImportLlmDispatchBudget {
 #[error("Novel import lease was lost")]
 struct ImportLeaseLost;
 
-struct ImportLease {
-    stop: Option<oneshot::Sender<()>>,
+struct LeaseGuard {
     lost: watch::Receiver<bool>,
 }
 
-impl ImportLease {
-    fn start(repo: Arc<dyn NovelRepository>, novel_id: Uuid, attempt: i64) -> Self {
-        let (stop, mut stopped) = oneshot::channel();
+impl LeaseGuard {
+    fn start<F: Future<Output = ()> + Send + 'static>(
+        task: impl FnOnce(watch::Sender<bool>) -> F,
+    ) -> Self {
         let (lost, receiver) = watch::channel(false);
-        let current_span = tracing::Span::current();
-        tokio::spawn(
-            async move {
-                let mut heartbeat = tokio::time::interval(IMPORT_LEASE_HEARTBEAT);
-            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            heartbeat.tick().await;
-            loop {
-                tokio::select! {
-                    _ = &mut stopped => return,
-                    _ = heartbeat.tick() => {
-                        match repo.renew_import(novel_id, attempt).await {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                tracing::warn!(%novel_id, attempt, "novel import lease was fenced");
-                                let _ = lost.send(true);
-                                return;
-                            }
-                            Err(error) => {
-                                tracing::error!(%novel_id, attempt, error = ?error, "novel import lease renewal failed");
-                                let _ = lost.send(true);
-                                return;
-                            }
-                        }
+        tokio::spawn(task(lost).in_current_span());
+        Self { lost: receiver }
+    }
+
+    async fn heartbeat(lost: watch::Sender<bool>, renew: impl AsyncFn() -> bool) {
+        let mut heartbeat = tokio::time::interval(LEASE_HEARTBEAT);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+        // A renewal inside the tick handler runs to completion after the guard drops.
+        while tokio::select! {
+            _ = lost.closed() => return,
+            _ = heartbeat.tick() => renew().await,
+        } {}
+        let _ = lost.send(true);
+    }
+
+    fn import(repo: Arc<dyn NovelRepository>, novel_id: Uuid, attempt: i64) -> Self {
+        Self::start(|lost| {
+            Self::heartbeat(lost, async move || {
+                match repo.renew_import(novel_id, attempt).await {
+                    Ok(true) => return true,
+                    Ok(false) => {
+                        warn!(%novel_id, attempt, "novel import lease was fenced")
+                    }
+                    Err(error) => {
+                        error!(%novel_id, attempt, error = ?error, "novel import lease renewal failed")
                     }
                 }
-            }
-            }
-            .instrument(current_span),
-        );
-        Self {
-            stop: Some(stop),
-            lost: receiver,
-        }
+                false
+            })
+        })
     }
 
-    async fn run<T>(&mut self, operation: impl Future<Output = T>) -> Option<T> {
-        if *self.lost.borrow() {
-            return None;
-        }
-        tokio::select! {
-            biased;
-            result = operation => Some(result),
-            _ = self.wait_until_lost() => None,
-        }
-    }
-
-    async fn wait_until_lost(&mut self) {
-        while !*self.lost.borrow() && self.lost.changed().await.is_ok() {}
-    }
-
-    fn stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-    }
-}
-
-impl Drop for ImportLease {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-struct GameRuleLease {
-    stop: Option<oneshot::Sender<()>>,
-    lost: watch::Receiver<bool>,
-}
-
-impl GameRuleLease {
-    fn start(
+    fn game_rules(
         repo: Arc<dyn CanonStoryModelRepository>,
         novel_id: Uuid,
-        canon_model_version: i32,
+        model_version: i32,
         prompt_version: String,
         attempt: i64,
     ) -> Self {
-        let (stop, mut stopped) = oneshot::channel();
-        let (lost, receiver) = watch::channel(false);
-        let current_span = tracing::Span::current();
-        tokio::spawn(
-            async move {
-                let mut heartbeat = tokio::time::interval(GAME_RULE_LEASE_HEARTBEAT);
-                heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                heartbeat.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = &mut stopped => return,
-                        _ = heartbeat.tick() => {
-                            match repo
-                                .renew_game_rule_generation(
-                                    novel_id,
-                                    canon_model_version,
-                                    &prompt_version,
-                                    attempt,
-                                )
-                                .await
-                            {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    tracing::warn!(
-                                        %novel_id,
-                                        canon_model_version,
-                                        attempt,
-                                        "game rule generation lease was fenced"
-                                    );
-                                    let _ = lost.send(true);
-                                    return;
-                                }
-                                Err(error) => {
-                                    tracing::error!(
-                                        %novel_id,
-                                        canon_model_version,
-                                        attempt,
-                                        error = ?error,
-                                        "game rule generation lease renewal failed"
-                                    );
-                                    let _ = lost.send(true);
-                                    return;
-                                }
-                            }
-                        }
+        Self::start(|lost| {
+            Self::heartbeat(lost, async move || {
+                match repo
+                    .renew_game_rule_generation(novel_id, model_version, &prompt_version, attempt)
+                    .await
+                {
+                    Ok(true) => return true,
+                    Ok(false) => {
+                        warn!(%novel_id, canon_model_version = model_version, attempt, "game rule generation lease was fenced")
+                    }
+                    Err(error) => {
+                        error!(%novel_id, canon_model_version = model_version, attempt, error = ?error, "game rule generation lease renewal failed")
                     }
                 }
-            }
-            .instrument(current_span),
-        );
-        Self {
-            stop: Some(stop),
-            lost: receiver,
-        }
+                false
+            })
+        })
     }
 
     async fn run<T>(&mut self, operation: impl Future<Output = T>) -> Option<T> {
@@ -1881,18 +1807,6 @@ impl GameRuleLease {
 
     async fn wait_until_lost(&mut self) {
         while !*self.lost.borrow() && self.lost.changed().await.is_ok() {}
-    }
-
-    fn stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-    }
-}
-
-impl Drop for GameRuleLease {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -2181,7 +2095,7 @@ impl NovelCommandHandler {
         } else {
             game_rule_generator::source_chapters(model)
         };
-        let mut lease = GameRuleLease::start(
+        let mut lease = LeaseGuard::game_rules(
             self.canon_repo.clone(),
             novel.id,
             model.model_version,
@@ -2218,7 +2132,7 @@ impl NovelCommandHandler {
             .await
             .ok_or_else(|| anyhow::anyhow!("game rule generation lease was lost"))??;
         anyhow::ensure!(completed, "game rule generation completion was fenced");
-        lease.stop();
+        drop(lease);
         Ok(template)
     }
 
@@ -2431,7 +2345,7 @@ impl NovelCommandHandler {
     }
 
     async fn run_claimed_import(&self, claim: ImportClaim, admission: ImportAdmission) {
-        let mut lease = ImportLease::start(self.novel_repo.clone(), claim.novel_id, claim.attempt);
+        let mut lease = LeaseGuard::import(self.novel_repo.clone(), claim.novel_id, claim.attempt);
         match lease.run(self.process_import(&claim)).await {
             None => tracing::warn!(
                 novel_id = %claim.novel_id,
@@ -2446,7 +2360,7 @@ impl NovelCommandHandler {
                 );
             }
             Some(Err(error)) => {
-                lease.stop();
+                drop(lease);
                 let (code, public_error) =
                     import_failure_guidance_for_attempt(&error, claim.attempt);
                 error!(
@@ -2469,7 +2383,7 @@ impl NovelCommandHandler {
                 }
             }
             Some(Ok(characters)) => {
-                lease.stop();
+                drop(lease);
                 // Core import completion is durable. Cosmetic work no longer
                 // holds import admission, but it has its own service-wide cap.
                 drop(admission);
@@ -4846,19 +4760,28 @@ mod reading_progress_handler_tests {
     use std::collections::{BTreeMap, VecDeque};
 
     #[derive(Clone, Default)]
-    struct CallLog(Arc<Mutex<Vec<String>>>);
+    struct CallLog {
+        entries: Arc<Mutex<Vec<String>>>,
+        renewals: Arc<Mutex<VecDeque<Result<bool>>>>,
+    }
 
     impl CallLog {
         fn push(&self, call: impl Into<String>) {
-            self.0.lock().unwrap().push(call.into());
+            self.entries.lock().unwrap().push(call.into());
         }
 
         fn clear(&self) {
-            self.0.lock().unwrap().clear();
+            self.entries.lock().unwrap().clear();
+        }
+
+        fn renew(&self, call: String) -> Result<bool> {
+            self.push(call);
+            let mut renewals = self.renewals.lock().unwrap();
+            renewals.pop_front().expect("scripted renewal")
         }
 
         fn assert_eq(&self, expected: &[&str]) {
-            let calls = self.0.lock().unwrap();
+            let calls = self.entries.lock().unwrap();
             assert_eq!(
                 calls.iter().map(String::as_str).collect::<Vec<_>>(),
                 expected
@@ -4914,8 +4837,8 @@ mod reading_progress_handler_tests {
             }])
         }
 
-        async fn renew_import(&self, _novel_id: Uuid, _attempt: i64) -> Result<bool> {
-            unreachable!("unused test repository method")
+        async fn renew_import(&self, novel_id: Uuid, attempt: i64) -> Result<bool> {
+            self.calls.renew(format!("{novel_id}:{attempt}"))
         }
 
         async fn replace_import_chapters(
@@ -5218,12 +5141,13 @@ mod reading_progress_handler_tests {
         }
         async fn renew_game_rule_generation(
             &self,
-            _: Uuid,
-            _: i32,
-            _: &str,
-            _: i64,
+            novel_id: Uuid,
+            model: i32,
+            prompt: &str,
+            attempt: i64,
         ) -> Result<bool> {
-            unreachable!("unused test repository method")
+            self.calls
+                .renew(format!("{novel_id}:{model}:{prompt}:{attempt}"))
         }
         async fn complete_game_rule_generation(
             &self,
@@ -6443,7 +6367,7 @@ mod reading_progress_handler_tests {
 
         fn count(calls: &CallLog, call: &str) -> usize {
             calls
-                .0
+                .entries
                 .lock()
                 .unwrap()
                 .iter()
@@ -6615,6 +6539,81 @@ mod reading_progress_handler_tests {
 
             assert!(error.downcast_ref::<ImportCapacityUnavailable>().is_some());
             calls.assert_eq(&["novel", "chapters"]);
+        }
+
+        fn lease_pair(
+            replies: [impl IntoIterator<Item = Result<bool>>; 2],
+        ) -> (LeaseGuard, LeaseGuard, [CallLog; 2], Uuid) {
+            let novel = pending_novel();
+            let id = novel.id;
+            let [(imports, import_calls), (rules, rule_calls)] = replies.map(|renewals| {
+                let (handler, calls) = command_handler(novel.clone(), Vec::new());
+                calls.renewals.lock().unwrap().extend(renewals);
+                (handler, calls)
+            });
+            let repo = rules.canon_repo.clone();
+            (
+                LeaseGuard::import(imports.novel_repo.clone(), id, 7),
+                LeaseGuard::game_rules(repo, id, 3, BASIC_GAME_RULE_PROMPT_VERSION.into(), 9),
+                [import_calls, rule_calls],
+                id,
+            )
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn novel_lease_cadence_arguments_and_drop() {
+            let replies = || std::iter::repeat_with(|| Ok(true)).take(5);
+            let (import, rules, calls, id) = lease_pair([replies(), replies()]);
+            let arguments = [format!("{id}:7"), format!("{id}:3:novel-game-rules-v2:9")];
+            let assert_calls = |renewals| {
+                for (calls, arguments) in calls.iter().zip(&arguments) {
+                    calls.assert_eq(&vec![arguments.as_str(); renewals]);
+                }
+            };
+            for (millis, renewals) in [(29_999, 0), (2, 1), (29_998, 1), (2, 2)] {
+                tokio::time::sleep(Duration::from_millis(millis)).await;
+                assert_calls(renewals);
+            }
+            tokio::time::advance(Duration::from_secs(91)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_calls(3);
+            drop((import, rules));
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_calls(3);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn novel_lease_denial_and_error_interrupt_and_fence() {
+            use std::{cell::Cell, future::poll_fn, pin::pin, task::Poll};
+
+            for (denied, ready) in [(false, None), (true, None), (false, Some(()))] {
+                let rejected = || Err(anyhow::anyhow!("renewal failed"));
+                let (import_reply, rule_reply) = if denied {
+                    (Ok(false), rejected())
+                } else {
+                    (rejected(), Ok(false))
+                };
+                let (mut import, mut rules, _, _) = lease_pair([[import_reply], [rule_reply]]);
+                let released = Cell::new(None);
+                let operation = || poll_fn(|_| released.get().map_or(Poll::Pending, Poll::Ready));
+                {
+                    let work =
+                        futures::future::join(import.run(operation()), rules.run(operation()));
+                    let mut work = pin!(work);
+                    assert!(futures::poll!(work.as_mut()).is_pending());
+                    tokio::time::sleep(Duration::from_secs(31)).await;
+                    released.set(ready);
+                    let results = tokio::time::timeout(Duration::from_secs(1), work)
+                        .await
+                        .unwrap();
+                    assert_eq!(results, (ready, ready), "lease result priority");
+                }
+                let started = Cell::new(false);
+                let start = || async { started.replace(true) };
+                let results = futures::future::join(import.run(start()), rules.run(start())).await;
+                assert_eq!(results, (None, None), "known lease loss");
+                assert!(!started.get(), "work started after known lease loss");
+            }
         }
 
         #[tokio::test(start_paused = true)]
