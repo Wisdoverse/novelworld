@@ -265,6 +265,12 @@ Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
 to check the SSE decoder and provider parsers at every byte split. This
 synthetic test checks cumulative token accounting and failure handling offline.
 
+Run `cargo test --locked -p narrative-service open_world_view_recovers_a_context_valid_active_turn_only`
+to check recovery visibility before and after source admission. The fixture varies the claimed
+turn number, source chapter, and action. The test checks the exact recovery fields and omission
+of incompatible claims. It uses in-memory repositories and does not check PostgreSQL snapshot
+consistency.
+
 The backend architecture gate is static source evidence. It does not prove
 database grants, complete timeout/drain behavior, recovery drills, alerting,
 capacity, multi-replica safety, horizontal scaling, or public deployment.
