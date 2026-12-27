@@ -260,6 +260,15 @@ Run the Agent memory manager tests to check reader prompt selection and memory p
 cargo test --locked -p agent-service --lib domain::services::memory_manager::tests::
 ```
 
+Run the Agent chat lease tests for the heartbeat schedule and the blocked commit
+fence. They use Tokio's paused clock with the 30-second heartbeat interval and
+scripted chat and repository responses.
+
+```bash
+cargo test --locked -p agent-service --lib nonstreaming_completion_keeps_its_lease_alive
+cargo test --locked -p agent-service --lib lease_loss_aborts_a_blocked_commit
+```
+
 For monitoring configuration or notification changes, run:
 
 ```bash
@@ -324,6 +333,14 @@ PostgreSQL database below.
 cargo test --locked -p novel-service --lib adapter_preserves_source_objects_and_replay_boundaries
 cargo test --locked -p integration-tests --test repository_contracts source_stage_retry_stores_distinct_recovery_guidance
 ```
+
+Run `cargo test --locked -p integration-tests --test legacy_migration -- --test-threads=1`
+against disposable PostgreSQL with `psql` installed. The stored turn, choice,
+and template cases test INSERT and UPDATE against fresh and upgraded schemas,
+with one sample per JSON kind (null, boolean, number, string, array, object).
+SQL NULL and absent choice keys are separate cases from JSON null. This finite
+domain establishes the tested stored shapes. Arbitrary JSON semantics and
+concurrent migration safety need separate evidence.
 
 To run the Diagnostic budget properties, start and migrate the disposable
 PostgreSQL database shown in the integration test instructions below. Run the three test groups.
@@ -547,6 +564,11 @@ pnpm build
 It does not prove that a feature has the correct semantic owner, that runtime
 loading succeeds, or that user-visible behavior is correct; type, unit, build,
 and applicable browser gates remain required.
+
+Run `pnpm test PlayerEntryForm` to check the original-player form with
+`requestSubmit()`. The component tests inspect the exact callback payload and
+verify that blocked forms make no callback. The template and submit mutations
+are mocked. Browser checks cover the player entry flow against scripted routes.
 
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
 changes. Run the PostgreSQL/Redis integration suite when changing persistence,
