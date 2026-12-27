@@ -334,6 +334,14 @@ cargo test --locked -p novel-service --lib adapter_preserves_source_objects_and_
 cargo test --locked -p integration-tests --test repository_contracts source_stage_retry_stores_distinct_recovery_guidance
 ```
 
+Run `cargo test --locked -p integration-tests --test legacy_migration -- --test-threads=1`
+against disposable PostgreSQL with `psql` installed. The stored turn, choice,
+and template cases test INSERT and UPDATE against fresh and upgraded schemas,
+with one sample per JSON kind (null, boolean, number, string, array, object).
+SQL NULL and absent choice keys are separate cases from JSON null. This finite
+domain establishes the tested stored shapes. Arbitrary JSON semantics and
+concurrent migration safety need separate evidence.
+
 To run the Diagnostic budget properties, start and migrate the disposable
 PostgreSQL database shown in the integration test instructions below. Run the three test groups.
 
