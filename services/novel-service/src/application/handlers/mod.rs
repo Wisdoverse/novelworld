@@ -5632,90 +5632,119 @@ mod reading_progress_handler_tests {
     }
 
     #[tokio::test]
-    async fn relationships_require_exact_full_progress_and_recheck_after_io() {
-        let novel_id = Uuid::new_v4();
-        let from = persona_character(novel_id);
-        let mut to = Character::new(novel_id, "顾远".into(), CharacterRole::Supporting);
-        to.first_appearance_chapter = Some(2);
-        let relationship = CharacterRelationshipRecord {
-            id: Uuid::new_v4(),
-            novel_id,
-            from_character_id: from.id,
-            to_character_id: to.id,
-            relationship_type: "同盟".into(),
-            description: Some("第二章才建立的关系。".into()),
-            strength: 80,
-        };
-        let full_user = Uuid::new_v4();
-        let partial_user = Uuid::new_v4();
-        let rewinding_user = Uuid::new_v4();
-        let full = progress(full_user, novel_id, 2, None);
-        let partial = progress(partial_user, novel_id, 1, None);
-        let before_rewind = progress(rewinding_user, novel_id, 2, None);
-        let after_rewind = progress(rewinding_user, novel_id, 1, None);
-        let (handler, calls, character_repo, _, _) = handler(
-            ready_novel(novel_id, 2),
-            &[full_user, partial_user, rewinding_user],
-            vec![from, to],
-            vec![
-                Chapter::new(novel_id, 1, None, "第一章。".into()),
-                Chapter::new(novel_id, 2, None, "第二章。".into()),
-            ],
-            vec![full, partial, before_rewind, after_rewind],
-        );
-        character_repo
-            .relationships
-            .lock()
-            .unwrap()
-            .push(relationship.clone());
+    async fn legacy_relationship_progress_matrix() {
+        let one = &[(1, true)][..];
+        let two = &[(1, false), (2, true)][..];
+        let three = &[(1, false), (2, false), (3, true)][..];
+        let readers = [Uuid::new_v4(), Uuid::new_v4()];
+        let mut cases = 0;
+        for (status, ready, checkpoints) in [
+            (NovelStatus::Pending, false, &[][..]),
+            (NovelStatus::Pending, false, two),
+            (NovelStatus::Parsing, false, two),
+            (NovelStatus::Error, false, two),
+            (NovelStatus::Ready, true, one),
+            (NovelStatus::Ready, true, two),
+            (NovelStatus::Ready, true, three),
+        ] {
+            let novel_id = Uuid::new_v4();
+            let total = checkpoints.len() as i32;
+            let mut novel = Novel::create(Uuid::new_v4(), "故事".into(), None);
+            novel.id = novel_id;
+            novel.status = status;
+            novel.total_chapters = total;
+            let from = persona_character(novel_id);
+            let mut to = Character::new(novel_id, "顾远".into(), CharacterRole::Supporting);
+            to.first_appearance_chapter = Some(total);
+            let (kind, description) = match (ready, total) {
+                (false, _) => ("秘密", "不可见"),
+                (true, 2) => ("同盟", "第二章才建立的关系。"),
+                (true, _) => ("同盟", "最后一章才建立的关系。"),
+            };
+            let relationship = CharacterRelationshipRecord {
+                id: Uuid::new_v4(),
+                novel_id,
+                from_character_id: from.id,
+                to_character_id: to.id,
+                relationship_type: kind.into(),
+                description: Some(description.into()),
+                strength: 80,
+            };
+            let chapters = checkpoints
+                .iter()
+                .zip(["第一章。", "第二章。", "第三章。"])
+                .map(|(&(chapter, _), body)| Chapter::new(novel_id, chapter, None, body.into()))
+                .collect();
+            let (handler, calls, character_repo, progress_repo, _) =
+                handler(novel, &readers, vec![from, to], chapters, vec![]);
+            *character_repo.relationships.lock().unwrap() = vec![relationship.clone()];
+            if checkpoints.is_empty() {
+                let result = handler
+                    .list_available_relationships(readers[0], novel_id)
+                    .await;
+                calls.assert_eq(&["novel"]);
+                assert!(result.unwrap().is_empty());
+                cases += 1;
+                continue;
+            }
 
-        assert!(handler
-            .list_available_relationships(partial_user, novel_id)
-            .await
-            .unwrap()
-            .is_empty());
-        calls.assert_eq(&["novel", "progress:1", "chapter:1"]);
-
-        calls.clear();
-        let full_relationships = handler
-            .list_available_relationships(full_user, novel_id)
-            .await
-            .unwrap();
-        assert_eq!(full_relationships.len(), 1);
-        assert_eq!(full_relationships[0].id, relationship.id);
-        assert_eq!(full_relationships[0].description, relationship.description);
-        calls.assert_eq(&[
-            "novel",
-            "progress:2",
-            "chapter:2",
-            "relationships",
-            "progress:2",
-        ]);
-
-        calls.clear();
-        assert!(matches!(
-            handler
-                .list_available_relationships(rewinding_user, novel_id)
-                .await,
-            Err(ReadingProgressError::Internal(_))
-        ));
-        calls.assert_eq(&[
-            "novel",
-            "progress:2",
-            "chapter:2",
-            "relationships",
-            "progress:1",
-        ]);
-
-        *character_repo.relationship_error.lock().unwrap() = true;
-        calls.clear();
-        assert!(matches!(
-            handler
-                .list_available_relationships(full_user, novel_id)
-                .await,
-            Err(ReadingProgressError::Internal(_))
-        ));
-        calls.assert_eq(&["novel", "progress:2", "chapter:2", "relationships"]);
+            for &(initial, at_end) in checkpoints {
+                let initial_read = format!("progress:{initial}");
+                let chapter_read = format!("chapter:{initial}");
+                let other_chapter = if at_end { 1 } else { total };
+                for &(final_chapter, still_complete) in checkpoints {
+                    let final_read = format!("progress:{final_chapter}");
+                    for graph_fails in [false, true] {
+                        *character_repo.relationship_error.lock().unwrap() = graph_fails;
+                        let full_order = [
+                            "novel",
+                            &initial_read,
+                            &chapter_read,
+                            "relationships",
+                            &final_read,
+                        ];
+                        let (call_count, expected_len) =
+                            match (ready, at_end, graph_fails, still_complete) {
+                                (false, ..) => (1, Some(0)),
+                                (true, false, ..) => (3, Some(0)),
+                                (true, true, true, _) => (4, None),
+                                (true, true, false, false) => (5, None),
+                                (true, true, false, true) => (5, Some(1)),
+                            };
+                        for (reader, other) in [(readers[0], readers[1]), (readers[1], readers[0])]
+                        {
+                            progress_repo.set_script(
+                                other,
+                                vec![progress(other, novel_id, other_chapter, None)],
+                            );
+                            let mut last = progress(reader, novel_id, initial, None);
+                            let first = last.clone();
+                            last.current_chapter = final_chapter;
+                            progress_repo.set_script(reader, vec![first, last]);
+                            calls.clear();
+                            let result =
+                                handler.list_available_relationships(reader, novel_id).await;
+                            calls.assert_eq(&full_order[..call_count]);
+                            match (result, expected_len) {
+                                (Ok(records), Some(len)) => {
+                                    assert_eq!(records.len(), len);
+                                    if let [record] = records.as_slice() {
+                                        assert_eq!(record.id, relationship.id);
+                                        assert_eq!(record.description, relationship.description);
+                                    }
+                                }
+                                (Err(ReadingProgressError::Internal(_)), None) => {}
+                                (actual, expected) => {
+                                    panic!("expected graph size {expected:?}, got {actual:?}")
+                                }
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 105);
     }
 
     #[tokio::test]
@@ -5953,36 +5982,6 @@ mod reading_progress_handler_tests {
             Err(ReadingProgressError::NotFound)
         ));
         calls.assert_eq(&["novel", "progress:2", "chapter:2", "canon:1"]);
-    }
-
-    #[tokio::test]
-    async fn non_ready_novel_never_reads_or_exposes_relationships() {
-        let novel_id = Uuid::new_v4();
-        let user_id = Uuid::new_v4();
-        let mut novel = Novel::create(Uuid::new_v4(), "故事".into(), None);
-        novel.id = novel_id;
-        let (handler, calls, character_repo, _, _) =
-            handler(novel, &[user_id], Vec::new(), Vec::new(), Vec::new());
-        character_repo
-            .relationships
-            .lock()
-            .unwrap()
-            .push(CharacterRelationshipRecord {
-                id: Uuid::new_v4(),
-                novel_id,
-                from_character_id: Uuid::new_v4(),
-                to_character_id: Uuid::new_v4(),
-                relationship_type: "秘密".into(),
-                description: Some("不可见".into()),
-                strength: 100,
-            });
-
-        assert!(handler
-            .list_available_relationships(user_id, novel_id)
-            .await
-            .unwrap()
-            .is_empty());
-        calls.assert_eq(&["novel"]);
     }
 
     #[tokio::test]

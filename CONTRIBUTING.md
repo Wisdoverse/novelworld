@@ -238,6 +238,13 @@ cargo test --workspace --exclude integration-tests
 cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -D warnings
 ```
 
+Run `cargo test --locked -p novel-service --lib legacy_relationship_progress_matrix`
+to check the legacy relationship handler. The 105 cases cover two readers, every
+non-ready status, a pending book with no chapters, and graph read errors.
+The ready books have one to three chapters.
+The in-memory adapters check the returned graph or error and the exact operation order.
+Database isolation and HTTP caching require separate evidence.
+
 Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon_chunk`.
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
