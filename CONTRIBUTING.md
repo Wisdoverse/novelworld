@@ -355,8 +355,13 @@ The owner test counts one attempt per receipt. It adds the full quote for
 each open receipt and actual usage for each settled receipt. It checks these
 totals after each operation in a bounded set of histories. The migration
 test inserts every compiled quote into fresh and upgraded receipt tables.
-The transport tests count requests at local HTTP endpoints. Chat and embedding
+The transport tests record requests at local HTTP endpoints. Chat and embedding
 require a JSON object for the grant, its binding and its reservation amount.
+The synchronous chat test checks grant, dispatch, and settlement order with
+the default allowance and explicit allowances from one to five. It checks
+that each settlement uses the grant for the completed request. Scripted HTTP
+429 and 503 responses test the shared retry limit before and after JSON
+fallback. These finite loopback histories provide evidence for client behavior.
 
 Changes to diagnostic LLM dispatch, its owner ledger, or lifecycle fixture also
 run the offline budget boundary gate on Linux with Docker and OpenSSL:
