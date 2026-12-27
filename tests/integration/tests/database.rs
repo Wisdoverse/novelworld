@@ -1,3 +1,6 @@
+mod common;
+
+use common::{connect_test_pool, db_url};
 use novel_service::{
     domain::{
         entities::{chapter::Chapter, novel::Novel},
@@ -9,11 +12,6 @@ use novel_service::{
 };
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
-
-fn db_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://test:test@localhost:25432/novelworld_test".into())
-}
 
 #[tokio::test]
 async fn test_pg_connection() {
@@ -33,11 +31,7 @@ async fn test_pg_connection() {
 
 #[tokio::test]
 async fn test_extensions_installed() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
 
     let exts: Vec<(String,)> = sqlx::query_as(
         "SELECT extname::text FROM pg_extension WHERE extname IN ('uuid-ossp', 'pg_trgm', 'vector')"
@@ -54,11 +48,7 @@ async fn test_extensions_installed() {
 
 #[tokio::test]
 async fn test_tables_exist() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
 
     let expected_tables = [
         "users",
@@ -96,11 +86,7 @@ async fn test_tables_exist() {
 
 #[tokio::test]
 async fn chapter_lore_search_never_crosses_the_chapter_boundary() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
     let user_id = Uuid::new_v4();
 
     sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')")
@@ -163,11 +149,7 @@ async fn chapter_lore_search_never_crosses_the_chapter_boundary() {
 
 #[tokio::test]
 async fn test_user_crud() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
 
     let user_id = Uuid::new_v4();
     let email = format!("test_{}@example.com", user_id);
@@ -209,11 +191,7 @@ async fn test_user_crud() {
 
 #[tokio::test]
 async fn test_novel_with_chapters_cascade_delete() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
 
     let user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();
@@ -282,11 +260,7 @@ async fn test_novel_with_chapters_cascade_delete() {
 
 #[tokio::test]
 async fn test_character_memory_with_pgvector() {
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(2).await;
 
     let user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();

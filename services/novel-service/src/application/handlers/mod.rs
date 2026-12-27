@@ -1448,108 +1448,171 @@ mod import_failure_guidance_tests {
     use super::*;
 
     #[test]
-    fn reports_only_typed_failure_steps_and_never_publishes_internal_details() {
-        let unknown = anyhow::anyhow!("private provider or database detail");
-        let (code, message) = import_failure_guidance(&unknown);
-        assert_eq!(code, "processing_failed");
-        assert!(!message.contains("private"));
+    fn typed_failures_publish_safe_reader_guidance_across_attempts() {
+        const PRIVATE: &str = "private provider detail";
+        const EXHAUSTED: &str = "Import provider budget exhausted; re-upload the source";
+        const VALIDATION_RETRY: &str =
+            "AI story model response could not be validated; retry the import";
+        const VALIDATION_EXHAUSTED: &str =
+            "AI story model response could not be validated; re-upload the source";
 
-        let source: anyhow::Error = ImportSourceInvalid(anyhow::anyhow!("private source")).into();
-        assert_eq!(import_failure_guidance(&source).0, "source_invalid");
-
-        let canon: anyhow::Error = ImportAnalysisFailed::StoryModel(
-            CanonValidationFailed(anyhow::anyhow!("private model output")).into(),
-        )
-        .into();
-        let (code, message) = import_failure_guidance(&canon);
-        assert_eq!(code, "canon_validation_failed");
-        assert_eq!(
-            crate::domain::entities::novel::public_parse_error(Some(message)),
-            Some(message)
-        );
-
-        let budget: anyhow::Error = ImportAnalysisFailed::StoryModel(
-            CanonProviderFailed(ImportBudgetExceeded.into()).into(),
-        )
-        .into();
-        assert_eq!(
-            import_failure_guidance(&budget).0,
-            "processing_budget_exceeded"
-        );
-
-        let truncated: anyhow::Error = ImportAnalysisFailed::Character(
-            LlmOutputTruncated(anyhow::anyhow!("private model response")).into(),
-        )
-        .into();
-        let (code, message) = import_failure_guidance(&truncated);
-        assert_eq!(code, "model_output_truncated");
-        assert_eq!(
-            crate::domain::entities::novel::public_parse_error(Some(message)),
-            Some(message)
-        );
-    }
-
-    #[test]
-    fn exhausted_claim_keeps_canon_cause_and_gives_a_possible_action() {
-        let canon: anyhow::Error =
-            CanonValidationFailed(anyhow::anyhow!("private model output")).into();
-        let (code, message) = import_failure_guidance_for_attempt(&canon, MAX_IMPORT_ATTEMPTS);
-        assert_eq!(code, "canon_validation_failed");
-        assert_eq!(
-            message,
-            "AI story model response could not be validated; re-upload the source"
-        );
-        assert_eq!(
-            crate::domain::entities::novel::public_parse_error(Some(message)),
-            Some(message)
-        );
-        assert_eq!(
-            import_failure_guidance_for_attempt(&canon, MAX_IMPORT_ATTEMPTS - 1).1,
-            "AI story model response could not be validated; retry the import"
-        );
-
-        let unknown = anyhow::anyhow!("private provider response");
-        assert_eq!(
-            import_failure_guidance_for_attempt(&unknown, MAX_IMPORT_ATTEMPTS).1,
-            IMPORT_BUDGET_EXHAUSTED_MESSAGE
-        );
-    }
-
-    #[test]
-    fn provider_rejection_keeps_safe_status_guidance_through_import_error_chain() {
-        for (kind, expected_code) in [
+        let cases = [
             (
-                LlmProviderFailureKind::RequestRejected,
-                "provider_request_rejected",
+                anyhow::Error::from(ImportSourceMissing),
+                "source_missing",
+                "The retained source file is missing; re-upload the source",
+                None,
             ),
             (
-                LlmProviderFailureKind::BalanceUnavailable,
-                "provider_balance_unavailable",
+                SourceFileStorageUnavailable(anyhow::anyhow!(PRIVATE)).into(),
+                "source_storage_unavailable",
+                "Source storage is unavailable; retry the import",
+                Some(EXHAUSTED),
             ),
-        ] {
-            let error: anyhow::Error = ImportAnalysisFailed::Character(
-                LlmProviderFailure {
-                    kind,
-                    source: anyhow::anyhow!("private provider response and credential"),
-                }
+            (
+                ImportChaptersUnusable.into(),
+                "source_unavailable",
+                "No parsed chapters are available; re-upload the source",
+                None,
+            ),
+            (
+                ImportSourceInvalid(anyhow::anyhow!(PRIVATE)).into(),
+                "source_invalid",
+                "The retained source file cannot be parsed; re-upload the source",
+                None,
+            ),
+            (
+                ImportAnalysisFailed::StoryModel(
+                    CanonProviderFailed(ImportBudgetExceeded.into()).into(),
+                )
                 .into(),
-            )
-            .into();
-            let (code, message) = import_failure_guidance(&error);
-            assert_eq!(code, expected_code);
-            assert_eq!(
-                crate::domain::entities::novel::public_parse_error(Some(message)),
-                Some(message)
-            );
-            assert!(!message.contains("private"));
-            let (terminal_code, terminal_message) =
-                import_failure_guidance_for_attempt(&error, MAX_IMPORT_ATTEMPTS);
-            assert_eq!(terminal_code, expected_code);
-            assert!(terminal_message.contains("re-upload the source"));
-            assert_eq!(
-                crate::domain::entities::novel::public_parse_error(Some(terminal_message)),
-                Some(terminal_message)
-            );
+                "processing_budget_exceeded",
+                "Import exceeded the processing budget; re-upload a shorter source",
+                None,
+            ),
+            (
+                ImportAnalysisFailed::Character(
+                    LlmOutputTruncated(anyhow::anyhow!(PRIVATE)).into(),
+                )
+                .into(),
+                "model_output_truncated",
+                "AI response reached its output limit; import a shorter source",
+                None,
+            ),
+            (
+                ImportAnalysisFailed::Character(
+                    LlmProviderFailure {
+                        kind: LlmProviderFailureKind::BalanceUnavailable,
+                        source: anyhow::anyhow!(PRIVATE),
+                    }
+                    .into(),
+                )
+                .into(),
+                "provider_balance_unavailable",
+                "AI provider balance is unavailable; contact the site administrator before retrying",
+                Some("AI provider balance is unavailable; contact the site administrator, then re-upload the source"),
+            ),
+            (
+                ImportAnalysisFailed::Character(
+                    LlmProviderFailure {
+                        kind: LlmProviderFailureKind::RequestRejected,
+                        source: anyhow::anyhow!(PRIVATE),
+                    }
+                    .into(),
+                )
+                .into(),
+                "provider_request_rejected",
+                "AI provider rejected the request; contact the site administrator before retrying",
+                Some("AI provider rejected the request; contact the site administrator, then re-upload the source"),
+            ),
+            (
+                ImportAnalysisFailed::StoryModel(CanonProviderFailed(anyhow::anyhow!(PRIVATE)).into())
+                    .into(),
+                "canon_provider_failed",
+                "AI request for story model analysis failed; retry the import",
+                Some(EXHAUSTED),
+            ),
+            (
+                CanonValidationFailed(anyhow::anyhow!(PRIVATE)).into(),
+                "canon_validation_failed",
+                VALIDATION_RETRY,
+                Some(VALIDATION_EXHAUSTED),
+            ),
+            (
+                ImportAnalysisFailed::StoryModel(
+                    CanonValidationFailed(anyhow::anyhow!(PRIVATE)).into(),
+                )
+                .into(),
+                "canon_validation_failed",
+                VALIDATION_RETRY,
+                Some(VALIDATION_EXHAUSTED),
+            ),
+            (
+                ImportAnalysisFailed::StoryModel(
+                    CanonCheckpointFailed(anyhow::anyhow!(PRIVATE)).into(),
+                )
+                .into(),
+                "canon_checkpoint_failed",
+                "Story model checkpoint could not be saved; retry the import",
+                Some(EXHAUSTED),
+            ),
+            (
+                ImportAnalysisFailed::ChapterBoundary(anyhow::anyhow!(PRIVATE)).into(),
+                "chapter_analysis_failed",
+                "Chapter boundary analysis did not finish; retry the import",
+                Some(EXHAUSTED),
+            ),
+            (
+                ImportAnalysisFailed::Character(anyhow::anyhow!(PRIVATE)).into(),
+                "character_analysis_failed",
+                "Character analysis did not finish; retry the import",
+                Some(EXHAUSTED),
+            ),
+            (
+                ImportAnalysisFailed::StoryModel(anyhow::anyhow!(PRIVATE)).into(),
+                "canon_analysis_failed",
+                "Story model analysis did not finish; retry the import",
+                Some(EXHAUSTED),
+            ),
+            (
+                anyhow::anyhow!(PRIVATE),
+                "processing_failed",
+                "Import processing failed; retry the import",
+                Some(EXHAUSTED),
+            ),
+        ];
+
+        for (error, code, initial, exhausted) in cases {
+            let exhausted = exhausted.unwrap_or(initial);
+            let mut error = error;
+            for context in [None, Some("private import context")] {
+                if let Some(context) = context {
+                    error = error.context(context);
+                }
+                // Provider policy allows three attempts, including the first claim.
+                for (attempt, expected) in
+                    [(1, initial), (2, initial), (3, exhausted), (4, exhausted)]
+                {
+                    let actual = import_failure_guidance_for_attempt(&error, attempt);
+                    assert_eq!(
+                        actual,
+                        (code, expected),
+                        "attempt {attempt}, context {context:?}"
+                    );
+                    let mut novel = Novel::create(Uuid::nil(), "Source".into(), None);
+                    novel.mark_error(actual.1.into());
+                    let value = serde_json::to_value(novel).unwrap();
+                    assert_eq!(value["parse_error"], expected, "{code}, attempt {attempt}");
+                    assert!(
+                        !value.to_string().contains(PRIVATE),
+                        "{code}, attempt {attempt}"
+                    );
+                    assert!(
+                        !value.to_string().contains("private import context"),
+                        "{code}, attempt {attempt}"
+                    );
+                }
+            }
         }
     }
 }
