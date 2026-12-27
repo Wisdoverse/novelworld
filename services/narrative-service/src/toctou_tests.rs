@@ -1236,17 +1236,6 @@ impl ToctouFixture {
             .expect("provider was not called");
     }
 
-    fn request_branch(
-        self: &Arc<Self>,
-    ) -> tokio::task::JoinHandle<crate::application::handlers::NarrativeResult<Option<NarrativeNode>>>
-    {
-        let handler = self.handler();
-        let user_id = self.user_id;
-        let novel_id = self.novel_id;
-        let chapter = self.source_chapter;
-        tokio::spawn(async move { handler.get_branch_node(novel_id, chapter, user_id).await })
-    }
-
     async fn release_provider(&self) {
         self.wait_for_provider().await;
         self.provider_release.notify_one();
@@ -1334,6 +1323,17 @@ impl ToctouFixture {
             scheduled_events: vec![],
             character_goals: vec![],
         }
+    }
+
+    fn with_started_world() -> Self {
+        let fixture = Self::new(false);
+        fixture
+            .world_state
+            .lock()
+            .unwrap()
+            .start_open_world(&fixture.entry_context(fixture.source_chapter, None))
+            .unwrap();
+        fixture
     }
 
     fn prepare_pending_witnessed_turn(&self) -> (Uuid, WorldAction) {
@@ -3432,12 +3432,23 @@ async fn branch_generation_rechecks_progress_before_returning_options() {
 }
 
 #[tokio::test]
-async fn branch_generation_retries_each_contract_invalid_response_class() {
+async fn branch_generation_retry_boundaries_hold_over_histories() {
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        Success,
+        ProviderError,
+        Exhausted,
+        Rewind,
+        IdentitySwitch,
+        WorldEntry,
+        Winner,
+    }
+
     let invalid_responses = [
-        "not json".into(),
+        String::from("not json"),
         serde_json::json!({
             "anchor_quote": ANCHOR,
-            "description": "",
+            "description": "城门关闭前必须作出决定。",
             "choices": []
         })
         .to_string(),
@@ -3452,174 +3463,149 @@ async fn branch_generation_retries_each_contract_invalid_response_class() {
         .to_string(),
     ];
 
-    for response in invalid_responses {
-        let fixture = Arc::new(ToctouFixture::new(false));
-        fixture
-            .branch_replies
-            .lock()
-            .unwrap()
-            .push_back(BranchReply::Response(response));
-        let request = fixture.request_branch();
+    let mut prefixes = vec![vec![]];
+    for depth in 0..=3 {
+        let ends: &[End] = match depth {
+            0 => &[End::Success, End::ProviderError],
+            3 => &[End::Exhausted],
+            _ => &[
+                End::Success,
+                End::ProviderError,
+                End::Rewind,
+                End::IdentitySwitch,
+                End::WorldEntry,
+                End::Winner,
+            ],
+        };
+        let mut next = vec![];
+        for prefix in prefixes {
+            if depth < 3 {
+                next.extend(
+                    (0..invalid_responses.len()).map(|i| [prefix.as_slice(), &[i]].concat()),
+                );
+            }
+            for (&end, with_foreign) in ends.iter().flat_map(|end| [(end, false), (end, true)]) {
+                let history = format!(
+                    "foreign node {with_foreign}, rejection prefix {prefix:?}, end {end:?}"
+                );
+                let fixture = Arc::new(ToctouFixture::new(with_foreign));
+                let mut expected_nodes = vec![];
+                if with_foreign {
+                    let foreign = &mut fixture.nodes.lock().unwrap()[0];
+                    foreign.user_id = Some(fixture.other_user_id);
+                    expected_nodes.push((foreign.id, Some(fixture.other_user_id)));
+                }
+                let (novel, chapter, user) =
+                    (fixture.novel_id, fixture.source_chapter, fixture.user_id);
+                fixture.branch_replies.lock().unwrap().extend(
+                    prefix
+                        .iter()
+                        .map(|&i| BranchReply::Response(invalid_responses[i].clone())),
+                );
+                if matches!(end, End::ProviderError) {
+                    fixture
+                        .branch_replies
+                        .lock()
+                        .unwrap()
+                        .push_back(BranchReply::Error);
+                }
 
-        for _ in 0..2 {
-            fixture.release_provider().await;
+                let calls = depth + usize::from(matches!(end, End::Success | End::ProviderError));
+                let handler = fixture.handler();
+                let request = handler.get_branch_node(novel, chapter, user);
+                tokio::pin!(request);
+                for call in 1..=calls {
+                    tokio::select! {
+                        result = &mut request => panic!("{history}: ended before dispatch {call}: {result:?}"),
+                        () = fixture.wait_for_provider() => {}
+                    }
+                    if call == calls {
+                        match end {
+                            End::Rewind => fixture.current_chapter.store(1, Ordering::SeqCst),
+                            End::IdentitySwitch => {
+                                fixture.self_identity.store(false, Ordering::SeqCst)
+                            }
+                            End::WorldEntry => {
+                                fixture
+                                    .world_state
+                                    .lock()
+                                    .unwrap()
+                                    .start_open_world(&fixture.entry_context(chapter, None))
+                                    .unwrap();
+                            }
+                            End::Winner => {
+                                let choices = [
+                                    ("留在城内追查线索", "接近真相"),
+                                    ("趁夜离开古城", "避开守卫"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (text, hint))| NarrativeChoice {
+                                    index: index as i32,
+                                    text: text.into(),
+                                    hint: hint.into(),
+                                    generated_consequence: None,
+                                })
+                                .collect();
+                                let winner = NarrativeNode::new(
+                                    novel,
+                                    chapter,
+                                    "另一个请求已生成分支。".into(),
+                                    choices,
+                                )
+                                .with_anchor_quote(ANCHOR.into())
+                                .for_user(user);
+                                expected_nodes.push((winner.id, Some(user)));
+                                fixture.nodes.lock().unwrap().push(winner);
+                            }
+                            _ => {}
+                        }
+                    }
+                    fixture.provider_release.notify_one();
+                }
+
+                let result = tokio::select! {
+                    result = &mut request => result,
+                    () = fixture.wait_for_provider() => panic!("{history}: unexpected dispatch after {calls} calls"),
+                };
+                assert_eq!(
+                    fixture.provider_calls.load(Ordering::SeqCst),
+                    calls,
+                    "{history}"
+                );
+                match (end, result) {
+                    (End::Success, Ok(Some(node))) => {
+                        assert_eq!(node.user_id, Some(user), "{history}");
+                        assert_eq!(node.anchor_quote.as_deref(), Some(ANCHOR), "{history}");
+                        expected_nodes.push((node.id, Some(user)));
+                    }
+                    (End::Winner, Ok(Some(node))) => {
+                        assert_eq!(
+                            node.id,
+                            expected_nodes.last().expect("winner was inserted").0,
+                            "{history}"
+                        );
+                        assert_eq!(node.user_id, Some(user), "{history}");
+                    }
+                    (End::Rewind, Err(NarrativeError::ReadingProgressBehindWorld))
+                    | (End::IdentitySwitch, Err(NarrativeError::Conflict(_)))
+                    | (End::WorldEntry, Ok(None))
+                    | (End::ProviderError | End::Exhausted, Err(NarrativeError::Llm(_))) => {}
+                    (_, result) => panic!("{history}: unexpected result {result:?}"),
+                }
+                let nodes = fixture.nodes.lock().unwrap();
+                assert_eq!(
+                    nodes
+                        .iter()
+                        .map(|node| (node.id, node.user_id))
+                        .collect::<Vec<_>>(),
+                    expected_nodes,
+                    "{history}",
+                );
+            }
         }
-        let node = request.await.unwrap().unwrap().unwrap();
-
-        assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 2);
-        let nodes = fixture.nodes.lock().unwrap();
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].id, node.id);
+        prefixes = next;
     }
-}
-
-#[tokio::test]
-async fn branch_generation_stops_after_three_invalid_responses() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .extend((0..3).map(|_| BranchReply::Response("not json".into())));
-    let request = fixture.request_branch();
-
-    for _ in 0..3 {
-        fixture.release_provider().await;
-    }
-    assert!(matches!(
-        request.await.unwrap(),
-        Err(NarrativeError::Llm(_))
-    ));
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 3);
-    assert!(fixture.nodes.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn branch_generation_does_not_redrive_provider_errors() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .push_back(BranchReply::Error);
-    let request = fixture.request_branch();
-
-    fixture.release_provider().await;
-    assert!(matches!(
-        request.await.unwrap(),
-        Err(NarrativeError::Llm(_))
-    ));
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
-    assert!(fixture.nodes.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn branch_generation_does_not_retry_after_progress_rewind() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .push_back(BranchReply::Response("not json".into()));
-    let request = fixture.request_branch();
-
-    fixture.wait_for_provider().await;
-    fixture.current_chapter.store(1, Ordering::SeqCst);
-    fixture.provider_release.notify_one();
-
-    assert!(matches!(
-        request.await.unwrap(),
-        Err(NarrativeError::ReadingProgressBehindWorld)
-    ));
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn branch_generation_does_not_retry_after_identity_switch() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .push_back(BranchReply::Response("not json".into()));
-    let request = fixture.request_branch();
-
-    fixture.wait_for_provider().await;
-    fixture.self_identity.store(false, Ordering::SeqCst);
-    fixture.provider_release.notify_one();
-
-    assert!(matches!(
-        request.await.unwrap(),
-        Err(NarrativeError::Conflict(_))
-    ));
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn branch_generation_does_not_retry_after_world_entry() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .push_back(BranchReply::Response("not json".into()));
-    let chapter = fixture.source_chapter;
-    let request = fixture.request_branch();
-
-    fixture.wait_for_provider().await;
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&fixture.entry_context(chapter, None))
-        .unwrap();
-    fixture.provider_release.notify_one();
-
-    assert!(request.await.unwrap().unwrap().is_none());
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn branch_generation_returns_a_concurrent_winner_without_retrying() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .push_back(BranchReply::Response("not json".into()));
-    let user_id = fixture.user_id;
-    let novel_id = fixture.novel_id;
-    let chapter = fixture.source_chapter;
-    let request = fixture.request_branch();
-
-    fixture.wait_for_provider().await;
-    let winner = NarrativeNode::new(
-        novel_id,
-        chapter,
-        "另一个请求已生成分支。".into(),
-        vec![
-            NarrativeChoice {
-                index: 0,
-                text: "留在城内追查线索".into(),
-                hint: "接近真相".into(),
-                generated_consequence: None,
-            },
-            NarrativeChoice {
-                index: 1,
-                text: "趁夜离开古城".into(),
-                hint: "避开守卫".into(),
-                generated_consequence: None,
-            },
-        ],
-    )
-    .with_anchor_quote(ANCHOR.into())
-    .for_user(user_id);
-    fixture.nodes.lock().unwrap().push(winner.clone());
-    fixture.provider_release.notify_one();
-
-    let returned = request.await.unwrap().unwrap().unwrap();
-    assert_eq!(returned.id, winner.id);
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -4007,14 +3993,8 @@ async fn world_turn_confirmation_rechecks_identity_and_saved_progress_in_the_fin
 
 #[tokio::test]
 async fn world_source_receipt_is_scoped_and_fenced_by_fresh_progress() {
-    let fixture = Arc::new(ToctouFixture::new(false));
+    let fixture = Arc::new(ToctouFixture::with_started_world());
     let chapter = fixture.source_chapter;
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&fixture.entry_context(chapter, None))
-        .unwrap();
     let handler = fixture.handler();
     let key = Uuid::new_v4();
     let user = fixture.user_id;
@@ -4228,72 +4208,107 @@ async fn open_world_view_does_not_mix_a_future_journal_with_an_older_state_snaps
 
 #[tokio::test]
 async fn open_world_view_recovers_a_context_valid_active_turn_only() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = fixture.entry_context(fixture.source_chapter, None);
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&entry_context)
-        .unwrap();
-    let turn_id = Uuid::new_v4();
-    let valid = RecoverableWorldTurn {
-        expected_source_chapter: None,
-        turn_id,
-        action: WorldAction {
-            kind: WorldActionKind::PursueGoal,
-            target_id: None,
-            intent: "寻找下一步线索".into(),
-        },
-        expected_turn_number: 0,
+    let fixture = Arc::new(ToctouFixture::with_started_world());
+    let handler = fixture.handler();
+    let user = fixture.user_id;
+    let novel = fixture.novel_id;
+    let chapter = fixture.source_chapter;
+    let valid_action = WorldAction {
+        kind: WorldActionKind::PursueGoal,
+        target_id: None,
+        intent: "寻找下一步线索".into(),
     };
-    *fixture.recoverable_turn.lock().unwrap() = Some(valid.clone());
+    let invalid_action = WorldAction {
+        kind: WorldActionKind::Travel,
+        target_id: Some("unknown-place".into()),
+        intent: "越过未验证目标".into(),
+    };
 
-    let view = fixture
-        .handler()
-        .get_open_world(fixture.user_id, fixture.novel_id)
-        .await
-        .unwrap();
-    assert_eq!(view.recoverable_turn, Some(valid));
-    let serialized = serde_json::to_value(&view).unwrap();
-    let recovery = serialized["recoverable_turn"].as_object().unwrap();
-    assert_eq!(recovery.len(), 3);
-    assert!(recovery.contains_key("turn_id"));
-    assert!(recovery.contains_key("action"));
-    assert!(recovery.contains_key("expected_turn_number"));
+    let next_chapter = chapter + 1;
+    for (source, turn_number, wrong_chapter, allows_missing_chapter) in [
+        (chapter, 0, next_chapter, true),
+        (chapter, 1, next_chapter, true),
+        (next_chapter, 1, chapter, false),
+    ] {
+        *fixture.recoverable_turn.lock().unwrap() = None;
+        if source == chapter && turn_number == 1 {
+            let mut state = fixture.world_state.lock().unwrap();
+            *state = ToctouFixture::with_turn_number(state.clone(), turn_number);
+            fixture
+                .journal
+                .lock()
+                .unwrap()
+                .push(ToctouFixture::journal_entry(turn_number));
+        }
+        if source != chapter {
+            fixture.current_chapter.store(source, Ordering::SeqCst);
+            handler
+                .advance_world_source(
+                    Uuid::from_u128(1),
+                    user,
+                    novel,
+                    WorldSourceCommand {
+                        expected_turn_number: 1,
+                        expected_source_chapter: chapter,
+                        target_chapter: source,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        for expected_turn_number in 0..=2 {
+            for (expected_source_chapter, chapter_matches) in [
+                (None, allows_missing_chapter),
+                (Some(source), true),
+                (Some(wrong_chapter), false),
+            ] {
+                for (action, legal) in [(&valid_action, true), (&invalid_action, false)] {
+                    let claim = RecoverableWorldTurn {
+                        turn_id: Uuid::from_u128(2),
+                        action: action.clone(),
+                        expected_turn_number,
+                        expected_source_chapter,
+                    };
+                    *fixture.recoverable_turn.lock().unwrap() = Some(claim.clone());
+                    let view = handler.get_open_world(user, novel).await.unwrap();
+                    let expected =
+                        (expected_turn_number == turn_number && chapter_matches && legal)
+                            .then_some(claim);
+                    let case = (
+                        source,
+                        turn_number,
+                        expected_turn_number,
+                        expected_source_chapter,
+                        action,
+                    );
+                    assert_eq!(view.recoverable_turn, expected, "recovery for {case:?}");
 
-    *fixture.recoverable_turn.lock().unwrap() = Some(RecoverableWorldTurn {
-        expected_source_chapter: None,
-        turn_id,
-        action: WorldAction {
-            kind: WorldActionKind::Travel,
-            target_id: Some("unknown-place".into()),
-            intent: "越过未验证目标".into(),
-        },
-        expected_turn_number: 0,
-    });
-    let invalid = fixture
-        .handler()
-        .get_open_world(fixture.user_id, fixture.novel_id)
-        .await
-        .unwrap();
-    assert_eq!(invalid.recoverable_turn, None);
-    assert!(serde_json::to_value(invalid)
-        .unwrap()
-        .get("recoverable_turn")
-        .is_none());
+                    let wire = expected.map(|turn| {
+                        let mut fields = serde_json::json!({
+                            "turn_id": turn.turn_id,
+                            "action": turn.action,
+                            "expected_turn_number": turn.expected_turn_number,
+                        });
+                        if let Some(chapter) = turn.expected_source_chapter {
+                            fields["expected_source_chapter"] = serde_json::json!(chapter);
+                        }
+                        fields
+                    });
+                    let serialized = serde_json::to_value(view).unwrap();
+                    assert_eq!(
+                        serialized.get("recoverable_turn"),
+                        wire.as_ref(),
+                        "wire for {case:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
 async fn open_world_view_retries_when_a_turn_completes_between_reads() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = fixture.entry_context(fixture.source_chapter, None);
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&entry_context)
-        .unwrap();
+    let fixture = Arc::new(ToctouFixture::with_started_world());
     fixture.block_next_journal.store(true, Ordering::SeqCst);
     let handler = Arc::new(fixture.handler());
     let reader = handler.clone();
@@ -4325,14 +4340,7 @@ async fn open_world_view_retries_when_a_turn_completes_between_reads() {
 
 #[tokio::test]
 async fn open_world_view_fails_closed_after_repeated_state_drift() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = fixture.entry_context(fixture.source_chapter, None);
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&entry_context)
-        .unwrap();
+    let fixture = Arc::new(ToctouFixture::with_started_world());
     let initial = fixture.world_state.lock().unwrap().clone();
     fixture.world_state_read_sequence.lock().unwrap().extend([
         Some(initial.clone()),
@@ -4406,14 +4414,7 @@ async fn unknown_and_dead_targets_fail_before_provider_or_authority_changes() {
 
 #[tokio::test]
 async fn invalid_provider_transition_cannot_commit_authority() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = fixture.entry_context(fixture.source_chapter, None);
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&entry_context)
-        .unwrap();
+    let fixture = Arc::new(ToctouFixture::with_started_world());
     let before = fixture.world_state.lock().unwrap().clone();
     fixture
         .acquire_next_world_turn
@@ -4453,14 +4454,7 @@ async fn invalid_provider_transition_cannot_commit_authority() {
 
 #[tokio::test]
 async fn pending_projection_barrier_stops_new_world_turn_before_provider() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = fixture.entry_context(fixture.source_chapter, None);
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&entry_context)
-        .unwrap();
+    let fixture = Arc::new(ToctouFixture::with_started_world());
     fixture.world_turn_in_progress.store(true, Ordering::SeqCst);
 
     let error = fixture
@@ -4493,14 +4487,7 @@ async fn pending_projection_barrier_stops_new_world_turn_before_provider() {
 
 #[tokio::test]
 async fn choice_projection_conflict_before_reservation_is_a_typed_conflict() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = fixture.entry_context(fixture.source_chapter, None);
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&entry_context)
-        .unwrap();
+    let fixture = Arc::new(ToctouFixture::with_started_world());
     fixture
         .begin_turn_timeline_conflict
         .store(true, Ordering::SeqCst);
@@ -4534,14 +4521,7 @@ async fn choice_projection_conflict_before_reservation_is_a_typed_conflict() {
 
 #[tokio::test]
 async fn choice_projection_conflict_at_commit_is_fenced_before_typed_conflict() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = fixture.entry_context(fixture.source_chapter, None);
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&entry_context)
-        .unwrap();
+    let fixture = Arc::new(ToctouFixture::with_started_world());
     fixture
         .acquire_next_world_turn
         .store(true, Ordering::SeqCst);
@@ -4587,14 +4567,7 @@ async fn choice_projection_conflict_at_commit_is_fenced_before_typed_conflict() 
 
 #[tokio::test]
 async fn client_world_revision_is_the_claim_and_stale_requests_stop_before_provider() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = fixture.entry_context(fixture.source_chapter, None);
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&entry_context)
-        .unwrap();
+    let fixture = Arc::new(ToctouFixture::with_started_world());
     fixture.world_turn_stale.store(true, Ordering::SeqCst);
 
     let error = fixture
@@ -4673,14 +4646,7 @@ async fn inconsistent_world_entry_checkpoint_stops_new_turn_before_provider_or_c
 
 #[tokio::test]
 async fn post_commit_identity_flip_is_outcome_unknown_and_same_key_replays() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = fixture.entry_context(fixture.source_chapter, None);
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&entry_context)
-        .unwrap();
+    let fixture = Arc::new(ToctouFixture::with_started_world());
     let turn_id = Uuid::new_v4();
     let action = WorldAction {
         kind: WorldActionKind::PursueGoal,
@@ -4709,6 +4675,7 @@ async fn post_commit_identity_flip_is_outcome_unknown_and_same_key_replays() {
         attribute_changes: vec![],
         canonical_event_change: None,
     };
+    let entry_context = fixture.entry_context(fixture.source_chapter, None);
     let mut committed_state = fixture.world_state.lock().unwrap().clone();
     committed_state
         .apply_world_turn(turn_id, &action, &transition, &entry_context)
@@ -4920,80 +4887,83 @@ async fn rewound_exact_replay_stops_before_agent_for_a_witnessed_turn() {
 
 #[tokio::test]
 async fn pending_projection_recovers_after_agent_returns_without_replaying_the_turn() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let (turn_id, _) = fixture.prepare_pending_witnessed_turn();
-    let handler = fixture.handler();
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Scan {
+        IdentityLost,
+        Rewound,
+        AgentUnavailable,
+        AckLost,
+        Ready,
+    }
+    use MemoryProjectionStatus::{Pending, Saved};
+    use Ordering::SeqCst;
+    use Scan::*;
 
-    fixture.self_identity.store(false, Ordering::SeqCst);
-    assert_eq!(
-        handler
-            .reconcile_pending_memory_projections_once(&running())
-            .await
-            .unwrap(),
-        0
-    );
-    fixture.self_identity.store(true, Ordering::SeqCst);
-    fixture.current_chapter.store(1, Ordering::SeqCst);
-    assert_eq!(
-        handler
-            .reconcile_pending_memory_projections_once(&running())
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 0);
+    let states = [IdentityLost, Rewound, AgentUnavailable, AckLost, Ready];
+    let schedules = states.into_iter().flat_map(|first| {
+        states
+            .into_iter()
+            .flat_map(move |second| states.map(|third| [first, second, third, Ready, Ready]))
+    });
+    for schedule in schedules {
+        let fixture = Arc::new(ToctouFixture::new(false));
+        let (turn_id, _) = fixture.prepare_pending_witnessed_turn();
+        let handler = fixture.handler();
+        let journey_namespace = Uuid::from_u128(0x4d5f_215d_111c_5f25_8614_71e8_5f8a_3e63);
+        let expected_fact = [Uuid::new_v5(&journey_namespace, turn_id.as_bytes())];
+        let mut facts: &[Uuid] = &[];
+        let mut attempts = 0;
+        let mut saved = false;
+        for (pass, state) in schedule.into_iter().enumerate() {
+            let prefix = &schedule[..=pass];
+            let chapter = if state == Rewound {
+                1
+            } else {
+                fixture.source_chapter
+            };
+            fixture.current_chapter.store(chapter, SeqCst);
+            fixture.self_identity.store(state != IdentityLost, SeqCst);
+            fixture
+                .agent_memory_available
+                .store(state != AgentUnavailable, SeqCst);
+            fixture
+                .lose_agent_memory_ack
+                .store(state == AckLost, SeqCst);
 
-    fixture
-        .current_chapter
-        .store(fixture.source_chapter, Ordering::SeqCst);
-    fixture
-        .agent_memory_available
-        .store(false, Ordering::SeqCst);
+            let reconciled = !saved && state == Ready;
+            attempts += match (saved, state) {
+                (false, AgentUnavailable | AckLost) => 3,
+                (false, Ready) => 1,
+                _ => 0,
+            };
+            if !saved && matches!(state, AckLost | Ready) {
+                facts = &expected_fact;
+            }
+            saved |= reconciled;
 
-    assert_eq!(
-        handler
-            .reconcile_pending_memory_projections_once(&running())
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        *fixture.memory_projection_status.lock().unwrap(),
-        MemoryProjectionStatus::Pending
-    );
-    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 3);
-    assert_eq!(fixture.finish_projection_calls.load(Ordering::SeqCst), 0);
-
-    fixture.agent_memory_available.store(true, Ordering::SeqCst);
-    assert_eq!(
-        handler
-            .reconcile_pending_memory_projections_once(&running())
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        *fixture.memory_projection_status.lock().unwrap(),
-        MemoryProjectionStatus::Saved
-    );
-    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 4);
-    assert_eq!(fixture.finish_projection_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        *fixture.saved_memory_ids.lock().unwrap(),
-        vec![journey_memory_id(turn_id)]
-    );
-
-    assert_eq!(
-        handler
-            .reconcile_pending_memory_projections_once(&running())
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 4);
-    assert_eq!(fixture.begin_turn_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
+            let actual = handler
+                .reconcile_pending_memory_projections_once(&running())
+                .await
+                .unwrap();
+            let agent_calls = fixture.agent_memory_calls.load(SeqCst);
+            let finishes = fixture.finish_projection_calls.load(SeqCst);
+            assert_eq!(
+                (actual, agent_calls, finishes),
+                (usize::from(reconciled), attempts, usize::from(saved)),
+                "reconciled turns, Agent calls, and projection finishes after {prefix:?}",
+            );
+            let status = *fixture.memory_projection_status.lock().unwrap();
+            let ids = fixture.saved_memory_ids.lock().unwrap();
+            assert_eq!(
+                (status, ids.as_slice()),
+                (if saved { Saved } else { Pending }, facts),
+                "projection status and fact IDs after {prefix:?}",
+            );
+            assert_eq!(fixture.begin_turn_calls.load(SeqCst), 0);
+            assert_eq!(fixture.complete_turn_calls.load(SeqCst), 0);
+            assert_eq!(fixture.provider_calls.load(SeqCst), 0);
+        }
+    }
 }
 
 #[tokio::test]

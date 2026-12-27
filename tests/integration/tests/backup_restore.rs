@@ -6,6 +6,9 @@
 //! database contracts they depend on, including the retained-source re-queue
 //! that the S3-less end-to-end topology cannot exercise through services.
 
+mod common;
+
+use common::{connect_test_pool, db_url};
 use futures::StreamExt;
 use narrative_service::{
     domain::ports::ReadinessProbe as NarrativeReadinessPort,
@@ -28,19 +31,10 @@ const ERASURE_MIGRATION: &str =
 const WORLD_TURN_MEMORY_PROJECTION_MIGRATION: &str =
     include_str!("../../../infra/postgres/migrations/0021_world_turn_memory_projection.sql");
 
-fn db_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://test:test@localhost:25432/novelworld_test".into())
-}
-
 /// A scratch database carrying the production schema, so replay statements can
 /// run against a whole installation without disturbing the shared test data.
 async fn scratch_database(name: &str) -> PgPool {
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let admin = connect_test_pool(1).await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
     )))
