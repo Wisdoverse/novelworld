@@ -27,6 +27,7 @@ use novel_service::{
             AccountExportPort, LlmPort, NovelLlmTask, SeriesCompletionPort,
         },
         repositories::{CanonStoryModelRepository, CreateWorldSeriesResult, WorldSeriesRepository},
+        services::series_matching::BookClues,
     },
     infrastructure::persistence::{
         account_export::PgAccountExport, canon_story_model_pg_repo::PgCanonStoryModelRepository,
@@ -984,6 +985,53 @@ pub async fn run(pool: &PgPool, user: Uuid, other_user: Uuid, source: Uuid) {
     ));
     assert_eq!(decisions().await.unwrap(), before_check);
     assert_eq!(completion.calls.load(Ordering::SeqCst), before_calls);
+    let candidate = extra_books[1];
+    let off_shelf = extra_books[2];
+    let missing = extra_books[3];
+    let corrupt = Uuid::new_v4();
+    let before_failure = matcher.0.load(Ordering::SeqCst);
+    let insert_corrupt = |id, novel_id| {
+        sqlx::query("INSERT INTO canon_story_models (id, novel_id, model_version, schema_version, prompt_version, content) VALUES ($1, $2, 3, 1, 'contract-corrupt', '{}'::jsonb)")
+            .bind(id).bind(novel_id).execute(pool)
+    };
+    insert_corrupt(corrupt, off_shelf).await.unwrap();
+    let clues = canon
+        .find_series_clues(&[target, candidate, missing])
+        .await
+        .unwrap();
+    assert_eq!(clues.len(), 3);
+    assert_eq!(clues[&missing], BookClues::default());
+    assert_eq!(
+        clues[&candidate],
+        BookClues {
+            chapter_one: vec![],
+            private_all: Some(vec![]),
+        }
+    );
+    assert_eq!(
+        clues[&target].private_all.as_deref(),
+        Some(&["Hidden Tower".to_string(), "Moon Guild".to_string()][..])
+    );
+    assert!(handler.suggest(user, target).await.unwrap().cached);
+    assert_eq!(matcher.0.load(Ordering::SeqCst), before_failure);
+    let corrupt_latest = Uuid::new_v4();
+    insert_corrupt(corrupt_latest, candidate).await.unwrap();
+    assert!(matches!(
+        handler.suggest(user, target).await,
+        Err(WorldSeriesApplicationError::Repository(_))
+    ));
+    assert!(matches!(
+        deepseek_handler.suggest_deepseek(user, target).await,
+        Err(WorldSeriesApplicationError::Repository(_))
+    ));
+    assert_eq!(matcher.0.load(Ordering::SeqCst), before_failure);
+    assert_eq!(completion.calls.load(Ordering::SeqCst), before_calls);
+    assert_eq!(decisions().await.unwrap(), before_check);
+    sqlx::query("DELETE FROM canon_story_models WHERE id = $1")
+        .bind(corrupt_latest)
+        .execute(pool)
+        .await
+        .unwrap();
     let before_overflow = matcher.0.load(Ordering::SeqCst);
     sqlx::query("WITH added AS (INSERT INTO novels (id, user_id, title, total_chapters, status) SELECT public.uuid_generate_v4(), $1, 'arbitrary-' || number, 1, 'ready'::novel_status FROM generate_series(1, 129) AS number RETURNING id) INSERT INTO user_novels (user_id, novel_id) SELECT $1, id FROM added")
         .bind(user).execute(pool).await.unwrap();
