@@ -1236,17 +1236,6 @@ impl ToctouFixture {
             .expect("provider was not called");
     }
 
-    fn request_branch(
-        self: &Arc<Self>,
-    ) -> tokio::task::JoinHandle<crate::application::handlers::NarrativeResult<Option<NarrativeNode>>>
-    {
-        let handler = self.handler();
-        let user_id = self.user_id;
-        let novel_id = self.novel_id;
-        let chapter = self.source_chapter;
-        tokio::spawn(async move { handler.get_branch_node(novel_id, chapter, user_id).await })
-    }
-
     async fn release_provider(&self) {
         self.wait_for_provider().await;
         self.provider_release.notify_one();
@@ -3432,12 +3421,23 @@ async fn branch_generation_rechecks_progress_before_returning_options() {
 }
 
 #[tokio::test]
-async fn branch_generation_retries_each_contract_invalid_response_class() {
+async fn branch_generation_retry_boundaries_hold_over_histories() {
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        Success,
+        ProviderError,
+        Exhausted,
+        Rewind,
+        IdentitySwitch,
+        WorldEntry,
+        Winner,
+    }
+
     let invalid_responses = [
-        "not json".into(),
+        String::from("not json"),
         serde_json::json!({
             "anchor_quote": ANCHOR,
-            "description": "",
+            "description": "城门关闭前必须作出决定。",
             "choices": []
         })
         .to_string(),
@@ -3452,174 +3452,149 @@ async fn branch_generation_retries_each_contract_invalid_response_class() {
         .to_string(),
     ];
 
-    for response in invalid_responses {
-        let fixture = Arc::new(ToctouFixture::new(false));
-        fixture
-            .branch_replies
-            .lock()
-            .unwrap()
-            .push_back(BranchReply::Response(response));
-        let request = fixture.request_branch();
+    let mut prefixes = vec![vec![]];
+    for depth in 0..=3 {
+        let ends: &[End] = match depth {
+            0 => &[End::Success, End::ProviderError],
+            3 => &[End::Exhausted],
+            _ => &[
+                End::Success,
+                End::ProviderError,
+                End::Rewind,
+                End::IdentitySwitch,
+                End::WorldEntry,
+                End::Winner,
+            ],
+        };
+        let mut next = vec![];
+        for prefix in prefixes {
+            if depth < 3 {
+                next.extend(
+                    (0..invalid_responses.len()).map(|i| [prefix.as_slice(), &[i]].concat()),
+                );
+            }
+            for (&end, with_foreign) in ends.iter().flat_map(|end| [(end, false), (end, true)]) {
+                let history = format!(
+                    "foreign node {with_foreign}, rejection prefix {prefix:?}, end {end:?}"
+                );
+                let fixture = Arc::new(ToctouFixture::new(with_foreign));
+                let mut expected_nodes = vec![];
+                if with_foreign {
+                    let foreign = &mut fixture.nodes.lock().unwrap()[0];
+                    foreign.user_id = Some(fixture.other_user_id);
+                    expected_nodes.push((foreign.id, Some(fixture.other_user_id)));
+                }
+                let (novel, chapter, user) =
+                    (fixture.novel_id, fixture.source_chapter, fixture.user_id);
+                fixture.branch_replies.lock().unwrap().extend(
+                    prefix
+                        .iter()
+                        .map(|&i| BranchReply::Response(invalid_responses[i].clone())),
+                );
+                if matches!(end, End::ProviderError) {
+                    fixture
+                        .branch_replies
+                        .lock()
+                        .unwrap()
+                        .push_back(BranchReply::Error);
+                }
 
-        for _ in 0..2 {
-            fixture.release_provider().await;
+                let calls = depth + usize::from(matches!(end, End::Success | End::ProviderError));
+                let handler = fixture.handler();
+                let request = handler.get_branch_node(novel, chapter, user);
+                tokio::pin!(request);
+                for call in 1..=calls {
+                    tokio::select! {
+                        result = &mut request => panic!("{history}: ended before dispatch {call}: {result:?}"),
+                        () = fixture.wait_for_provider() => {}
+                    }
+                    if call == calls {
+                        match end {
+                            End::Rewind => fixture.current_chapter.store(1, Ordering::SeqCst),
+                            End::IdentitySwitch => {
+                                fixture.self_identity.store(false, Ordering::SeqCst)
+                            }
+                            End::WorldEntry => {
+                                fixture
+                                    .world_state
+                                    .lock()
+                                    .unwrap()
+                                    .start_open_world(&fixture.entry_context(chapter, None))
+                                    .unwrap();
+                            }
+                            End::Winner => {
+                                let choices = [
+                                    ("留在城内追查线索", "接近真相"),
+                                    ("趁夜离开古城", "避开守卫"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (text, hint))| NarrativeChoice {
+                                    index: index as i32,
+                                    text: text.into(),
+                                    hint: hint.into(),
+                                    generated_consequence: None,
+                                })
+                                .collect();
+                                let winner = NarrativeNode::new(
+                                    novel,
+                                    chapter,
+                                    "另一个请求已生成分支。".into(),
+                                    choices,
+                                )
+                                .with_anchor_quote(ANCHOR.into())
+                                .for_user(user);
+                                expected_nodes.push((winner.id, Some(user)));
+                                fixture.nodes.lock().unwrap().push(winner);
+                            }
+                            _ => {}
+                        }
+                    }
+                    fixture.provider_release.notify_one();
+                }
+
+                let result = tokio::select! {
+                    result = &mut request => result,
+                    () = fixture.wait_for_provider() => panic!("{history}: unexpected dispatch after {calls} calls"),
+                };
+                assert_eq!(
+                    fixture.provider_calls.load(Ordering::SeqCst),
+                    calls,
+                    "{history}"
+                );
+                match (end, result) {
+                    (End::Success, Ok(Some(node))) => {
+                        assert_eq!(node.user_id, Some(user), "{history}");
+                        assert_eq!(node.anchor_quote.as_deref(), Some(ANCHOR), "{history}");
+                        expected_nodes.push((node.id, Some(user)));
+                    }
+                    (End::Winner, Ok(Some(node))) => {
+                        assert_eq!(
+                            node.id,
+                            expected_nodes.last().expect("winner was inserted").0,
+                            "{history}"
+                        );
+                        assert_eq!(node.user_id, Some(user), "{history}");
+                    }
+                    (End::Rewind, Err(NarrativeError::ReadingProgressBehindWorld))
+                    | (End::IdentitySwitch, Err(NarrativeError::Conflict(_)))
+                    | (End::WorldEntry, Ok(None))
+                    | (End::ProviderError | End::Exhausted, Err(NarrativeError::Llm(_))) => {}
+                    (_, result) => panic!("{history}: unexpected result {result:?}"),
+                }
+                let nodes = fixture.nodes.lock().unwrap();
+                assert_eq!(
+                    nodes
+                        .iter()
+                        .map(|node| (node.id, node.user_id))
+                        .collect::<Vec<_>>(),
+                    expected_nodes,
+                    "{history}",
+                );
+            }
         }
-        let node = request.await.unwrap().unwrap().unwrap();
-
-        assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 2);
-        let nodes = fixture.nodes.lock().unwrap();
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].id, node.id);
+        prefixes = next;
     }
-}
-
-#[tokio::test]
-async fn branch_generation_stops_after_three_invalid_responses() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .extend((0..3).map(|_| BranchReply::Response("not json".into())));
-    let request = fixture.request_branch();
-
-    for _ in 0..3 {
-        fixture.release_provider().await;
-    }
-    assert!(matches!(
-        request.await.unwrap(),
-        Err(NarrativeError::Llm(_))
-    ));
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 3);
-    assert!(fixture.nodes.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn branch_generation_does_not_redrive_provider_errors() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .push_back(BranchReply::Error);
-    let request = fixture.request_branch();
-
-    fixture.release_provider().await;
-    assert!(matches!(
-        request.await.unwrap(),
-        Err(NarrativeError::Llm(_))
-    ));
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
-    assert!(fixture.nodes.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn branch_generation_does_not_retry_after_progress_rewind() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .push_back(BranchReply::Response("not json".into()));
-    let request = fixture.request_branch();
-
-    fixture.wait_for_provider().await;
-    fixture.current_chapter.store(1, Ordering::SeqCst);
-    fixture.provider_release.notify_one();
-
-    assert!(matches!(
-        request.await.unwrap(),
-        Err(NarrativeError::ReadingProgressBehindWorld)
-    ));
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn branch_generation_does_not_retry_after_identity_switch() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .push_back(BranchReply::Response("not json".into()));
-    let request = fixture.request_branch();
-
-    fixture.wait_for_provider().await;
-    fixture.self_identity.store(false, Ordering::SeqCst);
-    fixture.provider_release.notify_one();
-
-    assert!(matches!(
-        request.await.unwrap(),
-        Err(NarrativeError::Conflict(_))
-    ));
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn branch_generation_does_not_retry_after_world_entry() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .push_back(BranchReply::Response("not json".into()));
-    let chapter = fixture.source_chapter;
-    let request = fixture.request_branch();
-
-    fixture.wait_for_provider().await;
-    fixture
-        .world_state
-        .lock()
-        .unwrap()
-        .start_open_world(&fixture.entry_context(chapter, None))
-        .unwrap();
-    fixture.provider_release.notify_one();
-
-    assert!(request.await.unwrap().unwrap().is_none());
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn branch_generation_returns_a_concurrent_winner_without_retrying() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    fixture
-        .branch_replies
-        .lock()
-        .unwrap()
-        .push_back(BranchReply::Response("not json".into()));
-    let user_id = fixture.user_id;
-    let novel_id = fixture.novel_id;
-    let chapter = fixture.source_chapter;
-    let request = fixture.request_branch();
-
-    fixture.wait_for_provider().await;
-    let winner = NarrativeNode::new(
-        novel_id,
-        chapter,
-        "另一个请求已生成分支。".into(),
-        vec![
-            NarrativeChoice {
-                index: 0,
-                text: "留在城内追查线索".into(),
-                hint: "接近真相".into(),
-                generated_consequence: None,
-            },
-            NarrativeChoice {
-                index: 1,
-                text: "趁夜离开古城".into(),
-                hint: "避开守卫".into(),
-                generated_consequence: None,
-            },
-        ],
-    )
-    .with_anchor_quote(ANCHOR.into())
-    .for_user(user_id);
-    fixture.nodes.lock().unwrap().push(winner.clone());
-    fixture.provider_release.notify_one();
-
-    let returned = request.await.unwrap().unwrap().unwrap();
-    assert_eq!(returned.id, winner.id);
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

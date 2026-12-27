@@ -51,10 +51,7 @@ const MAX_LORE_CONTEXT_CHARS: usize = 4_000;
 const MAX_WORLD_CONTEXT_CHARS: usize = 8_000;
 const MAX_CANON_GROUNDING_CHARS: usize = 8_000;
 const MAX_CHAPTER_CHAT_EXCERPT_CHARS: usize = 1_200;
-#[cfg(not(test))]
 const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-#[cfg(test)]
-const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentRequestError {
@@ -2142,8 +2139,9 @@ mod tests {
         persisted_persona_source_chapter_high_water: Option<i32>,
         legacy_persona_provenance: bool,
         completion_gate: Option<Arc<tokio::sync::Semaphore>>,
+        acquired_attempt: i64,
         renew_result: bool,
-        renewals: AtomicUsize,
+        renewals: Mutex<Vec<(Uuid, i64)>>,
     }
 
     impl Default for RecordingChatRepository {
@@ -2163,8 +2161,9 @@ mod tests {
                 persisted_persona_source_chapter_high_water: None,
                 legacy_persona_provenance: false,
                 completion_gate: None,
+                acquired_attempt: 1,
                 renew_result: true,
-                renewals: AtomicUsize::new(0),
+                renewals: Mutex::new(Vec::new()),
             }
         }
     }
@@ -2194,12 +2193,12 @@ mod tests {
             }
             Ok(BeginChatTurn::Acquired {
                 claim: persisted,
-                attempt: 1,
+                attempt: self.acquired_attempt,
             })
         }
 
-        async fn renew_turn(&self, _turn_id: Uuid, _attempt: i64) -> Result<bool> {
-            self.renewals.fetch_add(1, Ordering::SeqCst);
+        async fn renew_turn(&self, turn_id: Uuid, attempt: i64) -> Result<bool> {
+            self.renewals.lock().unwrap().push((turn_id, attempt));
             Ok(self.renew_result)
         }
 
@@ -2408,7 +2407,7 @@ mod tests {
         }
     }
 
-    struct SlowLlm;
+    struct SlowLlm(Duration);
 
     #[async_trait]
     impl ChatCompletion for SlowLlm {
@@ -2425,7 +2424,7 @@ mod tests {
             _user_id: Uuid,
             _messages: Vec<(String, String)>,
         ) -> Result<String> {
-            tokio::time::sleep(Duration::from_millis(35)).await;
+            tokio::time::sleep(self.0).await;
             Ok("Slow response".into())
         }
     }
@@ -4346,24 +4345,39 @@ mod tests {
         assert!(llm.prompts.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn nonstreaming_completion_keeps_its_lease_alive() {
-        let chat_repo = Arc::new(RecordingChatRepository::default());
-        let (handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), Arc::new(SlowLlm));
+        let attempt = 7;
+        for (reply_after_secs, expected_renewal_count) in [(29, 0), (31, 1), (91, 3)] {
+            let turn_id = Uuid::new_v4();
+            let chat_repo = Arc::new(RecordingChatRepository {
+                acquired_attempt: attempt,
+                ..Default::default()
+            });
+            let llm = Arc::new(SlowLlm(Duration::from_secs(reply_after_secs)));
+            let (handler, _, _, user_id, novel_id, character_id) =
+                test_handler(chat_repo.clone(), llm);
 
-        handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "slow request".into(),
-            )
-            .await
-            .unwrap();
+            let reply = handler
+                .chat(
+                    turn_id,
+                    character_id,
+                    user_id,
+                    Some(novel_id),
+                    "slow request".into(),
+                )
+                .await
+                .unwrap();
 
-        assert!(chat_repo.renewals.load(Ordering::SeqCst) >= 1);
+            let expected = vec![(turn_id, attempt); expected_renewal_count];
+            assert_eq!(reply.message, "Slow response");
+            assert!(!reply.replayed);
+            assert_eq!(chat_repo.saved.lock().unwrap().len(), 2);
+            assert_eq!(*chat_repo.renewals.lock().unwrap(), expected);
+
+            tokio::time::sleep(Duration::from_secs(61)).await;
+            assert_eq!(*chat_repo.renewals.lock().unwrap(), expected);
+        }
     }
 
     #[tokio::test]
@@ -4443,10 +4457,13 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn lease_loss_aborts_a_blocked_commit() {
+        let turn_id = Uuid::new_v4();
+        let attempt = 7;
         let chat_repo = Arc::new(RecordingChatRepository {
             completion_gate: Some(Arc::new(tokio::sync::Semaphore::new(0))),
+            acquired_attempt: attempt,
             renew_result: false,
             ..Default::default()
         });
@@ -4454,7 +4471,7 @@ mod tests {
             test_handler(chat_repo.clone(), Arc::new(RecordingLlm::default()));
         let mut stream = handler
             .chat_stream(
-                Uuid::new_v4(),
+                turn_id,
                 character_id,
                 user_id,
                 Some(novel_id),
@@ -4467,7 +4484,16 @@ mod tests {
             stream.next().await.unwrap().unwrap(),
             AgentStreamEvent::Delta(_)
         ));
-        assert!(stream.next().await.unwrap().is_err());
+        let outcome = tokio::time::timeout(Duration::from_secs(31), stream.next())
+            .await
+            .expect("denied renewal must abort the blocked commit");
+        assert!(outcome.unwrap().is_err());
+        assert_eq!(
+            *chat_repo.renewals.lock().unwrap(),
+            vec![(turn_id, attempt)]
+        );
+        assert_eq!(chat_repo.completed_claims.lock().unwrap().len(), 1);
+        assert!(stream.next().await.is_none());
         assert!(chat_repo.saved.lock().unwrap().is_empty());
         assert_eq!(*chat_repo.failed.lock().unwrap(), vec!["lease_lost"]);
     }

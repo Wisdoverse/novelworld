@@ -1,7 +1,10 @@
+mod common;
+
 use agent_service::{
     domain::ports::AccountExportPort as AgentAccountExportPort,
     infrastructure::persistence::account_export::PgAccountExport as AgentAccountExport,
 };
+use common::connect_test_pool;
 use futures::StreamExt;
 use narrative_service::{
     domain::ports::AccountExportPort as NarrativeAccountExportPort,
@@ -12,22 +15,12 @@ use novel_service::{
     infrastructure::persistence::account_export::PgAccountExport as NovelAccountExport,
 };
 use serde_json::{json, Value};
-use sqlx::postgres::PgPoolOptions;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-fn db_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://test:test@localhost:25432/novelworld_test".into())
-}
-
 #[tokio::test]
 async fn production_account_exports_are_complete_scoped_deterministic_and_secret_free() {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&db_url())
-        .await
-        .unwrap();
+    let pool = connect_test_pool(4).await;
     let user_id = Uuid::new_v4();
     let other_user_id = Uuid::new_v4();
     let novel_id = Uuid::new_v4();
