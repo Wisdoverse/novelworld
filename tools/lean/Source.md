@@ -1,0 +1,110 @@
+# Source evidence proofs
+
+These Lean models describe the production decisions at
+`bae8237b9ea3efa5495a095880d3beb74ee6f50a`. Run each file with Lean 4.37.1
+from the repository root.
+
+```bash
+for proof in SourceSpan SourceAttribution SourceDecisions; do
+  lean -j1 -DwarningAsError=true "tools/lean/$proof.lean" || exit
+done
+```
+
+The files use Lean's `Init` library. Compare the source links with the pin when
+a covered Rust function changes. Update a proof after checking the new
+decision and rerunning its positive and negative witnesses.
+
+## Ordered source spans
+
+`SourceSpan.lean` proves that choosing the earliest eligible hit at each
+step attains a least legal endpoint. The proof covers missing suffixes and
+excludes overlap between consecutive selected literals. The cache proof
+preserves the earliest hit when a previous hit still meets a raised bound.
+The endpoints of greedy suffixes cannot decrease as their starting bound
+increases. The strict forward scan chooses a minimum byte span and keeps the
+earliest tie. The sum of the literal byte lengths is a lower bound.
+
+The model assumes sorted, complete hit offsets from the source search and
+positive literal byte lengths. The next valid first hit may overlap the
+previous first hit. It cannot start inside the previous hit's first UTF-8
+scalar. This premise justifies advancing by the scalar width. A separate
+filter applies the scalar limit to the chosen span, with no second search.
+The proof leaves UTF-8 decoding, substring search, machine-sized arithmetic,
+and allocation to the Rust implementation.
+[Source and executable cases](../../services/novel-service/src/domain/services/canon_story_extractor.rs#L655).
+
+In `aaaX`, advancing by two bytes misses the second start of `aa`.
+The optimum is the three-byte span starting at byte one. The Rust test
+extends the witness to `aaaX-aa`. The tie and mixed-width witnesses also
+match the Rust cases `a1b a2b` and `a界b--a12b`.
+[Ordered span tests and exhaustive oracle](../../services/novel-service/src/domain/services/canon_story_extractor.rs#L2875).
+
+## Character owners
+
+`SourceAttribution.lean` checks the compressed absent, unique, and ambiguous
+states against membership in an arbitrary owner list. Repeated occurrences of
+one owner remain unique. Ambiguity is absorbing. Permuting an owner list
+preserves the result. A canonical hit takes precedence. Without one, the
+linear rule accepts exactly one distinct owner across the queried alias and
+the canonical hits of incoming aliases.
+
+The proof assumes fixed normalization, unique canonical keys, and stable
+owner IDs while the index is live. It takes the lists of owners produced by
+the lookups as input. It does not check Unicode normalization, index updates
+across a sequence of merges, or the choice of retained characters.
+[Linear lookup, index, and merge caller](../../services/novel-service/src/domain/services/character_extractor.rs#L631).
+
+The positive cases include canonical precedence over a conflicting alias and
+repeat hits for one owner. A second distinct owner gives no resolution.
+[Rust generated owner comparison](../../services/novel-service/src/domain/services/character_extractor.rs#L1538).
+
+## Samples and relationships
+
+`SourceDecisions.lean` checks per-chapter byte quotas for fixed chapter
+selection, headers, and scalar boundaries. Lower caps cannot increase retained
+prefix lengths. Equal totals under ordered caps imply equal prefix lengths
+for every selected chapter. The same source and headers then retain the same
+content.
+[Representative sample construction](../../services/novel-service/src/domain/services/character_extractor.rs#L217).
+
+The outer summary loop dispatches its initial candidate, including when it
+has zero source bytes. Only after a typed truncation does the next retained
+sample need positive source bytes and a strict decrease. Equal and zero-byte
+fallbacks leave the remaining candidates available. Success and other
+failures stop the loop. The three limits bound the outer loop to three
+dispatches. Validation retries, transport retries, and the shared import
+budget have separate contracts.
+[Summary loop](../../services/novel-service/src/application/handlers/mod.rs#L168).
+
+The 1,000-Han fixture retains 3,000, 3,000, and 1,986 source bytes at the
+three limits. The equal middle candidate must be skipped and the smaller
+final candidate dispatched. The headers-only fallback must be skipped.
+[Scripted summary cases](../../services/novel-service/src/application/handlers/mod.rs#L386).
+
+Both relationship validators require valid names and type, a nonblank
+description, strength between zero and one hundred, and a positive optional
+first-appearance chapter. The full response also requires both normalized
+endpoints to occur in its characters or aliases. A chunk can refer to an
+endpoint from another chunk. The model takes the lexical checks and normalized
+membership as inputs. It assumes the other response fields pass their checks.
+It does not prove that an asserted chapter is source-backed.
+[Full and chunk validators, then shared checks](../../services/novel-service/src/domain/services/character_extractor.rs#L493).
+[Cross-chunk endpoints and required fields](../../services/novel-service/src/domain/services/character_extractor.rs#L2198).
+
+## H1 character cardinality
+
+The count predicate is equivalent to assigning a distinct matched extracted
+token to every matched or partial expected verdict. The proof constructs a
+selection of the needed length and checks its uniqueness. Conversely,
+distinct eligible tokens cannot outnumber the eligible list.
+
+The theorem applies to arbitrary valid character verdict lists with unique
+extracted tokens. An absent expected verdict consumes no slot. An unaligned
+extracted verdict supplies no slot. The proof checks feasibility, so it leaves
+semantic pairings, schema decoding, other rubric dimensions, and provider
+quality outside its scope. The #869 parser grid adds executable evidence
+against equality rejection, partial omission, absent charging, and unaligned
+credit. The Lean witnesses use the same empty, partial, absent, and unaligned
+cases.
+[Validator and existing Rust cases](../../tools/h1-eval/src/main.rs#L2915).
+[Character cardinality test](../../tools/h1-eval/src/main.rs#L4325).
