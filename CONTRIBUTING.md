@@ -260,6 +260,15 @@ Run the Agent memory manager tests to check reader prompt selection and memory p
 cargo test --locked -p agent-service --lib domain::services::memory_manager::tests::
 ```
 
+Run the Agent chat lease tests for the heartbeat schedule and the blocked commit
+fence. They use Tokio's paused clock with the 30-second heartbeat interval and
+scripted chat and repository responses.
+
+```bash
+cargo test --locked -p agent-service --lib nonstreaming_completion_keeps_its_lease_alive
+cargo test --locked -p agent-service --lib lease_loss_aborts_a_blocked_commit
+```
+
 For monitoring configuration or notification changes, run:
 
 ```bash
