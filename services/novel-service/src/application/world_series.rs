@@ -15,8 +15,8 @@ use crate::domain::{
         WorldSeriesRepository,
     },
     services::series_matching::{
-        chapter_one_entities, confirmed_group_score, parse_deepseek_choice, shared_entity_count,
-        unique_strongest, whole_book_entities, SERIES_MATCH_PROMPT_VERSION,
+        confirmed_group_score, parse_deepseek_choice, shared_entity_count, unique_strongest,
+        BookClues, SERIES_MATCH_PROMPT_VERSION,
     },
     value_objects::NovelStatus,
 };
@@ -33,12 +33,6 @@ use uuid::Uuid;
 
 const MAX_SERIES_SCAN_BOOKS: usize = 128;
 const MAX_SERIES_DRAFT_MEMBERS: usize = 16;
-
-#[derive(serde::Serialize)]
-struct BookClues {
-    chapter_one: Vec<String>,
-    private_all: Option<Vec<String>>,
-}
 
 struct MatchInputs {
     target: SeriesBookMetadata,
@@ -553,29 +547,12 @@ impl WorldSeriesHandler {
         if books.len() > MAX_SERIES_SCAN_BOOKS {
             return Ok(None);
         }
-        let mut all_books = vec![target.clone()];
-        all_books.extend(books.clone());
-        use futures::{StreamExt, TryStreamExt};
+        let novel_ids = std::iter::once(target.id)
+            .chain(books.iter().map(|book| book.id))
+            .collect::<Vec<_>>();
         let clues = tokio::time::timeout(
             Duration::from_secs(5),
-            futures::stream::iter(all_books.into_iter().map(|book| {
-                let canon = self.canon_repo.clone();
-                async move {
-                    let model = canon.find_latest(book.id).await?;
-                    Ok::<_, anyhow::Error>((
-                        book.id,
-                        BookClues {
-                            chapter_one: model
-                                .as_ref()
-                                .map(chapter_one_entities)
-                                .unwrap_or_default(),
-                            private_all: model.as_ref().and_then(whole_book_entities),
-                        },
-                    ))
-                }
-            }))
-            .buffer_unordered(4)
-            .try_collect::<BTreeMap<_, _>>(),
+            self.canon_repo.find_series_clues(&novel_ids),
         )
         .await
         .map_err(|_| {

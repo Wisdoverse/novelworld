@@ -5137,6 +5137,14 @@ mod reading_progress_handler_tests {
                 .filter(|model| model.novel_id == novel_id)
                 .cloned())
         }
+        async fn find_series_clues(
+            &self,
+            _: &[Uuid],
+        ) -> Result<
+            std::collections::BTreeMap<Uuid, crate::domain::services::series_matching::BookClues>,
+        > {
+            unreachable!("unused test repository method")
+        }
         async fn begin_game_rule_generation(
             &self,
             _: Uuid,

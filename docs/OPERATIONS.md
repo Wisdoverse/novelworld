@@ -1136,6 +1136,12 @@ raw excerpts, summaries or later plot. The optional pinned private endpoint
 rejects state overflow instead of silently truncating it. A runtime upgrade
 alone does not qualify matching accuracy.
 
+Novel reads the latest Canon models for the target and at most 128 authorized
+Ready shelf candidates in one PostgreSQL statement. The Canon read has a
+five-second deadline and no retries. A missing model contributes no evidence.
+An unreadable latest model fails the request before dispatch. Oversized
+shelves abstain before the Canon read.
+
 The dialog offers manual association and an explicit DeepSeek second opinion.
 Ordinary recognition never triggers a paid fallback. The second opinion requires
 an actual DeepSeek configuration and no Diagnostic binding, has a 30 s total
