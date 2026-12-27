@@ -211,8 +211,15 @@ pub fn build_representative_sample(chapters: &[Chapter]) -> String {
 }
 
 pub fn build_representative_sample_with_limit(chapters: &[Chapter], max_bytes: usize) -> String {
+    build_representative_sample_and_source_bytes(chapters, max_bytes).0
+}
+
+pub(crate) fn build_representative_sample_and_source_bytes(
+    chapters: &[Chapter],
+    max_bytes: usize,
+) -> (String, usize) {
     if chapters.is_empty() {
-        return String::new();
+        return (String::new(), 0);
     }
 
     let indexes = if !needs_chunk_scan(chapters) || chapters.len() <= 3 {
@@ -222,7 +229,8 @@ pub fn build_representative_sample_with_limit(chapters: &[Chapter], max_bytes: u
     };
     let per_chapter = max_bytes / indexes.len();
 
-    indexes
+    let mut source_bytes = 0;
+    let sample = indexes
         .into_iter()
         .map(|index| {
             let chapter = &chapters[index];
@@ -231,10 +239,12 @@ pub fn build_representative_sample_with_limit(chapters: &[Chapter], max_bytes: u
                 &chapter.content,
                 per_chapter.saturating_sub(header.len() + 2),
             );
+            source_bytes += content.len();
             format!("{header}{content}")
         })
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join("\n\n");
+    (sample, source_bytes)
 }
 
 pub fn needs_chunk_scan(chapters: &[Chapter]) -> bool {
@@ -2185,43 +2195,105 @@ mod tests {
     }
 
     #[test]
-    fn complete_relationship_references_are_closed_without_restricting_chunks() {
-        let complete = ExtractionResult {
+    fn relationship_validation_covers_complete_and_chunk_responses() {
+        let mut complete = ExtractionResult {
             characters: vec![
                 character(" Alice ", &[" Ally  Oak "], "protagonist"),
-                character("Bob", &[], "supporting"),
+                character("Bob", &[" Bobby  Brown "], "supporting"),
             ],
             world_summary: "world".into(),
             genre: "fantasy".into(),
-            relationships: vec![CharacterRelationship {
-                from_character: " ALLY OAK ".into(),
-                to_character: " BOB ".into(),
-                relationship_type: "friend".into(),
-                description: "source-backed friendship".into(),
-                strength: 50,
-                first_appearance_chapter: Some(2),
-            }],
+            relationships: vec![],
         };
-        assert!(validate_extraction(&complete).is_ok());
-        for missing_source in [true, false] {
-            let mut incomplete = complete.clone();
-            let relationship = &mut incomplete.relationships[0];
-            if missing_source {
-                relationship.from_character = "Missing".into();
-            } else {
-                relationship.to_character = "Missing".into();
+        let mut chunk = ChunkExtractionResult {
+            characters: complete.characters.clone(),
+            relationships: vec![],
+        };
+        validate_extraction(&complete).unwrap();
+        validate_chunk_extraction(&chunk).unwrap();
+
+        let cross_chunk_relationship = CharacterRelationship {
+            from_character: " ALLY OAK ".into(),
+            to_character: " BOB ".into(),
+            relationship_type: "friend".into(),
+            description: "source-backed friendship".into(),
+            strength: 50,
+            first_appearance_chapter: Some(2),
+        };
+        let mut check = |relationship: CharacterRelationship, complete_error, chunk_error| {
+            let case = format!("{relationship:?}");
+            complete.relationships = vec![relationship.clone()];
+            chunk.relationships = vec![relationship];
+            for (route, result, expected) in [
+                ("complete", validate_extraction(&complete), complete_error),
+                ("chunk", validate_chunk_extraction(&chunk), chunk_error),
+            ] {
+                assert_eq!(
+                    result.err().map(|error| error.to_string()).as_deref(),
+                    expected,
+                    "{route}: {case}"
+                );
             }
-            assert_eq!(
-                validate_extraction(&incomplete).unwrap_err().to_string(),
-                "invalid character extraction: relationship endpoints must occur in characters names or aliases"
-            );
+        };
+
+        check(cross_chunk_relationship.clone(), None, None);
+        let sources = [("Alice", true), (" ALLY OAK ", true), ("Missing", false)];
+        let targets = [("Bob", true), (" BOBBY BROWN ", true), ("Unknown", false)];
+        for (source, source_known) in sources {
+            for (target, target_known) in targets {
+                let error = (!source_known || !target_known).then_some(
+                    "invalid character extraction: relationship endpoints must occur in characters names or aliases",
+                );
+                check(
+                    CharacterRelationship {
+                        from_character: source.into(),
+                        to_character: target.into(),
+                        ..cross_chunk_relationship.clone()
+                    },
+                    error,
+                    None,
+                );
+            }
         }
 
-        let base = ExtractionResult {
-            characters: vec![],
-            relationships: vec![],
-            ..complete.clone()
-        };
+        let blank = "invalid character extraction: relationship description must be non-empty";
+        let bad_citation =
+            "invalid character extraction: relationship Alice has invalid first_appearance_chapter";
+        let descriptions = [
+            ("friend", "source-backed friendship", None),
+            ("师徒", "旧日师徒", None),
+            ("friend", "", Some(blank)),
+            ("friend", " \t\n", Some(blank)),
+            ("friend", "\u{3000}", Some(blank)),
+        ];
+        let citations = [
+            (None, None),
+            (Some(-1), Some(bad_citation)),
+            (Some(0), Some(bad_citation)),
+            (Some(1), None),
+            (Some(2), None),
+        ];
+        for (kind, description, description_error) in descriptions {
+            for (citation, citation_error) in citations {
+                if description_error.is_some() && citation_error.is_some() {
+                    continue;
+                }
+                let error = description_error.or(citation_error);
+                check(
+                    CharacterRelationship {
+                        from_character: "Alice".into(),
+                        to_character: "Bob".into(),
+                        relationship_type: kind.into(),
+                        description: description.into(),
+                        first_appearance_chapter: citation,
+                        ..cross_chunk_relationship.clone()
+                    },
+                    error,
+                    error,
+                );
+            }
+        }
+
         let chunks = vec![
             ChunkExtractionResult {
                 characters: complete.characters,
@@ -2229,9 +2301,14 @@ mod tests {
             },
             ChunkExtractionResult {
                 characters: vec![character("Cara", &[], "supporting")],
-                relationships: complete.relationships,
+                relationships: vec![cross_chunk_relationship],
             },
         ];
+        let base = ExtractionResult {
+            characters: vec![],
+            relationships: vec![],
+            ..complete
+        };
         validate_extraction(&base).unwrap();
         for chunk in &chunks {
             validate_chunk_extraction(chunk).unwrap();
@@ -2335,87 +2412,6 @@ mod tests {
                 "Alice appoints Bob steward with hiring authority."
             ]
         );
-    }
-
-    #[test]
-    fn relationship_descriptions_reject_blank_text_in_summary_and_chunks() {
-        let mut complete = ExtractionResult {
-            characters: vec![
-                character("Alice", &[], "protagonist"),
-                character("Bob", &[], "supporting"),
-            ],
-            world_summary: "world".into(),
-            genre: "fantasy".into(),
-            relationships: vec![CharacterRelationship {
-                from_character: "Alice".into(),
-                to_character: "Bob".into(),
-                relationship_type: "friend".into(),
-                description: "source-backed friendship".into(),
-                strength: 50,
-                first_appearance_chapter: Some(2),
-            }],
-        };
-        assert!(validate_extraction(&complete).is_ok());
-        for description in ["", " \t\n", "\u{3000}"] {
-            complete.relationships[0].description = description.into();
-            let chunk = ChunkExtractionResult {
-                characters: complete.characters.clone(),
-                relationships: complete.relationships.clone(),
-            };
-            for result in [
-                validate_extraction(&complete),
-                validate_chunk_extraction(&chunk),
-            ] {
-                assert_eq!(
-                    result.unwrap_err().to_string(),
-                    "invalid character extraction: relationship description must be non-empty"
-                );
-            }
-        }
-        complete.relationships.clear();
-        assert!(validate_extraction(&complete).is_ok());
-        assert!(validate_chunk_extraction(&ChunkExtractionResult {
-            characters: complete.characters,
-            relationships: vec![],
-        })
-        .is_ok());
-    }
-
-    #[test]
-    fn validate_rejects_relationship_first_appearance_below_one() {
-        let base = ExtractionResult {
-            characters: vec![
-                character("Alice", &[], "protagonist"),
-                character("Bob", &[], "supporting"),
-            ],
-            world_summary: "world".into(),
-            genre: "fantasy".into(),
-            relationships: vec![CharacterRelationship {
-                from_character: "Alice".into(),
-                to_character: "Bob".into(),
-                relationship_type: "师徒".into(),
-                description: "旧日师徒".into(),
-                strength: 50,
-                first_appearance_chapter: None,
-            }],
-        };
-        assert!(
-            validate_extraction(&base).is_ok(),
-            "absent citation is allowed"
-        );
-
-        let invalid = ExtractionResult {
-            relationships: vec![CharacterRelationship {
-                from_character: "Alice".into(),
-                to_character: "Bob".into(),
-                relationship_type: "师徒".into(),
-                description: "旧日师徒".into(),
-                strength: 50,
-                first_appearance_chapter: Some(0),
-            }],
-            ..base.clone()
-        };
-        assert!(validate_extraction(&invalid).is_err());
     }
 
     #[test]
