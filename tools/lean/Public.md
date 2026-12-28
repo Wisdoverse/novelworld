@@ -16,7 +16,7 @@ Only the exact SDK service error code `NoSuchKey` is an absent object.
 `NoSuchBucket`, an uncoded 404 and a transport failure are unavailable.
 A successful zero-byte read is a present object.
 
-The [source replay handler](../../services/novel-service/src/application/handlers/mod.rs#L2465-L2510)
+The [source replay handler](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/services/novel-service/src/application/handlers/mod.rs#L2445-L2499)
 requires a retained key and configured storage. Missing source leads to
 re-upload guidance. A storage error leads to the storage retry guidance
 before the attempt ceiling. An invalid source, a processing budget failure
@@ -37,7 +37,7 @@ the stored failure guidance.
 ## Import attempts and the shelf
 
 [PublicImport.lean](PublicImport.lean) follows the
-[typed import classifier](../../services/novel-service/src/application/handlers/mod.rs#L1331-L1444).
+[typed import classifier](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/services/novel-service/src/application/handlers/mod.rs#L1331-L1444).
 Source and bounded-processing failures take precedence over provider
 guidance, then the Canon-specific and analysis-step failures. The nearest
 typed provider or analysis cause wins within its own group. Unrecognized
@@ -75,7 +75,7 @@ cargo test --locked -p integration-tests --test repository_contracts import_clai
 ```
 
 From `frontend`, run `pnpm test src/pages/shelf/ui/ShelfPage.test.tsx`.
-The commands use the [#828 typed guidance matrix](../../services/novel-service/src/application/handlers/mod.rs#L1447)
+The commands use the [#828 typed guidance matrix](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/services/novel-service/src/application/handlers/mod.rs#L1451-L1617)
 and the [#832 shelf action cases](../../frontend/src/pages/shelf/ui/ShelfPage.test.tsx).
 
 ## Narrative game rules
