@@ -66,6 +66,11 @@ requires canonical-name chapter evidence for the partial view. The complete
 view requires a valid record, known appearance, exact Ready progress, and a
 valid world summary. Alias appearance alone cannot authorize a partial view.
 
+## Cast first appearances
+
+[CastLookup](CastLookup.md) covers the order of the batch canonical pass and
+the alias fallback used by import and live H1 evaluation.
+
 ## Source rows and translation
 
 [CanonRows.lean](./CanonRows.lean) follows `source_chapters_for` and

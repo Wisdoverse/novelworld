@@ -17,7 +17,9 @@ use llm_client::{
 };
 use novel_service::domain::{
     entities::{
-        canon_story_model::CanonStoryModel, chapter::chapters_are_importable, character::Character,
+        canon_story_model::CanonStoryModel,
+        chapter::{chapters_are_importable, Chapter},
+        character::Character,
     },
     services::{
         canon_story_extractor,
@@ -1842,7 +1844,7 @@ fn character_chapter_in_range(character: &ExtractedCharacter, chapter_count: usi
 
 /// A relationship is provenance-proven only when it cites an in-range chapter
 /// that is not earlier than both endpoints' first appearances (endpoint
-/// chapters are source-verified in live mode via find_first_appearance and
+/// chapters are source-verified in live mode via first_appearances and
 /// curated in recorded fixtures). This grounds the citation in the source
 /// instead of trusting the provider's self-report. If either endpoint does
 /// not resolve to a known character (name or alias), the citation cannot be
@@ -2255,6 +2257,33 @@ fn request_failure(
     }
 }
 
+fn verified_extracted_characters(
+    novel_id: Uuid,
+    novel_title: &str,
+    extraction: &mut ExtractionResult,
+    chapters: &[Chapter],
+) -> Vec<Character> {
+    let appearances = character_extractor::first_appearances(&extraction.characters, chapters);
+    extraction
+        .characters
+        .iter_mut()
+        .zip(appearances)
+        .filter_map(|(extracted, appearance)| {
+            let appearance = appearance?;
+            let mut character = Character::from_extraction(
+                novel_id,
+                extracted,
+                &extraction.world_summary,
+                novel_title,
+            )?;
+            character.first_appearance_chapter = Some(appearance);
+            // Relationship provenance must use the source-verified chapter.
+            extracted.first_appearance_chapter = Some(appearance);
+            Some(character)
+        })
+        .collect()
+}
+
 async fn run_live(
     case: &PositiveCase,
     config: &RunConfig,
@@ -2395,34 +2424,8 @@ async fn run_live(
         trace: JudgeTrace::default(),
     })?;
 
-    let mut characters = Vec::new();
-    // Iterate by index so the source-verified first appearances can be
-    // written back into the extraction; provenance_scores must compare
-    // relationship citations against verified chapters, not the provider's
-    // self-reported ones.
-    for index in 0..extraction.characters.len() {
-        let extracted = &extraction.characters[index];
-        let Some(first_appearance) = character_extractor::find_first_appearance(
-            extracted,
-            &extraction.characters,
-            &chapters,
-        ) else {
-            continue;
-        };
-        let Some(mut character) = Character::from_extraction(
-            case.novel_id,
-            extracted,
-            &extraction.world_summary,
-            &case.novel_title,
-        ) else {
-            continue;
-        };
-        character.first_appearance_chapter = Some(first_appearance);
-        characters.push(character);
-        // Write the SOURCE-VERIFIED chapter back into the extraction so the
-        // relationship endpoint constraint compares against verified facts.
-        extraction.characters[index].first_appearance_chapter = Some(first_appearance);
-    }
+    let characters =
+        verified_extracted_characters(case.novel_id, &case.novel_title, &mut extraction, &chapters);
     if characters.is_empty() {
         return Err(LiveFailure {
             code: "no_source_verified_character",
@@ -3291,6 +3294,43 @@ mod tests {
         collections::VecDeque,
         sync::{Arc, Mutex},
     };
+
+    #[test]
+    fn live_cast_lookup_writes_verified_chapters_back_by_position() {
+        let novel_id = Uuid::nil();
+        let mut extraction: ExtractionResult = serde_json::from_value(serde_json::json!({
+            "characters": [
+                {"name": "Alice", "role": "protagonist", "aliases": [], "first_appearance_chapter": 1},
+                {"name": "Missing", "role": "supporting", "aliases": [], "first_appearance_chapter": 2},
+                {"name": "林月", "role": "supporting", "aliases": [], "first_appearance_chapter": 2}
+            ],
+            "world_summary": "A test world",
+            "genre": "fantasy",
+            "relationships": []
+        }))
+        .unwrap();
+        let chapters = [
+            Chapter::new(novel_id, 1, None, "林月站在桥上。".into()),
+            Chapter::new(novel_id, 2, None, "ALICE arrived.".into()),
+        ];
+        let characters =
+            verified_extracted_characters(novel_id, "Test", &mut extraction, &chapters);
+        assert_eq!(
+            characters
+                .iter()
+                .map(|character| (character.name.as_str(), character.first_appearance_chapter))
+                .collect::<Vec<_>>(),
+            [("Alice", Some(2)), ("林月", Some(1))]
+        );
+        assert_eq!(
+            extraction
+                .characters
+                .iter()
+                .map(|character| character.first_appearance_chapter)
+                .collect::<Vec<_>>(),
+            [Some(2), Some(2), Some(1)]
+        );
+    }
 
     fn fixture_contract() -> (PositiveCase, JudgeContract) {
         let corpus = load_corpus().unwrap();

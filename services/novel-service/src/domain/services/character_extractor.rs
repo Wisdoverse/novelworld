@@ -882,20 +882,59 @@ pub fn find_first_appearance(
     all_characters: &[ExtractedCharacter],
     chapters: &[Chapter],
 ) -> Option<i32> {
-    let known_names = all_characters
+    let known_names = known_source_names(all_characters);
+    first_chapter_containing(&character.name, &known_names, chapters)
+        .or_else(|| first_alias_appearance(character, &known_names, chapters))
+}
+
+pub fn first_appearances(
+    characters: &[ExtractedCharacter],
+    chapters: &[Chapter],
+) -> Vec<Option<i32>> {
+    let known_names = known_source_names(characters);
+    let mut appearances = vec![None; characters.len()];
+    let mut unresolved: Vec<_> = (0..characters.len()).collect();
+    for chapter in chapters {
+        if unresolved.is_empty() {
+            break;
+        }
+        let folded = std::cell::OnceCell::new();
+        unresolved.retain(|&index| {
+            let name = characters[index].name.trim();
+            if name_offset(&chapter.content, name, &known_names, Some(&folded)).is_some() {
+                appearances[index] = Some(chapter.chapter_number);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for index in unresolved {
+        appearances[index] = first_alias_appearance(&characters[index], &known_names, chapters);
+    }
+    appearances
+}
+
+fn known_source_names(characters: &[ExtractedCharacter]) -> HashSet<&str> {
+    characters
         .iter()
         .flat_map(|candidate| std::iter::once(&candidate.name).chain(&candidate.aliases))
         .map(|name| name.trim())
         .filter(|name| !name.is_empty())
-        .collect::<HashSet<_>>();
-    first_chapter_containing(&character.name, &known_names, chapters).or_else(|| {
-        character
-            .aliases
-            .iter()
-            .filter(|alias| alias.trim().chars().count() >= 2)
-            .filter_map(|alias| first_chapter_containing(alias, &known_names, chapters))
-            .min()
-    })
+        .collect()
+}
+
+fn first_alias_appearance(
+    character: &ExtractedCharacter,
+    known_names: &HashSet<&str>,
+    chapters: &[Chapter],
+) -> Option<i32> {
+    character
+        .aliases
+        .iter()
+        .filter(|alias| alias.trim().chars().count() >= 2)
+        .filter_map(|alias| first_chapter_containing(alias, known_names, chapters))
+        .min()
 }
 
 fn first_chapter_containing(
@@ -918,6 +957,15 @@ pub(crate) fn source_name_offset(
     name: &str,
     known_names: &HashSet<&str>,
 ) -> Option<usize> {
+    name_offset(text, name, known_names, None)
+}
+
+fn name_offset(
+    text: &str,
+    name: &str,
+    known_names: &HashSet<&str>,
+    folded: Option<&std::cell::OnceCell<String>>,
+) -> Option<usize> {
     let ascii = name.is_ascii();
     let first_width = name.chars().next()?.len_utf8();
     // A single non-ASCII scalar has no reliable lexical boundary. Treating it
@@ -928,7 +976,15 @@ pub(crate) fn source_name_offset(
         return None;
     }
     let name = source_match_case(name, ascii);
-    let text = source_match_case(text, ascii);
+    let text = match folded {
+        Some(folded) if ascii => {
+            Cow::Borrowed(folded.get_or_init(|| text.to_ascii_lowercase()).as_str())
+        }
+        _ => source_match_case(text, ascii),
+    };
+    if folded.is_some() && !text.contains(name.as_ref()) {
+        return None;
+    }
     let word_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
     let mut cursor = 0;
     let mut candidates = std::iter::from_fn(|| {
@@ -2248,6 +2304,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn batch_appearances_match_lexical_definition_in_slice_order() {
+        let cast = [
+            character("Ann", &["Night Watch", "Gate Guard", "A"], "supporting"),
+            character("Ann-Marie", &[], "supporting"),
+            character("李雷", &["老李"], "supporting"),
+            character("甲张张", &[], "supporting"),
+            character("张张", &[], "supporting"),
+            character("安", &["安"], "supporting"),
+            character("a张", &["𠮷张"], "supporting"),
+            character("", &["", "unknown"], "supporting"),
+        ];
+        let known_names = HashSet::from([
+            "Ann",
+            "Night Watch",
+            "Gate Guard",
+            "A",
+            "Ann-Marie",
+            "李雷",
+            "老李",
+            "甲张张",
+            "张张",
+            "安",
+            "a张",
+            "𠮷张",
+            "unknown",
+        ]);
+        let fragments = [
+            "",
+            "Ann-Marie _Ann",
+            "éaNNé 老李",
+            "Night Watch 平安",
+            "Gate Guard 李雷",
+            "甲张张张 a张 𠮷张",
+            "Night Watch Ann",
+        ];
+        assert_eq!(first_appearances(&cast, &[]), vec![None; cast.len()]);
+        assert!(first_appearances(&[], &[chapter(8, fragments[2])]).is_empty());
+        for first in fragments {
+            for second in fragments {
+                for third in fragments {
+                    let chapters = [chapter(8, first), chapter(2, second), chapter(8, third)];
+                    let first_match = |name: &str| {
+                        chapters.iter().find_map(|chapter| {
+                            definition_source_name_offset(
+                                &chapter.content,
+                                name.trim(),
+                                &known_names,
+                            )
+                            .map(|_| chapter.chapter_number)
+                        })
+                    };
+                    let expected = cast
+                        .iter()
+                        .map(|character| {
+                            first_match(&character.name).or_else(|| {
+                                character
+                                    .aliases
+                                    .iter()
+                                    .filter(|alias| alias.trim().chars().count() > 1)
+                                    .filter_map(|alias| first_match(alias))
+                                    .min()
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        first_appearances(&cast, &chapters),
+                        expected,
+                        "{first:?}, {second:?}, {third:?}"
+                    );
+                    assert_eq!(
+                        cast.iter()
+                            .map(|character| find_first_appearance(character, &cast, &chapters))
+                            .collect::<Vec<_>>(),
+                        expected,
+                    );
+                }
+            }
+        }
+        let external = character("Ann", &[], "supporting");
+        assert_eq!(
+            find_first_appearance(&external, &cast[1..], &[chapter(1, "Ann.")]),
+            Some(1)
+        );
     }
 
     #[test]
