@@ -1795,33 +1795,49 @@ mod tests {
         let first = "界。".repeat(12_000);
         let second = "The ending. ".repeat(2_000);
         let chapters = vec![
-            Chapter::new(novel_id, 1, None, first.clone()),
-            Chapter::new(novel_id, 2, None, second.clone()),
+            Chapter::new(novel_id, 1, None, first),
+            Chapter::new(novel_id, 2, None, second),
         ];
 
-        let chunks = build_scan_plan(&chapters).unwrap();
-        assert!(chunks.len() > 2);
-        assert!(chunks.iter().all(
-            |chunk| !chunk.content.is_empty() && chunk.content.len() <= MAX_SOURCE_CHUNK_BYTES
-        ));
-        assert_eq!(
-            chunks
-                .iter()
-                .filter(|chunk| chunk.chapter_number == 1)
-                .map(|chunk| chunk.content.as_str())
-                .collect::<String>(),
-            first
-        );
-        assert_eq!(
-            chunks
-                .iter()
-                .filter(|chunk| chunk.chapter_number == 2)
-                .map(|chunk| chunk.content.as_str())
-                .collect::<String>(),
-            second
-        );
-        assert_eq!(chunks.iter().filter(|chunk| chunk.is_final).count(), 1);
-        assert!(chunks.last().unwrap().is_final);
+        let generated = [3, 5, 8].map(|count| {
+            (1..=count)
+                .map(|number| {
+                    let text = ["Aé界🙂", "港口。🙂", "An ending. "][number as usize % 3];
+                    Chapter::new(
+                        novel_id,
+                        number,
+                        None,
+                        format!(
+                            "{number} {} end",
+                            text.repeat(5_000 + number as usize * 317)
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        for chapters in std::iter::once(chapters).chain(generated) {
+            let chunks = build_scan_plan(&chapters).unwrap();
+            assert!(chunks.len() > chapters.len());
+            assert_eq!(count_scan_chunks(&chapters).unwrap(), chunks.len());
+            let mut chunks_in_order = chunks.iter().peekable();
+            for chapter in chapters {
+                let mut reconstructed = String::new();
+                let mut index = 0;
+                while chunks_in_order
+                    .peek()
+                    .is_some_and(|chunk| chunk.chapter_number == chapter.chapter_number)
+                {
+                    let chunk = chunks_in_order.next().unwrap();
+                    assert_eq!(chunk.chunk_index, index);
+                    assert!(!chunk.content.is_empty() && chunk.content.len() <= 16_000);
+                    assert_eq!(chunk.is_final, chunks_in_order.peek().is_none());
+                    reconstructed.push_str(&chunk.content);
+                    index += 1;
+                }
+                assert_eq!(reconstructed, chapter.content);
+            }
+            assert!(chunks_in_order.next().is_none());
+        }
     }
 
     #[test]
@@ -2521,39 +2537,189 @@ mod tests {
             assert!(guidance.contains(example));
             assert!(!supplied.contains(example));
         }
+        assert_event_selection_input(supplied, &chunks, &event_positions(&chunks));
+    }
+
+    fn event_positions(chunks: &[(CanonSourceChunk, ChunkExtraction)]) -> Vec<(usize, usize)> {
+        chunks
+            .iter()
+            .enumerate()
+            .flat_map(|(owner, (_, extraction))| {
+                (0..extraction.events.len()).map(move |local| (owner, local))
+            })
+            .collect()
+    }
+
+    fn assert_event_selection_input(
+        supplied: &str,
+        chunks: &[(CanonSourceChunk, ChunkExtraction)],
+        positions: &[(usize, usize)],
+    ) {
+        let locate = |owner, local| {
+            positions
+                .iter()
+                .position(|&entry| entry == (owner, local))
+                .unwrap()
+        };
+        let death_links = chunks
+            .iter()
+            .enumerate()
+            .flat_map(|(owner, (_, extraction))| {
+                extraction
+                    .deaths
+                    .iter()
+                    .map(move |death| locate(owner, death.event_index))
+            })
+            .collect::<Vec<_>>();
         let input: serde_json::Value = serde_json::from_str(supplied).unwrap();
         assert!(input.get("candidates").is_none());
         let sources = input["source_chunks"].as_array().unwrap();
-        assert_eq!(sources.len(), 2);
-        for (position, source_chunk) in [0, 2].into_iter().enumerate() {
-            let (chunk, extraction) = &chunks[source_chunk];
-            assert_eq!(sources[position]["chapter_number"], chunk.chapter_number);
-            assert_eq!(sources[position]["chunk_index"], chunk.chunk_index);
-            assert_eq!(sources[position]["arc"], extraction.arc.title);
-            let candidates = sources[position]["candidates"].as_array().unwrap();
-            assert_eq!(candidates.len(), 2);
-            for (local_index, event) in extraction.events.iter().enumerate() {
-                let global_index = position * 2 + local_index;
-                let causes: Vec<usize> = if local_index == 0 {
-                    vec![]
-                } else {
-                    vec![position * 2]
-                };
+        let nonempty = chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, extraction))| !extraction.events.is_empty());
+        assert_eq!(sources.len(), nonempty.clone().count());
+        for (source, (owner, (chunk, extraction))) in sources.iter().zip(nonempty) {
+            assert_eq!(source["chapter_number"], chunk.chapter_number);
+            assert_eq!(source["chunk_index"], chunk.chunk_index);
+            assert_eq!(source["arc"], extraction.arc.title);
+            let candidates = source["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), extraction.events.len());
+            for (local, (candidate, event)) in candidates.iter().zip(&extraction.events).enumerate()
+            {
+                let global = locate(owner, local);
+                let causes = event
+                    .caused_by
+                    .iter()
+                    .map(|&cause| locate(owner, cause))
+                    .collect::<Vec<_>>();
                 assert_eq!(
-                    candidates[local_index],
+                    *candidate,
                     serde_json::json!({
-                        "index": global_index,
+                        "index": global,
                         "summary": event.summary,
                         "caused_by": causes,
                         "characters": event.characters,
                         "locations": event.locations,
                         "factions": event.factions,
-                        "death_linked": position == 1 && local_index == 0,
+                        "death_linked": death_links.contains(&global),
                         "evidence_excerpt": event.evidence.excerpt,
-                    })
+                    }),
+                    "positions {positions:?}, chunk {owner}, candidate {local}"
                 );
             }
         }
+    }
+
+    fn event_extractions_snapshot(chunks: &[(CanonSourceChunk, ChunkExtraction)]) -> String {
+        let extractions = chunks
+            .iter()
+            .map(|(_, extraction)| extraction)
+            .collect::<Vec<_>>();
+        serde_json::to_string(&extractions).unwrap()
+    }
+
+    fn event_selection_layout(sizes: [usize; 3]) -> Vec<(CanonSourceChunk, ChunkExtraction)> {
+        [(1, 0), (1, 1), (2, 0)]
+            .into_iter()
+            .zip(sizes)
+            .enumerate()
+            .map(|(owner, ((chapter_number, chunk_index), size))| {
+                let content = format!("Source {owner}.");
+                let is_final = owner == 2;
+                let mut extraction = base_extraction(&content, is_final);
+                extraction.arc.title = format!("Arc {owner}");
+                extraction.events = (0..size)
+                    .map(|local| {
+                        let mut event = extraction.events[0].clone();
+                        event.summary = format!("Event {owner}.{local}");
+                        event.caused_by = (0..local).collect();
+                        event
+                    })
+                    .collect();
+                if let Some(event_index) = size.checked_sub(1) {
+                    extraction.deaths.push(ExtractedDeath {
+                        character: "Hero".into(),
+                        event_index,
+                        description: "The hero dies.".into(),
+                        evidence: extracted_evidence(&content),
+                    });
+                }
+                (
+                    CanonSourceChunk {
+                        chapter_number,
+                        chunk_index,
+                        is_final,
+                        content,
+                    },
+                    extraction,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn event_selection_preserves_every_three_chunk_layout_and_group_boundary() {
+        let layouts = (0..=4).flat_map(|first| {
+            (0..=4).flat_map(move |middle| (0..=4).map(move |last| [first, middle, last]))
+        });
+        let mut layout_count = 0;
+        let mut prompt_count = 0;
+        let mut skipped_count = 0;
+        let mut local_count = 0;
+        let mut cross_count = 0;
+        let cross_chunk_error =
+            CanonExtractionError::shape("event groups cannot cross source chunks");
+        for sizes in layouts {
+            layout_count += 1;
+            let mut chunks = event_selection_layout(sizes);
+            let positions = event_positions(&chunks);
+            let prompt = build_event_selection_prompt("Novel", &chunks);
+            if positions.len() < 2 {
+                assert!(prompt.is_none(), "layout {sizes:?}");
+                skipped_count += 1;
+                continue;
+            }
+            prompt_count += 1;
+            let prompt = prompt.unwrap_or_else(|| panic!("missing prompt for layout {sizes:?}"));
+            let (_, supplied) = prompt.split_once("SELECTION_INPUT:\n").unwrap();
+            assert_event_selection_input(supplied, &chunks, &positions);
+            let before = event_extractions_snapshot(&chunks);
+            for (left, &(owner, _)) in positions.iter().enumerate() {
+                for (right, &(other_owner, _)) in positions.iter().enumerate().skip(left + 1) {
+                    let raw = format!(r#"{{"groups":[[{left},{right}]]}}"#);
+                    let parsed = parse_event_selection(&raw, &chunks);
+                    if owner == other_owner {
+                        assert_eq!(
+                            parsed.unwrap().groups,
+                            vec![vec![left, right]],
+                            "layout {sizes:?}"
+                        );
+                        local_count += 1;
+                    } else {
+                        assert_eq!(
+                            parsed.unwrap_err(),
+                            cross_chunk_error,
+                            "layout {sizes:?}, {raw}"
+                        );
+                        let selection = serde_json::from_str(&raw).unwrap();
+                        assert_eq!(
+                            apply_event_selection(&mut chunks, &selection).unwrap_err(),
+                            cross_chunk_error,
+                            "layout {sizes:?}, {raw}"
+                        );
+                        assert_eq!(
+                            event_extractions_snapshot(&chunks),
+                            before,
+                            "layout {sizes:?}, {raw}"
+                        );
+                        cross_count += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!((layout_count, prompt_count, skipped_count), (125, 121, 4));
+        assert_eq!((local_count, cross_count), (750, 1_500));
     }
 
     #[test]
@@ -2787,6 +2953,62 @@ mod tests {
                 .sum::<usize>(),
             12
         );
+
+        const BYTE_CAP: usize = 16_000;
+        for fill in ['x', '界'] {
+            let mut chunks = event_selection_layout([3, 3, 3]);
+            let initial = build_event_selection_prompt("Novel", &chunks).unwrap();
+            let width = fill.len_utf8();
+            let padding = BYTE_CAP - 1 - initial.len();
+            pad_event_summaries(&mut chunks, fill, padding / width);
+            chunks[2].1.events[2]
+                .summary
+                .push_str(&"x".repeat(padding % width));
+
+            let below = build_event_selection_prompt("Novel", &chunks).unwrap();
+            assert_eq!(below.len(), BYTE_CAP - 1, "fill {fill}");
+            assert_eq!(below.chars().count() == below.len(), fill.is_ascii());
+            chunks[2].1.events[2].summary.push('x');
+            let exact = build_event_selection_prompt("Novel", &chunks).unwrap();
+            assert_eq!(exact.len(), BYTE_CAP, "fill {fill}");
+
+            let last = &mut chunks[2].1.events[2].summary;
+            let before = serde_json::to_string(&last).unwrap().len();
+            last.push('x');
+            let after = serde_json::to_string(&last).unwrap().len();
+            assert_eq!(exact.len() - before + after, BYTE_CAP + 1, "fill {fill}");
+            let originals = event_extractions_snapshot(&chunks);
+            assert!(
+                build_event_selection_prompt("Novel", &chunks).is_none(),
+                "fill {fill}"
+            );
+            assert_eq!(
+                event_extractions_snapshot(&chunks),
+                originals,
+                "fill {fill}"
+            );
+        }
+    }
+
+    fn pad_event_summaries(
+        chunks: &mut [(CanonSourceChunk, ChunkExtraction)],
+        fill: char,
+        mut copies: usize,
+    ) {
+        let events: usize = chunks
+            .iter()
+            .map(|(_, extraction)| extraction.events.len())
+            .sum();
+        for (position, event) in chunks
+            .iter_mut()
+            .flat_map(|(_, extraction)| &mut extraction.events)
+            .enumerate()
+        {
+            let share = copies / (events - position);
+            event.summary.extend(std::iter::repeat_n(fill, share));
+            copies -= share;
+        }
+        assert_eq!(copies, 0);
     }
 
     #[test]
@@ -2829,17 +3051,8 @@ mod tests {
 
         // Pad the 26 ASCII summaries until the input is exactly the largest
         // one that v5 still accepted.
-        let mut padding = MAX_EVENT_SELECTION_PROMPT_BYTES - V5_FIXED_PROMPT_BYTES - input;
-        let events = chunks.len() * 2;
-        for (position, event) in chunks
-            .iter_mut()
-            .flat_map(|(_, extraction)| extraction.events.iter_mut())
-            .enumerate()
-        {
-            let share = padding / (events - position);
-            event.summary.push_str(&"x".repeat(share));
-            padding -= share;
-        }
+        let padding = MAX_EVENT_SELECTION_PROMPT_BYTES - V5_FIXED_PROMPT_BYTES - input;
+        pad_event_summaries(&mut chunks, 'x', padding);
         let (_, input) = measure(&chunks).expect("a v5-groupable input stays groupable");
         assert_eq!(
             input,

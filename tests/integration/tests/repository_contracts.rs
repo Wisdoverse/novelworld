@@ -8050,27 +8050,34 @@ async fn world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims() {
         .bind(claim.id)
         .fetch_one(&pool)
     };
+    let wrong_turn = Uuid::new_v4();
+    let confirm = || async {
+        let mut exact = None;
+        for mask in 0..8 {
+            let result = repo
+                .confirm_turn(
+                    [user_id, other_user_id][mask & 1],
+                    [novel_id, other_novel_id][(mask >> 1) & 1],
+                    [claim.id, wrong_turn][(mask >> 2) & 1],
+                )
+                .await
+                .unwrap();
+            if mask == 0 {
+                exact = Some(result.expect("exact scope must see the turn"));
+            } else {
+                assert!(
+                    result.is_none(),
+                    "scope mismatch {mask:03b} returned a turn"
+                );
+            }
+        }
+        exact.unwrap()
+    };
     let before = snapshot().await.unwrap();
-    let confirmation = repo
-        .confirm_turn(user_id, novel_id, claim.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let confirmation = confirm().await;
     assert_eq!(confirmation.status, WorldTurnStatus::InProgress);
     assert_eq!(confirmation.memory_projection_status, None);
     assert_eq!(confirmation.source_chapter_high_water, Some(2));
-    for (owner, novel, turn) in [
-        (other_user_id, novel_id, claim.id),
-        (user_id, other_novel_id, claim.id),
-        (other_user_id, other_novel_id, claim.id),
-        (user_id, novel_id, Uuid::new_v4()),
-    ] {
-        assert!(repo
-            .confirm_turn(owner, novel, turn)
-            .await
-            .unwrap()
-            .is_none());
-    }
     assert_eq!(snapshot().await.unwrap(), before);
 
     assert!(repo
@@ -8079,11 +8086,7 @@ async fn world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims() {
         .unwrap());
     let failed = snapshot().await.unwrap();
     for _ in 0..2 {
-        let confirmation = repo
-            .confirm_turn(user_id, novel_id, claim.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let confirmation = confirm().await;
         assert_eq!(confirmation.status, WorldTurnStatus::Failed);
         assert_eq!(confirmation.memory_projection_status, None);
         assert_eq!(
@@ -8094,14 +8097,7 @@ async fn world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims() {
     assert_eq!(snapshot().await.unwrap(), failed);
     assert_eq!(world_turn_acquire(&repo, &claim).await, attempt + 1);
     let reclaimed = snapshot().await.unwrap();
-    assert_eq!(
-        repo.confirm_turn(user_id, novel_id, claim.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        WorldTurnStatus::InProgress
-    );
+    assert_eq!(confirm().await.status, WorldTurnStatus::InProgress);
     assert_eq!(snapshot().await.unwrap(), reclaimed);
 
     sqlx::query("DELETE FROM users WHERE id = ANY($1)")
@@ -9039,8 +9035,23 @@ async fn world_turn_failed_key_reclaim_preserves_live_other_owner() {
 #[tokio::test]
 async fn world_turn_generated_journals_rebuild_each_reader_state() {
     let pool = connect_test_pool(4).await;
-    let (owner, novel) = seed_ready_novel(&pool, "world-turn", "World turn contract").await;
-    let reader = insert_test_user(&pool, "world-turn-reader").await;
+    let mut count = 0;
+    for mask in 0_u8..128 {
+        if mask.count_ones() == 3 {
+            check_reader_journal_order(
+                &pool,
+                std::array::from_fn(|step| usize::from((mask >> step) & 1)),
+            )
+            .await;
+            count += 1;
+        }
+    }
+    assert_eq!(count, 35);
+}
+
+async fn check_reader_journal_order(pool: &sqlx::PgPool, order: [usize; 7]) {
+    let (owner, novel) = seed_ready_novel(pool, "world-turn", "World turn contract").await;
+    let reader = insert_test_user(pool, "world-turn-reader").await;
     let catalog = NovelPgRepository::new(pool.clone());
     for user in [owner, reader] {
         catalog
@@ -9063,7 +9074,7 @@ async fn world_turn_generated_journals_rebuild_each_reader_state() {
     let mut histories: [Vec<(WorldTurnClaim, WorldTurnResult)>; 2] = [Vec::new(), Vec::new()];
 
     // Interleave distinct clocks and leave the other reader's projection pending.
-    for index in [0, 1, 1, 0, 1, 0, 0] {
+    for index in order {
         let user = users[index];
         let turn = histories[index].len();
         let other = 1 - index;
@@ -9239,6 +9250,23 @@ async fn world_turn_generated_journals_rebuild_each_reader_state() {
     for (index, mut rebuilt) in checkpoints.into_iter().enumerate() {
         let journal = repo.journal(users[index], novel, 100).await.unwrap();
         assert_eq!(journal.len(), histories[index].len());
+        for limit in 1..histories[index].len() {
+            assert_eq!(
+                repo.journal(users[index], novel, limit)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|entry| (entry.turn_number, entry.turn_id))
+                    .collect::<Vec<_>>(),
+                histories[index]
+                    .iter()
+                    .enumerate()
+                    .skip(histories[index].len() - limit)
+                    .map(|(offset, (request, _))| (offset as i64 + 1, request.id))
+                    .collect::<Vec<_>>(),
+                "reader {index}, limit {limit}, order {order:?}",
+            );
+        }
         for (offset, (entry, (request, completed))) in
             journal.iter().zip(&histories[index]).enumerate()
         {
@@ -9296,7 +9324,7 @@ async fn world_turn_generated_journals_rebuild_each_reader_state() {
     sqlx::query("DELETE FROM users WHERE id = $1 OR id = $2")
         .bind(reader)
         .bind(owner)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
 }
