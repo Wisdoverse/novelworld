@@ -1,6 +1,6 @@
 import { beforeEach as beforeLocaleTest } from 'vitest';
 import { setLocale } from '@/shared/lib/i18n';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AxiosError } from 'axios';
 import type { WorldSeries } from '@/shared/types';
@@ -379,6 +379,32 @@ describe('WorldSeriesDialog', () => {
     finish({ series_id: series.id, member_novel_ids: ['source-book', 'target-book'], background: '迟到的建议' });
     await waitFor(() => expect(mocks.previewSeriesBackground).toHaveBeenCalledOnce());
     expect((screen.getByLabelText('共享世界背景（最多 2000 字）') as HTMLTextAreaElement).value).toBe('用户自己写的背景');
+    expect(mocks.confirmBackground).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { changeSource: false, edit: false, expected: '迟到的来源书建议' },
+    { changeSource: true, edit: false, expected: '' },
+    { changeSource: false, edit: true, expected: '手动编辑' },
+    { changeSource: true, edit: true, expected: '手动编辑' },
+  ])('settles a held source draft with source change $changeSource and edit $edit', async ({
+    changeSource, edit, expected,
+  }) => {
+    const draft = { source_novel_id: source.id, canon_model_version: 2, background: '迟到的来源书建议' };
+    let finish!: (result: typeof draft) => void;
+    mocks.previewBackground.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    renderDialog();
+    fireEvent.click(screen.getByRole('button', { name: '创建系列' }));
+    const selector = screen.getByLabelText('系列来源书（未来 D20 规则来源）');
+    const background = screen.getByLabelText('共享世界背景（最多 2000 字）') as HTMLTextAreaElement;
+    fireEvent.change(selector, { target: { value: source.id } });
+    fireEvent.click(screen.getByRole('button', { name: '填入来源书背景初稿（可能含后文）' }));
+    expect(mocks.previewBackground).toHaveBeenCalledExactlyOnceWith(source.id);
+    if (edit) fireEvent.change(background, { target: { value: '手动编辑' } });
+    if (changeSource) fireEvent.change(selector, { target: { value: target.id } });
+    await act(async () => { finish(draft); });
+    expect(background.value).toBe(expected);
+    expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.confirmBackground).not.toHaveBeenCalled();
   });
 
