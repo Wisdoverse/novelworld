@@ -9649,6 +9649,7 @@ struct SummaryLostAck {
     repository: PgChatRepository,
     dispatch: bool,
     save: bool,
+    previous_owner: Option<agent_service::domain::repositories::SummaryWindow>,
 }
 
 #[async_trait::async_trait]
@@ -9662,7 +9663,14 @@ impl agent_service::domain::repositories::SummaryWindowRepository for SummaryLos
         &self,
         window: &agent_service::domain::repositories::SummaryWindow,
     ) -> anyhow::Result<Option<agent_service::domain::repositories::SummaryWindow>> {
-        self.repository.claim_window(window).await
+        let owner = self.repository.claim_window(window).await?;
+        if let Some(stale) = self.previous_owner.as_ref().filter(|_| owner.is_some()) {
+            assert!(
+                !self.repository.start_summary_dispatch(stale).await?,
+                "previous owner must not dispatch the reclaimed window"
+            );
+        }
+        Ok(owner)
     }
     async fn defer_window(
         &self,
@@ -9682,7 +9690,10 @@ impl agent_service::domain::repositories::SummaryWindowRepository for SummaryLos
         window: &agent_service::domain::repositories::SummaryWindow,
     ) -> anyhow::Result<bool> {
         let changed = self.repository.start_summary_dispatch(window).await?;
-        anyhow::ensure!(!self.dispatch, "synthetic lost dispatch ACK");
+        if self.dispatch {
+            assert!(changed);
+            anyhow::bail!("synthetic lost dispatch ACK");
+        }
         Ok(changed)
     }
     async fn finish_summary(
@@ -9691,7 +9702,10 @@ impl agent_service::domain::repositories::SummaryWindowRepository for SummaryLos
         memory: &Memory,
     ) -> anyhow::Result<bool> {
         let changed = self.repository.finish_summary(window, memory).await?;
-        anyhow::ensure!(!self.save, "synthetic lost save ACK");
+        if self.save {
+            assert!(changed);
+            anyhow::bail!("synthetic lost save ACK");
+        }
         Ok(changed)
     }
     async fn fail_summary(
@@ -9706,57 +9720,228 @@ impl agent_service::domain::repositories::SummaryWindowRepository for SummaryLos
 #[tokio::test]
 async fn summary_worker_lost_ack_never_creates_a_second_logical_call() {
     let _summary_test = SUMMARY_TEST_LOCK.lock().await;
-    use agent_service::domain::repositories::SummaryWindowRepository;
+    use agent_service::domain::repositories::{
+        SummaryOutcome, SummaryWindow, SummaryWindowRepository,
+    };
     let pool = connect_test_pool(5).await;
     let (_, stopped) = tokio::sync::watch::channel(false);
-    for dispatch in [true, false] {
+    #[derive(Clone, Copy, Debug)]
+    enum Release {
+        Expire,
+        Defer,
+    }
+    let words: [&[Release]; 7] = [
+        &[],
+        &[Release::Expire],
+        &[Release::Defer],
+        &[Release::Expire, Release::Expire],
+        &[Release::Expire, Release::Defer],
+        &[Release::Defer, Release::Expire],
+        &[Release::Defer, Release::Defer],
+    ];
+    let histories = words.into_iter().flat_map(|word| {
+        [(true, false), (false, true), (false, false)]
+            .into_iter()
+            .map(move |(dispatch, save)| (word, dispatch, save))
+    });
+    let expected_input = (1..=10)
+        .flat_map(|number| {
+            ["user", "character"].map(move |role| format!("{role}: window-1-turn-{number}-{role}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    const RESULT: &str = "One durable summary of the original ten turns.";
+    for (word, dispatch, save) in histories {
         let scope = summary_test_scope(&pool).await;
         let repository = PgChatRepository::new(pool.clone());
-        for number in 1..=10 {
+        for number in 1..10 {
             commit_summary_test_turn(&repository, scope, number, 1, false).await;
         }
+        let (last, _) = commit_summary_test_turn(&repository, scope, 10, 1, false).await;
+        let due = async || {
+            repository
+                .due_windows()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|w| w.user_id == scope.0)
+        };
+        let original = due().await.unwrap();
+        assert_eq!(
+            (
+                original.id,
+                original.user_id,
+                original.novel_id,
+                original.character_id,
+                original.sequence,
+                original.attempt
+            ),
+            (last.id, scope.0, scope.1, scope.2, 10, 0)
+        );
+        let at_attempt = |attempt| SummaryWindow {
+            attempt,
+            ..original.clone()
+        };
+        let mut candidate = original.clone();
+        let mut previous_owner = None;
+        let expire = async |attempt| {
+            assert_eq!(sqlx::query(
+                "UPDATE chat_turns SET summary_lease_expires_at=NOW()-INTERVAL '1 second' \
+                 WHERE id=$1 AND summary_claim_attempt=$2 AND summary_state IN ('claimed','dispatched')"
+            ).bind(original.id).bind(attempt).execute(&pool).await.unwrap().rows_affected(), 1);
+        };
+        for release in word {
+            let owner = repository.claim_window(&candidate).await.unwrap().unwrap();
+            assert_eq!(owner, at_attempt(candidate.attempt + 1));
+            if let Some(stale) = &previous_owner {
+                assert!(!repository.start_summary_dispatch(stale).await.unwrap());
+            }
+            match release {
+                Release::Expire => expire(owner.attempt).await,
+                Release::Defer => {
+                    assert!(repository.defer_window(&owner, true).await.unwrap());
+                    assert!(due().await.is_none());
+                    assert_eq!(
+                        sqlx::query(
+                            "UPDATE chat_turns SET summary_next_attempt_at=NOW() \
+                         WHERE id=$1 AND summary_state='pending' AND summary_claim_attempt=$2"
+                        )
+                        .bind(owner.id)
+                        .bind(owner.attempt)
+                        .execute(&pool)
+                        .await
+                        .unwrap()
+                        .rows_affected(),
+                        1
+                    );
+                }
+            }
+            assert!(!repository.start_summary_dispatch(&owner).await.unwrap());
+            assert!(!repository.defer_window(&owner, true).await.unwrap());
+            assert!(!repository
+                .fail_summary(&owner, SummaryOutcome::SourceInvalid)
+                .await
+                .unwrap());
+            assert_eq!(due().await, Some(at_attempt(owner.attempt)));
+            assert!(
+                repository.claim_window(&candidate).await.unwrap().is_none(),
+                "stale pending observation must not reclaim a due window"
+            );
+            candidate = at_attempt(owner.attempt);
+            previous_owner = Some(owner);
+        }
+
         let summary = Arc::new(RecordingSummary {
             inputs: Mutex::new(vec![]),
             fail: false,
-            output: None,
+            output: Some(RESULT.into()),
         });
         let handler = summary_test_handler(&pool, scope, summary.clone());
         let lost = SummaryLostAck {
             repository: PgChatRepository::new(pool.clone()),
             dispatch,
-            save: !dispatch,
+            save,
+            previous_owner,
         };
-        assert!(handler
-            .recover_summary_windows(&lost, &stopped)
+        let read_state = async || {
+            sqlx::query_as::<_, (Uuid, i64, Uuid, i64, String, Option<String>, bool)>(
+                "SELECT id, summary_sequence, summary_memory_id, summary_claim_attempt,
+                        summary_state, summary_failure_code, summary_lease_expires_at IS NOT NULL
+                 FROM chat_turns WHERE user_id=$1 AND summary_sequence=10",
+            )
+            .bind(scope.0)
+            .fetch_one(&pool)
             .await
-            .is_err());
+            .unwrap()
+        };
+        let attempt = candidate.attempt + 1;
+        let expected_state = |phase: &str, failure: Option<&str>, leased| {
+            (
+                original.id,
+                original.sequence,
+                original.memory_id,
+                attempt,
+                phase.to_owned(),
+                failure.map(str::to_owned),
+                leased,
+            )
+        };
+        let read_memory = async || {
+            sqlx::query_as::<
+                _,
+                (
+                    Uuid,
+                    Uuid,
+                    Uuid,
+                    String,
+                    String,
+                    i16,
+                    Option<i32>,
+                    Option<i32>,
+                ),
+            >(
+                "SELECT id, novel_id, character_id, layer::text, content, importance, chapter_number,
+                        persona_source_chapter_high_water FROM character_memories WHERE user_id=$1",
+            )
+            .bind(scope.0)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let expected_memory = (!dispatch).then_some((
+            original.memory_id,
+            scope.1,
+            scope.2,
+            "mid".to_owned(),
+            RESULT.to_owned(),
+            6,
+            Some(1),
+            Some(1),
+        ));
+        assert!(read_memory().await.is_empty());
+        let result = handler.recover_summary_windows(&lost, &stopped).await;
+        match (dispatch, save) {
+            (true, _) => assert_eq!(
+                result.unwrap_err().to_string(),
+                "synthetic lost dispatch ACK"
+            ),
+            (_, true) => assert_eq!(result.unwrap_err().to_string(), "synthetic lost save ACK"),
+            _ => result.unwrap(),
+        }
+        let before = expected_state(
+            if dispatch { "dispatched" } else { "saved" },
+            None,
+            dispatch,
+        );
+        let expected_calls = (!dispatch).then_some(expected_input.clone());
+        assert_eq!(read_state().await, before, "{word:?}");
+        assert_eq!(read_memory().await, expected_memory.as_slice());
+        assert_eq!(*summary.inputs.lock().unwrap(), expected_calls.as_slice());
+
         handler
             .recover_summary_windows(&repository, &stopped)
             .await
             .unwrap();
-        assert_eq!(summary.inputs.lock().unwrap().len(), usize::from(!dispatch));
-        let state: (String,) = sqlx::query_as(
-            "SELECT summary_state FROM chat_turns WHERE user_id=$1 AND summary_sequence=10",
-        )
-        .bind(scope.0)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(state.0, if dispatch { "dispatched" } else { "saved" });
+        assert_eq!(read_state().await, before);
         if dispatch {
-            sqlx::query("UPDATE chat_turns SET summary_lease_expires_at=NOW()-INTERVAL '1 second' WHERE user_id=$1 AND summary_state='dispatched'")
-                .bind(scope.0).execute(&pool).await.unwrap();
+            expire(attempt).await;
+        }
+        let restarted = PgChatRepository::new(pool.clone());
+        for _ in 0..2 {
             handler
-                .recover_summary_windows(&repository, &stopped)
+                .recover_summary_windows(&restarted, &stopped)
                 .await
                 .unwrap();
-            assert!(repository
-                .due_windows()
-                .await
-                .unwrap()
-                .iter()
-                .all(|w| w.user_id != scope.0));
-            assert!(summary.inputs.lock().unwrap().is_empty());
+            assert!(due().await.is_none());
+            assert!(restarted.claim_window(&candidate).await.unwrap().is_none());
+            assert_eq!(read_memory().await, expected_memory.as_slice());
+            assert_eq!(*summary.inputs.lock().unwrap(), expected_calls.as_slice());
+            let terminal = if dispatch {
+                expected_state("unknown", Some("dispatch_unknown"), false)
+            } else {
+                before.clone()
+            };
+            assert_eq!(read_state().await, terminal);
         }
         delete_fixture_user(&pool, scope.0).await;
     }

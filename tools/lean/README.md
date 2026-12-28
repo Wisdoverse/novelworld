@@ -139,6 +139,14 @@ source identity and Mid ID. Successful writes assume valid payloads and
 eligibility checks. Transport retries, provider execution, and scheduling
 among windows are outside the model.
 
+Each claimed but unsent round returns to pending by expiring and sweeping
+the claim or deferring it. `unsent_releases_preserve_enrollment` preserves
+the window and Mid ID and advances the attempt once per round with zero
+dispatch marks, calls, and writes. The at-most-one call bound applies to
+any suffix. The model omits the database lease and retry timestamps.
+The PostgreSQL test makes only the claimed lease, dispatched lease, or
+pending retry due, then observes the real worker and its recording summarizer.
+
 Removing the exclusion for a swept dispatch permits another claim. The
 repository suite covers lost acknowledgements and both sweep paths.
 
