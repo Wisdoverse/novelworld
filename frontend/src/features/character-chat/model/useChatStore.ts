@@ -27,12 +27,9 @@ interface FailedChatTurn extends ChatTurn {
 interface ChatState {
   messages: Record<string, ChatMessage[]>;
   streamingText: Record<string, string>;
-  isStreaming: Record<string, boolean>;
   cancelStream: Record<string, (() => void) | null>;
-  activeTurnId: Record<string, string | undefined>;
   activeTurn: Record<string, ChatTurn | undefined>;
   failedTurn: Record<string, FailedChatTurn | undefined>;
-  sessionGeneration: number;
 
   sendMessage: (params: {
     characterId: string;
@@ -54,17 +51,21 @@ export const chatSessionKey = (characterId: string, readerIdentityScope: string)
   `${characterId}:${readerIdentityScope}`;
 
 export const useChatStore = create<ChatState>((set, get) => {
-  const startTurn = (turn: ChatTurn, generation: number) => {
+  const activateTurn = (state: ChatState, turn: ChatTurn) => ({
+    streamingText: { ...state.streamingText, [turn.sessionKey]: '' },
+    cancelStream: { ...state.cancelStream, [turn.sessionKey]: null },
+    activeTurn: { ...state.activeTurn, [turn.sessionKey]: turn },
+    failedTurn: { ...state.failedTurn, [turn.sessionKey]: undefined },
+  });
+
+  const startTurn = (turn: ChatTurn) => {
     const { characterId, sessionKey, turnId, payload } = turn;
     const cancel = createChatStream({
       characterId,
       turnId,
       payload,
       onChunk: chunk => set(state => {
-        if (
-          state.sessionGeneration !== generation
-          || state.activeTurnId[sessionKey] !== turnId
-        ) return state;
+        if (state.activeTurn[sessionKey] !== turn) return state;
         return {
           streamingText: {
             ...state.streamingText,
@@ -73,20 +74,13 @@ export const useChatStore = create<ChatState>((set, get) => {
         };
       }),
       onRetry: () => set(state => {
-        if (
-          state.sessionGeneration !== generation
-          || state.activeTurnId[sessionKey] !== turnId
-        ) return state;
+        if (state.activeTurn[sessionKey] !== turn) return state;
         return {
           streamingText: { ...state.streamingText, [sessionKey]: '' },
         };
       }),
       onDone: result => set(state => {
-        if (
-          result.turnId !== turnId
-          || state.sessionGeneration !== generation
-          || state.activeTurnId[sessionKey] !== turnId
-        ) return state;
+        if (state.activeTurn[sessionKey] !== turn || result.turnId !== turnId) return state;
         const finalText = state.streamingText[sessionKey] || '';
         const characterMessage: ChatMessage = {
           id: crypto.randomUUID(),
@@ -103,23 +97,16 @@ export const useChatStore = create<ChatState>((set, get) => {
             [sessionKey]: [...(state.messages[sessionKey] || []), characterMessage],
           },
           streamingText: { ...state.streamingText, [sessionKey]: '' },
-          isStreaming: { ...state.isStreaming, [sessionKey]: false },
           cancelStream: { ...state.cancelStream, [sessionKey]: null },
-          activeTurnId: { ...state.activeTurnId, [sessionKey]: undefined },
           activeTurn: { ...state.activeTurn, [sessionKey]: undefined },
           failedTurn: { ...state.failedTurn, [sessionKey]: undefined },
         };
       }),
       onError: error => set(state => {
-        if (
-          state.sessionGeneration !== generation
-          || state.activeTurnId[sessionKey] !== turnId
-        ) return state;
+        if (state.activeTurn[sessionKey] !== turn) return state;
         return {
           streamingText: { ...state.streamingText, [sessionKey]: '' },
-          isStreaming: { ...state.isStreaming, [sessionKey]: false },
           cancelStream: { ...state.cancelStream, [sessionKey]: null },
-          activeTurnId: { ...state.activeTurnId, [sessionKey]: undefined },
           activeTurn: { ...state.activeTurn, [sessionKey]: undefined },
           failedTurn: { ...state.failedTurn, [sessionKey]: { ...turn, error } },
         };
@@ -127,11 +114,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     });
 
     set(state => {
-      if (
-        state.sessionGeneration !== generation
-        || state.activeTurnId[sessionKey] !== turnId
-        || !state.isStreaming[sessionKey]
-      ) return state;
+      if (state.activeTurn[sessionKey] !== turn) return state;
       return {
         cancelStream: { ...state.cancelStream, [sessionKey]: cancel },
       };
@@ -141,12 +124,9 @@ export const useChatStore = create<ChatState>((set, get) => {
   return {
     messages: {},
     streamingText: {},
-    isStreaming: {},
     cancelStream: {},
-    activeTurnId: {},
     activeTurn: {},
     failedTurn: {},
-    sessionGeneration: 0,
 
     addMessage: (sessionKey, message) => set(state => ({
       messages: {
@@ -161,16 +141,13 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     reset: () => {
       Object.values(get().cancelStream).forEach(cancel => cancel?.());
-      set(state => ({
+      set({
         messages: {},
         streamingText: {},
-        isStreaming: {},
         cancelStream: {},
-        activeTurnId: {},
         activeTurn: {},
         failedTurn: {},
-        sessionGeneration: state.sessionGeneration + 1,
-      }));
+      });
     },
 
     sendMessage: ({
@@ -213,21 +190,15 @@ export const useChatStore = create<ChatState>((set, get) => {
         chapter_context: currentChapter,
         created_at: new Date().toISOString(),
       };
-      const generation = get().sessionGeneration;
 
       set(state => ({
         messages: {
           ...state.messages,
           [sessionKey]: [...(state.messages[sessionKey] || []), userMessage],
         },
-        streamingText: { ...state.streamingText, [sessionKey]: '' },
-        isStreaming: { ...state.isStreaming, [sessionKey]: true },
-        cancelStream: { ...state.cancelStream, [sessionKey]: null },
-        activeTurnId: { ...state.activeTurnId, [sessionKey]: turn.turnId },
-        activeTurn: { ...state.activeTurn, [sessionKey]: turn },
-        failedTurn: { ...state.failedTurn, [sessionKey]: undefined },
+        ...activateTurn(state, turn),
       }));
-      startTurn(turn, generation);
+      startTurn(turn);
       return true;
     },
 
@@ -241,16 +212,8 @@ export const useChatStore = create<ChatState>((set, get) => {
         characterId: failed.characterId,
         payload: failed.payload,
       };
-      const generation = get().sessionGeneration;
-      set(state => ({
-        streamingText: { ...state.streamingText, [sessionKey]: '' },
-        isStreaming: { ...state.isStreaming, [sessionKey]: true },
-        cancelStream: { ...state.cancelStream, [sessionKey]: null },
-        activeTurnId: { ...state.activeTurnId, [sessionKey]: turn.turnId },
-        activeTurn: { ...state.activeTurn, [sessionKey]: turn },
-        failedTurn: { ...state.failedTurn, [sessionKey]: undefined },
-      }));
-      startTurn(turn, generation);
+      set(state => activateTurn(state, turn));
+      startTurn(turn);
     },
 
     discardFailedTurn: (sessionKey, turnId) => set(state => {
@@ -272,9 +235,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       state.cancelStream[sessionKey]?.();
       set(current => ({
         streamingText: { ...current.streamingText, [sessionKey]: '' },
-        isStreaming: { ...current.isStreaming, [sessionKey]: false },
         cancelStream: { ...current.cancelStream, [sessionKey]: null },
-        activeTurnId: { ...current.activeTurnId, [sessionKey]: undefined },
         activeTurn: { ...current.activeTurn, [sessionKey]: undefined },
         failedTurn: {
           ...current.failedTurn,

@@ -91,6 +91,18 @@ consistent choice projection, and atomic decisions under the shared
 world-state lock. It starts at the initial clock with no legacy rows. Its
 journal stores the newest entry first.
 
+The `scoped_run` law projects any routed action sequence to one reader and
+novel and preserves the order of its local decisions. It assumes distinct
+reader and novel pairs map to distinct keys and each step acts atomically on
+one local state. The journal and confirmation selection checks are separate
+repository tests at `84e2c7f2bc565c29fe09c27b281d01f4ca3094bb`. The law
+does not establish PostgreSQL isolation, scheduling or liveness.
+
+```sh
+cargo test --locked -p integration-tests --test repository_contracts world_turn_generated_journals_rebuild_each_reader_state
+cargo test --locked -p integration-tests --test repository_contracts world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims
+```
+
 [`project_journey_memory` and `reconcile_pending_memory_projections_once`](../../services/narrative-service/src/application/handlers/mod.rs)
 use the committed turn to recover pending memory. The fact write follows
 [`save_permanent_memory`](../../services/agent-service/src/domain/services/memory_manager.rs)
