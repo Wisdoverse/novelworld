@@ -1825,33 +1825,49 @@ mod tests {
         let first = "界。".repeat(12_000);
         let second = "The ending. ".repeat(2_000);
         let chapters = vec![
-            Chapter::new(novel_id, 1, None, first.clone()),
-            Chapter::new(novel_id, 2, None, second.clone()),
+            Chapter::new(novel_id, 1, None, first),
+            Chapter::new(novel_id, 2, None, second),
         ];
 
-        let chunks = build_scan_plan(&chapters).unwrap();
-        assert!(chunks.len() > 2);
-        assert!(chunks.iter().all(
-            |chunk| !chunk.content.is_empty() && chunk.content.len() <= MAX_SOURCE_CHUNK_BYTES
-        ));
-        assert_eq!(
-            chunks
-                .iter()
-                .filter(|chunk| chunk.chapter_number == 1)
-                .map(|chunk| chunk.content.as_str())
-                .collect::<String>(),
-            first
-        );
-        assert_eq!(
-            chunks
-                .iter()
-                .filter(|chunk| chunk.chapter_number == 2)
-                .map(|chunk| chunk.content.as_str())
-                .collect::<String>(),
-            second
-        );
-        assert_eq!(chunks.iter().filter(|chunk| chunk.is_final).count(), 1);
-        assert!(chunks.last().unwrap().is_final);
+        let generated = [3, 5, 8].map(|count| {
+            (1..=count)
+                .map(|number| {
+                    let text = ["Aé界🙂", "港口。🙂", "An ending. "][number as usize % 3];
+                    Chapter::new(
+                        novel_id,
+                        number,
+                        None,
+                        format!(
+                            "{number} {} end",
+                            text.repeat(5_000 + number as usize * 317)
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        for chapters in std::iter::once(chapters).chain(generated) {
+            let chunks = build_scan_plan(&chapters).unwrap();
+            assert!(chunks.len() > chapters.len());
+            assert_eq!(count_scan_chunks(&chapters).unwrap(), chunks.len());
+            let mut chunks_in_order = chunks.iter().peekable();
+            for chapter in chapters {
+                let mut reconstructed = String::new();
+                let mut index = 0;
+                while chunks_in_order
+                    .peek()
+                    .is_some_and(|chunk| chunk.chapter_number == chapter.chapter_number)
+                {
+                    let chunk = chunks_in_order.next().unwrap();
+                    assert_eq!(chunk.chunk_index, index);
+                    assert!(!chunk.content.is_empty() && chunk.content.len() <= 16_000);
+                    assert_eq!(chunk.is_final, chunks_in_order.peek().is_none());
+                    reconstructed.push_str(&chunk.content);
+                    index += 1;
+                }
+                assert_eq!(reconstructed, chapter.content);
+            }
+            assert!(chunks_in_order.next().is_none());
+        }
     }
 
     #[test]
