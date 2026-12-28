@@ -1058,7 +1058,7 @@ mod tests {
     fn adjudication_uses_extended_targets_locations_and_rules_without_changing_origin() {
         use crate::domain::entities::narrative_node::WorldState;
         use crate::domain::entities::world_session::{
-            WorldCharacterRef, WorldEntityRef, WorldEntryContext, WorldRuleRef,
+            CharacterGoalRef, WorldCharacterRef, WorldEntityRef, WorldEntryContext, WorldRuleRef,
         };
         use crate::domain::entities::world_source::{
             SourceDefinition, WorldSourceCommand, WorldSourceDelta,
@@ -1067,7 +1067,7 @@ mod tests {
         let novel = Uuid::new_v4();
         let actor = Uuid::new_v4();
         let template = series_template(novel);
-        let mut player = PlayerEntity::new_with_rules(
+        let player = PlayerEntity::new_with_rules(
             Uuid::new_v4(),
             novel,
             1,
@@ -1093,11 +1093,19 @@ mod tests {
             scheduled_events: vec![],
             character_goals: vec![],
         };
+        let entity = |id: &str, name: &str| SourceDefinition {
+            definition: WorldEntityRef {
+                id: id.into(),
+                name: name.into(),
+            },
+            source_chapters: vec![2],
+        };
         let mut state = WorldState::new(player.user_id, novel);
         state.state["player_entity"] = serde_json::to_value(&player).unwrap();
         state
             .start_open_world_with_rules(&entry, Some(&template))
             .unwrap();
+        let unextended = state.open_world().unwrap().unwrap();
         state
             .extend_world_source(
                 &WorldSourceCommand {
@@ -1117,13 +1125,7 @@ mod tests {
                         },
                         source_chapters: vec![2],
                     }],
-                    locations: vec![SourceDefinition {
-                        definition: WorldEntityRef {
-                            id: "market".into(),
-                            name: "夜市".into(),
-                        },
-                        source_chapters: vec![2],
-                    }],
+                    locations: vec![entity("market", "夜市"), entity("shared", "石桥")],
                     hard_rules: vec![SourceDefinition {
                         definition: WorldRuleRef {
                             id: "night-silence".into(),
@@ -1132,32 +1134,117 @@ mod tests {
                         source_chapters: vec![2],
                     }],
                     factions: vec![],
-                    threads: vec![],
+                    threads: vec![
+                        entity("trail", "守夜人的线索"),
+                        entity("shared", "石桥旧案"),
+                    ],
                     scheduled_events: vec![],
-                    character_goals: vec![],
+                    character_goals: vec![SourceDefinition {
+                        definition: CharacterGoalRef {
+                            id: "keep-watch".into(),
+                            character_id: actor,
+                            description: "守护夜市".into(),
+                            source_chapters: vec![2],
+                        },
+                        source_chapters: vec![2],
+                    }],
                 },
             )
             .unwrap();
         let session = state.open_world().unwrap().unwrap();
-        player.location_id = Some("market".into());
-        for (kind, target_id, target_name) in [
-            (WorldActionKind::Converse, actor.to_string(), "守夜人"),
-            (WorldActionKind::Travel, "market".into(), "夜市"),
-        ] {
-            let action = WorldAction {
-                kind,
-                target_id: Some(target_id),
-                intent: "谨慎行动".into(),
+        let adjudicate =
+            |session: &WorldSession, kind, target: Option<&str>, location: Option<&str>| {
+                let action = WorldAction {
+                    kind,
+                    target_id: target.map(str::to_owned),
+                    intent: "谨慎行动".into(),
+                };
+                let mut active_player = player.clone();
+                active_player.location_id = location.map(str::to_owned);
+                let check = resolve_action_check(&template, &active_player.rules, kind, 10)
+                    .unwrap()
+                    .with_pending_adjudication();
+                build_action_adjudication_context(&active_player, session, &action, &check)
             };
-            let check = resolve_action_check(&template, &player.rules, kind, 10)
-                .unwrap()
-                .with_pending_adjudication();
-            let context = build_action_adjudication_context(&player, &session, &action, &check)
-                .expect("newly admitted targets must receive semantic adjudication");
-            assert_eq!(context.target.as_deref(), Some(target_name));
-            assert_eq!(context.location.as_deref(), Some("夜市"));
-            assert_eq!(context.hard_rules, vec!["夜市禁止高声说话。"]);
+        let empty_context =
+            adjudicate(&unextended, WorldActionKind::PursueGoal, None, None).unwrap();
+        assert!(empty_context.hard_rules.is_empty());
+        let actor = actor.to_string();
+        for (kind, target_id, target_name) in [
+            (
+                WorldActionKind::Converse,
+                Some(actor.as_str()),
+                Some("守夜人"),
+            ),
+            (WorldActionKind::Ally, Some(actor.as_str()), Some("守夜人")),
+            (
+                WorldActionKind::Oppose,
+                Some(actor.as_str()),
+                Some("守夜人"),
+            ),
+            (WorldActionKind::Travel, Some("market"), Some("夜市")),
+            (
+                WorldActionKind::AdvanceThread,
+                Some("trail"),
+                Some("守夜人的线索"),
+            ),
+            (
+                WorldActionKind::ResolveThread,
+                Some("trail"),
+                Some("守夜人的线索"),
+            ),
+            (WorldActionKind::Investigate, Some("market"), Some("夜市")),
+            (
+                WorldActionKind::Investigate,
+                Some("trail"),
+                Some("守夜人的线索"),
+            ),
+            (
+                WorldActionKind::PursueGoal,
+                Some("keep-watch"),
+                Some("守护夜市"),
+            ),
+            (WorldActionKind::PursueGoal, None, None),
+        ] {
+            for (location_id, location_name) in [(Some("market"), Some("夜市")), (None, None)] {
+                let context = adjudicate(&session, kind, target_id, location_id)
+                    .expect("newly admitted targets must receive semantic adjudication");
+                assert_eq!(context.kind, kind);
+                assert_eq!(context.target.as_deref(), target_name, "{kind:?}");
+                assert_eq!(context.location.as_deref(), location_name, "{kind:?}");
+                assert_eq!(context.hard_rules, ["夜市禁止高声说话。"]);
+            }
+            if kind != WorldActionKind::PursueGoal {
+                assert!(
+                    adjudicate(&session, kind, None, Some("market")).is_none(),
+                    "{kind:?}"
+                );
+            }
         }
+        let unknown_actor = Uuid::new_v4().to_string();
+        for (kind, target) in [
+            (WorldActionKind::Converse, "market"),
+            (WorldActionKind::Ally, unknown_actor.as_str()),
+            (WorldActionKind::Oppose, unknown_actor.as_str()),
+            (WorldActionKind::Travel, "trail"),
+            (WorldActionKind::AdvanceThread, "market"),
+            (WorldActionKind::ResolveThread, "market"),
+            (WorldActionKind::Investigate, "shared"),
+            (WorldActionKind::Investigate, "keep-watch"),
+            (WorldActionKind::PursueGoal, "trail"),
+        ] {
+            assert!(
+                adjudicate(&session, kind, Some(target), Some("market")).is_none(),
+                "{kind:?}: {target}"
+            );
+        }
+        assert!(adjudicate(
+            &session,
+            WorldActionKind::Travel,
+            Some("market"),
+            Some("missing")
+        )
+        .is_none());
         assert_eq!(session.entry_context, entry);
         assert_eq!(session.game_rules.as_ref(), Some(&template));
         assert_eq!(session.context().unlocked_through_chapter, 2);
