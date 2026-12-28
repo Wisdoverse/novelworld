@@ -5785,6 +5785,81 @@ mod reading_progress_handler_tests {
             ));
             calls.assert_eq(&["evidence:[1, 3]"]);
         }
+        let requested = HashSet::from([1, 3, 5]);
+        let rows = [1, 3, 5].map(|n| Chapter::new(novel_id, n, None, format!("Evidence {n}")));
+        let mut orders = vec![vec![]];
+        for first in 0..3 {
+            orders.push(vec![first]);
+            for second in 0..3 {
+                if first != second {
+                    orders.push(vec![first, second]);
+                    orders.push(vec![first, second, 3 - first - second]);
+                }
+            }
+        }
+        assert_eq!(orders.len(), 16);
+        let repository = |result| {
+            Arc::new(TestChapterRepository {
+                chapters: HashMap::new(),
+                batch_result: Some(result),
+                calls: calls.clone(),
+            })
+        };
+        for order in orders {
+            let returned: Vec<_> = order.iter().map(|&index| rows[index].clone()).collect();
+            calls.clear();
+            handler.chapter_repo = repository(Ok(returned.clone()));
+            let observed = handler
+                .source_chapters_for(novel_id, requested.clone())
+                .await
+                .unwrap();
+            assert_eq!(observed.len(), returned.len(), "{order:?}");
+            for row in &returned {
+                assert_eq!(
+                    serde_json::to_value(&observed[&row.chapter_number]).unwrap(),
+                    serde_json::to_value(row).unwrap(),
+                    "{order:?}"
+                );
+            }
+            calls.assert_eq(&["evidence:[1, 3, 5]"]);
+
+            for position in 0..=returned.len() {
+                let unexpected = Chapter::new(novel_id, 2, None, "Unexpected".into());
+                let foreign = Chapter::new(Uuid::new_v4(), 3, None, "Foreign".into());
+                for fault in [unexpected, foreign]
+                    .into_iter()
+                    .chain(returned.first().cloned())
+                {
+                    let mut malformed = returned.clone();
+                    malformed.insert(position, fault);
+                    calls.clear();
+                    handler.chapter_repo = repository(Ok(malformed));
+                    let error = handler
+                        .source_chapters_for(novel_id, requested.clone())
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(error, ReadingProgressError::Internal(cause)
+                        if cause.to_string() == "chapter evidence query returned invalid rows"));
+                    calls.assert_eq(&["evidence:[1, 3, 5]"]);
+                }
+            }
+        }
+
+        calls.clear();
+        handler.chapter_repo = repository(Err("database unavailable"));
+        assert!(handler
+            .source_chapters_for(novel_id, HashSet::new())
+            .await
+            .unwrap()
+            .is_empty());
+        calls.assert_eq(&[]);
+        let error = handler
+            .source_chapters_for(novel_id, requested)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ReadingProgressError::Internal(cause)
+            if cause.to_string() == "database unavailable"));
+        calls.assert_eq(&["evidence:[1, 3, 5]"]);
     }
 
     #[tokio::test]
