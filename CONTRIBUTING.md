@@ -290,6 +290,13 @@ Run the branch retry property with
 It checks bounded response histories and reader authority before each retry.
 It uses local fixtures. PostgreSQL linearization and provider quality require separate evidence.
 
+Run `cargo test --locked -p narrative-service --lib world_turn_stops_at_first_rejection`
+and `cargo test --locked -p narrative-service --lib client_world_revision_is_the_claim`.
+The matrix checks which rejection wins when faults affect different stages.
+It checks exact claim failures and the journal, provider, commit, and memory boundaries.
+It uses in-memory repositories and a scripted provider. Database ordering
+and provider behavior require separate evidence.
+
 Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
 to check the SSE decoder and provider parsers at every byte split. This
 synthetic test checks cumulative token accounting and failure handling offline.
@@ -312,13 +319,25 @@ cargo test --locked -p agent-service --lib domain::services::memory_manager::tes
 ```
 
 Run the Agent chat lease tests for the heartbeat schedule and the blocked commit
-fence. They use Tokio's paused clock with the 30-second heartbeat interval and
-scripted chat and repository responses.
+fence. The paused Tokio clock uses the production 30-second heartbeat interval.
+The stream test combines zero through three granted renewals with a denial, a
+repository error, or a successful commit. It checks the provisional delta,
+exact renewal identity, terminal event and saved messages, then watches for
+late writes and renewals. The receiver-drop test separately checks that a
+healthy commit can finish without its receiver.
 
 ```bash
 cargo test --locked -p agent-service --lib nonstreaming_completion_keeps_its_lease_alive
 cargo test --locked -p agent-service --lib lease_loss_aborts_a_blocked_commit
+cargo test --locked -p agent-service --lib stream_waits_for_commit_and_survives_receiver_drop
 ```
+
+[TimingLease.lean](tools/lean/TimingLease.lean) models the corresponding
+`pending_operation_interrupted` and `terminal_trace` decisions. The test gate
+keeps completion pending when renewal fails. When both branches are ready,
+the biased guard can select completion first. The paused clock and repository
+double exercise these schedules without establishing real scheduling bounds,
+PostgreSQL commit visibility, or transport cancellation.
 
 Run the Agent chat revision histories with
 `cargo test --locked -p agent-service --lib chat_world_revision_histories`.
