@@ -641,41 +641,65 @@ fn test_should_not_retry_on_4xx() {
     }
 }
 
-#[test]
-fn truncated_json_does_not_fallback_or_retry() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        let mut request = [0; 8192];
-        assert!(socket.read(&mut request).unwrap() > 0);
-        socket
-            .write_all(&http_response(
-                "200 OK",
-                "application/json",
-                r#"{"choices":[{"message":{"content":"{\"characters\":["},"finish_reason":"length"}],"model":"test","usage":null}"#,
-                "",
-            ))
-            .unwrap();
-    });
+async fn loopback_json_attempts(
+    attempts: impl IntoIterator<Item = (bool, serde_json::Value)>,
+) -> crate::diagnostic_transport_tests::LocalHttp {
+    let attempts = std::sync::Mutex::new(
+        attempts
+            .into_iter()
+            .collect::<std::collections::VecDeque<_>>(),
+    );
+    crate::diagnostic_transport_tests::LocalHttp::start_with_delay_and_retry_after(
+        Duration::ZERO,
+        0,
+        move |path, request| {
+            assert_eq!(path, "/v1/chat/completions");
+            let (json_mode, reply) = attempts.lock().unwrap().pop_front()?;
+            assert_eq!(request.get("response_format").is_some(), json_mode);
+            Some((200, "application/json", serde_json::to_vec(&reply).unwrap()))
+        },
+    )
+    .await
+}
 
-    let error = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let client =
-            LlmClient::new().with_openai_compatible("test", "key", format!("http://{address}"));
-        client
-            .chat(
-                ChatRequest::new(crate::LlmOperation::CharacterExtraction, "test/model")
-                    .message("user", "probe")
-                    .max_tokens(4_096)
-                    .json(),
-            )
-            .await
-            .unwrap_err()
-    });
-    assert!(error
-        .downcast_ref::<openai::TruncatedCompletion>()
-        .is_some());
-    server.join().unwrap();
+fn usage_json(present: bool, input: u32, output: u32) -> serde_json::Value {
+    if present {
+        serde_json::json!({"prompt_tokens": input, "completion_tokens": output})
+    } else {
+        serde_json::Value::Null
+    }
+}
+
+#[tokio::test]
+async fn truncated_json_does_not_fallback_or_retry() {
+    for content in ["", "{\"characters\":[", "{\"characters\":[]}"] {
+        for usage in [false, true] {
+            let server = loopback_json_attempts([(
+                true,
+                serde_json::json!({
+                    "choices": [{"message": {"content": content}, "finish_reason": "length"}],
+                    "model": "test",
+                    "usage": usage_json(usage, 3, 2),
+                }),
+            )])
+            .await;
+            let error = LlmClient::new()
+                .with_openai_compatible("test", "key", &server.origin)
+                .chat(
+                    ChatRequest::new(crate::LlmOperation::CharacterExtraction, "test/model")
+                        .message("user", "probe")
+                        .max_tokens(4_096)
+                        .json(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error.is::<openai::TruncatedCompletion>(),
+                "content={content:?}, usage={usage}: {error:#}"
+            );
+            assert_eq!(server.count(), 1);
+        }
+    }
 }
 
 #[test]
@@ -1896,91 +1920,83 @@ fn openai_rejects_malformed_known_events() {
     });
 }
 
-#[test]
-fn empty_json_fallback_keeps_earlier_model_and_missing_usage_visible() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        for body in [
-            r#"{"model":"unregistered-model","choices":[{"message":{"content":""}}]}"#,
-            r#"{"model":"registered-model","choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
-        ] {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut request = [0; 8192];
-            assert!(socket.read(&mut request).unwrap() > 0);
-            socket
-                .write_all(&http_response("200 OK", "application/json", body, ""))
-                .unwrap();
-        }
-    });
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    let _guard = metrics::set_default_local_recorder(&recorder);
-    let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let collected = observed.clone();
-    let response = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut request =
-                crate::production_json_request(crate::LlmOperation::CanonExtraction, "probe");
-            request.model = "registered-model".into();
-            let request = request.observe_responses(move |evidence| {
-                collected
-                    .lock()
-                    .unwrap()
-                    .push(crate::chat_completion_response_metadata(evidence.body)?.0);
-                Ok(())
-            });
-            LlmClient::new()
-                .with_openai_compatible("test", "key", format!("http://{address}"))
-                .chat(request)
-                .await
-                .unwrap()
+#[tokio::test(flavor = "current_thread")]
+async fn empty_json_fallback_keeps_earlier_model_and_missing_usage_visible() {
+    for mask in 0..32 {
+        let stop = mask & 1 != 0;
+        let empty = if mask & 2 == 0 { "" } else { " \t\n" };
+        let earlier = if mask & 4 == 0 {
+            "unregistered-model"
+        } else {
+            "registered-model"
+        };
+        let first_usage = mask & 8 != 0;
+        let final_usage = mask & 16 != 0;
+        let mut first = serde_json::json!({
+            "model": earlier, "choices": [{"message": {"content": empty}}],
         });
-    server.join().unwrap();
-    assert_eq!(response.model, "registered-model");
-    let rendered = handle.render();
-    assert_eq!(
-        *observed.lock().unwrap(),
-        ["unregistered-model", "registered-model"]
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
-            "novelworld_llm_usage_reports_total",
-            &[("status", "missing")]
-        ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
-            "novelworld_llm_usage_reports_total",
-            &[("status", "present")]
-        ),
-        0.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
-            "novelworld_llm_tokens_total",
-            &[("type", "input")]
-        ),
-        3.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
-            "novelworld_llm_tokens_total",
-            &[("type", "output")]
-        ),
-        2.0
-    );
+        if stop {
+            first["choices"][0]["finish_reason"] = serde_json::json!("stop");
+        }
+        if first_usage {
+            first["usage"] = usage_json(true, 7, 5);
+        }
+        let mut last = serde_json::json!({
+            "model": "registered-model", "choices": [{"message": {"content": "{}"}}],
+        });
+        if final_usage {
+            last["usage"] = usage_json(true, 3, 2);
+        }
+        let server = loopback_json_attempts([(true, first), (false, last)]).await;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = observed.clone();
+        let mut request =
+            crate::production_json_request(crate::LlmOperation::CanonExtraction, "probe");
+        request.model = "registered-model".into();
+        let request = request.observe_responses(move |evidence| {
+            collected
+                .lock()
+                .unwrap()
+                .push(crate::chat_completion_response_metadata(evidence.body)?.0);
+            Ok(())
+        });
+        let response = LlmClient::new()
+            .with_openai_compatible("test", "key", &server.origin)
+            .chat(request)
+            .await
+            .unwrap();
+        assert_eq!(server.count(), 2);
+        assert_eq!(response.content, "{}");
+        assert_eq!(response.model, "registered-model");
+        assert_eq!(
+            response.usage,
+            final_usage.then(|| crate::Usage::new(3, 2, None).unwrap())
+        );
+        assert_eq!(*observed.lock().unwrap(), [earlier, "registered-model"]);
+        let rendered = handle.render();
+        let complete = first_usage && final_usage;
+        for (status, count) in [("present", complete), ("missing", !complete)] {
+            assert_eq!(
+                metric_value(
+                    &rendered,
+                    "novelworld_llm_usage_reports_total",
+                    &[("status", status)]
+                ),
+                f64::from(u8::from(count))
+            );
+        }
+        for (kind, first, last) in [("input", 7.0, 3.0), ("output", 5.0, 2.0)] {
+            let total =
+                if first_usage { first } else { 0.0 } + if final_usage { last } else { 0.0 };
+            assert_eq!(
+                metric_value(&rendered, "novelworld_llm_tokens_total", &[("type", kind)]),
+                total
+            );
+        }
+    }
 }
 
 #[tokio::test]
