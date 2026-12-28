@@ -348,6 +348,11 @@ They use a scripted model and a fixed sequence of context reads. Real
 PostgreSQL race coverage lives in the integration suite. Provider quality
 requires separate evidence.
 
+Run `cargo test --locked -p agent-service --lib chat_entry_rejection_histories`
+to exercise both chat entry paths against the same 12 rejection inputs.
+The matrix checks typed errors, claim timing and identity, failure disposition,
+and absence of model dispatch or message writes using scripted repositories.
+
 For monitoring configuration or notification changes, run:
 
 ```bash
@@ -408,6 +413,10 @@ projection attempts. A lost acknowledgement and a reader rewind can leave one
 stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
+
+In `repository_contracts`, use `delete_fixture_user` for terminal teardown
+of one fixture user. Keep deletions that exercise product behavior and any
+deletion followed by another operation explicit.
 
 Run retained-source replay checks with a loopback S3 fixture and the disposable
 PostgreSQL database below.
