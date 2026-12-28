@@ -1545,11 +1545,11 @@ fn resolve_name(name: &str, known: &HashMap<String, String>) -> Option<String> {
     if let Some(id) = known.get(&key) {
         return Some(id.clone());
     }
-    let matches = known
+    let mut matches = known
         .iter()
-        .filter(|(known_name, _)| known_name.contains(&key) || key.contains(known_name.as_str()))
-        .collect::<Vec<_>>();
-    (matches.len() == 1).then(|| matches[0].1.clone())
+        .filter(|(known_name, _)| known_name.contains(&key) || key.contains(known_name.as_str()));
+    let (_, id) = matches.next()?;
+    matches.next().is_none().then(|| id.clone())
 }
 
 fn source_evidence(chapter_number: i32, evidence: &ExtractedEvidence) -> SourceEvidence {
@@ -2972,6 +2972,63 @@ mod tests {
             resolve_names(&["袁术寨中".into(), "塔".into(), "未知地点".into()], &known,),
             vec!["location-1", "location-2"]
         );
+    }
+
+    #[test]
+    fn optional_reference_lookup_matches_exhaustive_catalogs() {
+        let entries = [("a", "1"), ("a b", "2"), ("a b c", "2"), ("界塔", "3")];
+        let queries = [
+            (" A ", "a"),
+            ("\tA  B\t", "a b"),
+            ("b", "b"),
+            ("b c", "b c"),
+            ("A B C D", "a b c d"),
+            ("塔", "塔"),
+            ("The 界塔", "the 界塔"),
+            ("absent", "absent"),
+            (" ", ""),
+        ];
+        let mut comparisons = 0;
+        for size in 0..=entries.len() {
+            for mut layout in 0..entries.len().pow(size as u32) {
+                let ordered: Vec<_> = (0..size)
+                    .map(|_| {
+                        let entry = entries[layout % entries.len()];
+                        layout /= entries.len();
+                        entry
+                    })
+                    .collect();
+                if ordered.iter().collect::<HashSet<_>>().len() != size {
+                    continue;
+                }
+                for namespace in ["location", "faction"] {
+                    let known = ordered
+                        .iter()
+                        .map(|(key, id)| (key.to_string(), format!("{namespace}-{id}")))
+                        .collect();
+                    for (query, normalized) in queries {
+                        let exact = ordered.iter().find(|(key, _)| *key == normalized);
+                        let matches: Vec<_> = ordered
+                            .iter()
+                            .filter(|(key, _)| key.contains(normalized) || normalized.contains(key))
+                            .collect();
+                        let expected = exact
+                            .or(match matches.as_slice() {
+                                [only] => Some(*only),
+                                _ => None,
+                            })
+                            .map(|(_, id)| format!("{namespace}-{id}"));
+                        assert_eq!(
+                            resolve_name(query, &known),
+                            expected,
+                            "{query:?} in {known:?}"
+                        );
+                        comparisons += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(comparisons, 65 * 2 * queries.len());
     }
 
     #[test]

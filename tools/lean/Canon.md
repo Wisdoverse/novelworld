@@ -43,6 +43,31 @@ Each element contributes a four-byte length field. The model adds the fixed
 fields and UTF-8 text bytes. The two-row witness fits only if headers are
 incorrectly omitted.
 
+## Optional references
+
+[CanonReferences.lean](./CanonReferences.lean) models `resolve_name` in the
+[Canon extractor](../../services/novel-service/src/domain/services/canon_story_extractor.rs).
+At baseline `8cc5890e128aa324f98491318841c63f1f28a676`, the fallback collects
+all matching keys. The bounded resolver has SHA-256
+`835d979bfa7afc1027a077111cd369d696074099b4264f5ad3d6a8b622e48a7c`,
+computed from the function declaration through its closing brace and newline.
+The model assumes exact lookup of a normalized key and one hit per catalog
+key where either normalized name contains the other. The Rust tests check
+whitespace, case, both containment directions, and separate catalogs.
+
+For every finite hit list, the first two hits suffice. An exact match
+takes priority. Two hits are ambiguous even when they carry the same ID.
+Changing `take 2` to `take 1` breaks the equivalence and ambiguity theorems.
+Assembly resolves locations and factions against separate whole-book catalogs.
+Events preserve the order and repetitions of resolved IDs. Model validation
+rejects repeated IDs. Ending states keep the last value per ID. Evidence
+from unresolved states still contributes to the ending.
+
+Run `cargo test --locked -p novel-service --lib optional_reference` to check
+the generated catalogs. The #990 evidence patch adds a two-chapter case
+that parses, assembles, and validates both namespaces. Lean checks the
+selection law after matching.
+
 ## Character mentions
 
 [CanonMentions.lean](./CanonMentions.lean) follows `source_name_offset` and
