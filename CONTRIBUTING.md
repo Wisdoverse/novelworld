@@ -235,6 +235,11 @@ are skipped. Manual verification (`make verify`) and reusable release CI run
 the full suite. Docker image publication and portable builds retain their
 existing release/manual triggers.
 
+CI gives each triggered branch push its own concurrency group because the push
+selects checks from its before and after commits. A newer run for the same pull
+request still replaces the older run. Manual and release-tag runs are grouped by
+their event and ref.
+
 When CI selects Lean, the policy job runs `bash tools/lean/check.sh` after verifying
 the pinned Linux toolchain archive. Proof failures block the required aggregate
 check. The Lean result covers the proof models. Review that the models still
