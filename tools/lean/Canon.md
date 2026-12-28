@@ -74,6 +74,11 @@ contain only rows for the requested novel and chapter numbers. Each chapter
 number can occur once. The result can omit a requested chapter. The empty
 request returns an empty map before querying. Database execution and the
 caller's separate completeness checks remain outside this model.
+For a nonempty request, those row checks also suffice for acceptance.
+Permuting the rows preserves acceptance. The model preserves input list
+order while Rust returns a map keyed by chapter number.
+[`source_chapters_for` at 70cc8d8d](https://github.com/Wisdoverse/novelworld/blob/70cc8d8d69a06e9c71f4251f381a1b38b0192ff5/services/novel-service/src/application/handlers/mod.rs#L3818-L3843)
+was checked for this source-row correspondence.
 
 The translation shortcut requires positive Han count and at least two Han
 counts per three letters. It requires strictly fewer than one Kana count
@@ -82,6 +87,46 @@ classification, including alphabetic Roman numerals. Han and Kana counts
 use their code-point ranges independently of the letter classification.
 The witnesses exercise equality on both thresholds. The model covers the
 arithmetic on classified inputs and assumes counts fit Rust's integer range.
+
+The model proves permutation invariance and disjoint Han and Kana ranges.
+The following four prefixes distinguish all six possible local classes.
+The columns record whether the model skips translation after appending
+one scalar. The test for injectivity ranges over all three Boolean fields
+and excludes only simultaneous Han and Kana.
+
+| Alphabetic | Han | Kana | Empty | A | 中中 | 14 Han, 7 ASCII letters |
+| --- | --- | --- | --- | --- | --- | --- |
+| No | No | No | No | No | Yes | Yes |
+| No | No | Yes | No | No | No | Yes |
+| No | Yes | No | No | Yes | Yes | Yes |
+| Yes | No | No | No | No | Yes | No |
+| Yes | No | Yes | No | No | No | No |
+| Yes | Yes | No | Yes | No | Yes | Yes |
+
+At the last prefix, 14 Han among 21 letters exactly meets the Han
+threshold. One extra alphabetic scalar can break that threshold.
+One Kana still satisfies the Kana threshold at 21 letters, but the
+two-Han prefix does not admit a Kana. The empty and ASCII prefixes
+distinguish the two Han classes. The Lean proof uses unbounded counts.
+The runtime's bounded strings keep counts and their products in range.
+
+At source pin `974fe5914a2478a370a7d912cf42926cbf60941c`, replaying the
+[Novel classifier](https://github.com/Wisdoverse/novelworld/blob/974fe5914a2478a370a7d912cf42926cbf60941c/services/novel-service/src/application/handlers/mod.rs#L893-L909)
+and [reader classifier](https://github.com/Wisdoverse/novelworld/blob/974fe5914a2478a370a7d912cf42926cbf60941c/frontend/src/features/chapter-translation/model/useChapterTranslation.ts#L19-L37)
+over every Unicode scalar gave identical four-probe tables. Rust 1.95.0
+reported Unicode 17.0.0, and Node 24.24.0 reported Unicode 17.0.
+Excluding surrogates, each table has 1,112,064 bytes and SHA-256
+`e788710efb0d51d83056477405c2138c49ef174667ad79c85689c9eb6abf25a7`.
+Bits 3 through 0 of each byte store the four probe results in order.
+Bits 7 through 4 are zero. The Rust handler selector below separately
+checks 2,709 count triples, exact source and ready bytes, and repeat
+behavior with local doubles.
+
+For a proof control, remove the empty prefix in a scratch copy.
+Alphabetic Han and the class counted by none of the three flags then
+collide. Relaxing the Kana inequality also fails the boundary witness.
+Issue [#945](https://github.com/Wisdoverse/novelworld/issues/945) records
+the runnable scalar comparison and observed toolchain versions.
 
 ## Executable source checks
 
@@ -103,3 +148,34 @@ cargo test --locked -p novel-service --lib chinese_source_returns_unchanged_with
 The proofs do not establish platform UTF-8 classification, PostgreSQL
 bind encoding or transaction behavior, database completeness, or recognition
 quality.
+
+## Quotation repair
+
+[QuoteRepair.lean](./QuoteRepair.lean) follows `parse_chunk`,
+`validate_chunk`, and `repair_nonliteral` in the
+[Canon extractor](../../services/novel-service/src/domain/services/canon_story_extractor.rs).
+Issue #954 owns the parser performance experiment.
+The extractor's SHA-256 through the line before its test module is
+`f2b9d464b004863157703dea5ba17e489b003f42e3cb9f8256e0ce0a15cc85bb`.
+`reuse_projection` applies to any two consecutive lists of queries over
+one source. It gives the same ordered results as applying the same matcher
+with a fresh projection for each query. `first_error_after_repair` gives
+the same earliest error for eager repair and repair at validation time,
+when each check depends only on its own repaired field and the order stays
+the same. `original_span` proves that a contiguous range of source scalars
+determines an in-bounds interval that returns the original bytes. The model
+assumes Rust's UTF-8 decoder supplies the original bytes for each scalar.
+`normalized_prefix_index` identifies the same hit at the byte boundary in
+the normalized string and at the scalar index in its entries. The decoder
+must recover the kept scalars from that byte prefix. The witness with
+`界` shows why a three-byte prefix advances only one entry. The
+`normalization_loses_original_bytes` witness retains the comma between two
+matched characters in the source span.
+
+Run `lean -DwarningAsError=true tools/lean/QuoteRepair.lean`. The
+`evidence_repair_agrees_with_bounded_oracle` and
+`chunk_parser_repairs_all_evidence_fields_against_oracle` tests check actual
+matching, including first-hit and partial tie order, mixed-width UTF-8,
+and the parsed reply. `chunk_parser_preserves_first_rejection_with_multiple_faults`
+checks validation order when multiple checks would fail. The proof abstracts
+over the decoder, search algorithm, and parser checks.
