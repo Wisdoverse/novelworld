@@ -1,0 +1,73 @@
+# Lore writer windows
+
+[LoreWriter.lean](LoreWriter.lean) models the window boundaries and the stopping
+rule in the [chapter writer](../../services/novel-service/src/infrastructure/persistence/chapter_pg_repo.rs).
+The measurement base is `70cc8d8d69a06e9c71f4251f381a1b38b0192ff5`.
+The measured candidate extraction has SHA-256
+`5a95dac4eb569d2911bcae9eef121bff516549672721d84efc9f8fbfe12937a9`.
+The extraction joins the two chunk constants with the code from the batch
+constants through the closing brace of the `Batch` implementation, with one
+trailing newline. This pins the writer and batch planner independently of test edits.
+
+Every nonfinal window starts the next window 1,050 scalars later and carries
+150 scalars of overlap. The writer stops at the first window that reaches the
+end, even if trimming makes that window empty. It trims each raw slice, drops
+empty results, and numbers the retained slices from zero for each chapter.
+The proof gives contiguous indices for any choice of trim predicate.
+
+The iterator checks whether the complete chapter is ASCII once. On that path a
+byte is a scalar. On the other path, any suffix with at most the requested byte
+count fits within that scalar count. Longer suffixes use Rust's UTF-8 scalar
+iterator to find a byte boundary. The model proves the short-suffix bound for
+positive scalar widths. The Rust test checks UTF-8 widths, Unicode trim, exact
+row content, retained indices, chapter IDs, and row byte sizes against a scalar
+reference. The proof assumes the platform decodes valid UTF-8.
+
+[Migration 0007](../../infra/postgres/migrations/0007_chapter_lore_search.sql) has
+a separate backfill rule. For 1,051 copies of `x` the writer emits one window.
+SQL starts a second window at character 1,051 and emits a second piece of
+length one. A tab-only input gives no writer row and one SQL row. After 1,200
+spaces followed by `x`, both retain `x`, with writer index 0 and SQL index 1.
+The proof's trim functions cover the space and tab examples. See
+[Catalog.md](Catalog.md#lore-backfill) for the existing backfill replay model.
+
+## Measurements
+
+A locked release build compared exact row and batch outputs on eight input
+shapes before timing. Each timing used 12 balanced alternating pairs on the
+same host and CPU. Both implementations consumed all emitted rows. The
+allocation check ran separately.
+
+| Input | Row CPU speedup | Row wall speedup | CPU speedup with batching | Wall speedup with batching |
+|---|---:|---:|---:|---:|
+| 400 chapters and 4,001 chunks | 23.61× | 36.91× | 21.33× | 37.23× |
+| 4 MiB unmarked ASCII chapter | 146.92× | 233.61× | 111.13× | 166.80× |
+
+Values are medians of paired ratios. Warm thread CPU repeats on CPU 7 gave
+25.63× for the book and 121.08× for the long input. A fresh rebuild on CPU 10
+gave 20.83× and 96.30× in warm repeats. The first complete row traversals gave
+19.56× and 73.50×. The long-input CPU speedup varies across the 100× target.
+The slower blank-window control still improved median row CPU by 1.45× and
+reached 1.61× in a repeat. The row-stream
+measurement requested zero allocations for both candidate inputs. The base
+requested 59,089,376 bytes for the book and 59,043,136 for the long chapter.
+The planner still allocates its batches. These measurements exclude SQL,
+provider time, and cold starts.
+
+## Executable checks
+
+```bash
+lean -j1 -DwarningAsError=true tools/lean/LoreWriter.lean
+cargo test --locked -p novel-service --lib chapter_chunk_rows_match_scalar_reference
+cargo test --locked -p novel-service --lib issue_690_fixture_needs_at_most_48_writer_statements
+cargo test --locked -p integration-tests --test repository_contracts batched_chapter_writer_matches_the_per_row_reference
+cargo test --locked -p integration-tests --test repository_contracts import_writer_failure_in_the_final_chunk_batch_rolls_back
+cargo test --locked -p integration-tests --test repository_contracts replayed_chapter_replacement_is_fenced_and_replaces_legacy_rows
+cargo test --locked -p integration-tests --test legacy_migration lore_migration_backfills_only_chapters_without_chunks
+```
+
+Check the integration commands on disposable PostgreSQL. In disposable proof
+copies, shortening the overlap breaks the step law. Taking an extra window
+after reaching the tail breaks the single-window law. Numbering before
+filtering breaks contiguity. The Rust test also detects a shorter overlap or
+numbering before filtering.

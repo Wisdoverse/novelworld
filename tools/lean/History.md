@@ -111,6 +111,38 @@ missing key. The migration preflights reject `IS NOT TRUE`. Objects and
 arrays are checked for kind here. Their contents can still fail domain
 validation.
 
+## Local chat attempt ownership
+
+This model follows the #961 browser change based on `30ee41d120b8f935d560b2c01e47ad21c703bcc8`.
+[HistoryChatAttempt.lean](./HistoryChatAttempt.lean) models the five state writes
+in [`startTurn`](../../frontend/src/features/character-chat/model/useChatStore.ts).
+A logical turn keeps its key and request body across retries under
+[SPEC §6.5](../../SPEC.md#65-streaming-response). Each accepted send and explicit
+retry installs a fresh object in the session's active slot. The model uses a
+distinct natural number for each object identity and assumes the store retains
+that reference until the attempt ends. Transport retries keep their captured
+attempt. Explicit UI cancellation still checks the expected logical ID. The
+model starts with one session's state. Transport parsing, view scope, and
+durable server writes have separate checks.
+
+`stale_history_is_inert` covers any finite sequence of callbacks from superseded
+attempts. `wrong_turn_completion_is_inert` covers acknowledgements with a
+mismatched logical key. In the old guard, a delayed delta from a cancelled
+attempt could pass the same-key comparison after an explicit retry and produce
+`old new`. The current state keeps `new`. A delayed transport retry also cannot
+clear text from the current attempt.
+
+The [store tests](../../frontend/src/features/character-chat/model/useChatStore.test.ts)
+keep the original retry and isolation selectors. They cover stale delta, retry,
+completion, and error callbacks after a cancellation or failure, with self and
+adopted identities and a parallel session. They also check late installation of
+a cancellation handle and the completion key. Run from `frontend`.
+
+```bash
+pnpm test src/features/character-chat/model/useChatStore.test.ts src/widgets/chat-panel/ui/ChatPanel.test.tsx
+pnpm test src/features/character-chat/model/useChatStore.test.ts -t 'ignores a cancelled attempt that delivers text after a same-key retry'
+```
+
 ## Executable source checks
 
 Use disposable migrated PostgreSQL as described in
