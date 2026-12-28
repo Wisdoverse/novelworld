@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -65,8 +67,9 @@ pub fn build_prompt(
             "oversized chapter repair source exceeds {MAX_REPAIR_CHARS} characters"
         )));
     }
-    let numbered_source = numbered_source_lines(&chapter.content);
-    Ok(format!(
+    let mut prompt = String::with_capacity(chapter.content.len() + 1024);
+    write!(
+        prompt,
         r#"You repair chapter boundaries in damaged plain-text novels.
 
 SOURCE begins at an already known chapter boundary. It may contain later chapters whose heading text was lost during PDF/OCR/TXT conversion.
@@ -83,11 +86,23 @@ Rules:
 
 SOURCE:
 <<<SOURCE_START>>>
-{}
-<<<SOURCE_END>>>"#,
+"#,
         expected_boundaries + 1,
-        numbered_source,
-    ))
+    )
+    .expect("formatting into a String succeeds");
+    let mut line_number = 0usize;
+    for line in chapter.content.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            continue;
+        }
+        line_number += 1;
+        write!(prompt, "[L{line_number}] {line}").expect("formatting into a String succeeds");
+        if !line.ends_with('\n') {
+            prompt.push('\n');
+        }
+    }
+    prompt.push_str("\n<<<SOURCE_END>>>");
+    Ok(prompt)
 }
 
 fn source_line_starts(source: &str) -> Vec<usize> {
@@ -102,27 +117,19 @@ fn source_line_starts(source: &str) -> Vec<usize> {
     starts
 }
 
-fn numbered_source_lines(source: &str) -> String {
-    let mut numbered = String::with_capacity(source.len());
-    let mut line_number = 0usize;
-    for line in source.split_inclusive('\n') {
-        if line.trim().is_empty() {
-            continue;
-        }
-        line_number += 1;
-        numbered.push_str(&format!("[L{line_number}] {line}"));
-        if !line.ends_with('\n') {
-            numbered.push('\n');
-        }
-    }
-    numbered
-}
-
 pub fn validate_detection(
     detection: &ChapterBoundaryDetection,
     source: &str,
     expected_boundaries: usize,
 ) -> Result<(), ChapterBoundaryError> {
+    validated_offsets(detection, source, expected_boundaries).map(|_| ())
+}
+
+fn validated_offsets(
+    detection: &ChapterBoundaryDetection,
+    source: &str,
+    expected_boundaries: usize,
+) -> Result<Vec<usize>, ChapterBoundaryError> {
     if expected_boundaries == 0
         || expected_boundaries > MAX_BOUNDARIES
         || detection.boundaries.len() != expected_boundaries
@@ -159,7 +166,7 @@ pub fn validate_detection(
             "detected chapter content is too short".into(),
         ));
     }
-    Ok(())
+    Ok(starts)
 }
 
 pub fn split_chapter(
@@ -167,16 +174,7 @@ pub fn split_chapter(
     detection: &ChapterBoundaryDetection,
     expected_boundaries: usize,
 ) -> Result<Vec<Chapter>, ChapterBoundaryError> {
-    validate_detection(detection, &chapter.content, expected_boundaries)?;
-    let line_starts = source_line_starts(&chapter.content);
-    let mut starts = vec![0usize];
-    starts.extend(
-        detection
-            .boundaries
-            .iter()
-            .map(|boundary| line_starts[boundary.line - 1]),
-    );
-    starts.push(chapter.content.len());
+    let starts = validated_offsets(detection, &chapter.content, expected_boundaries)?;
     Ok(starts
         .windows(2)
         .enumerate()
@@ -337,6 +335,151 @@ mod tests {
         let split = split_chapter(&chapter(source), &detection, 1).unwrap();
         assert_eq!(split.len(), 2);
         assert!(split[1].content.starts_with("OWL POST"));
+    }
+
+    #[test]
+    fn repair_preserves_displayed_bytes_and_ordered_parts() {
+        for newline in ["\n", "\r\n"] {
+            for final_newline in ["", newline] {
+                let lines = ["界", "é", "🌙", "界"].map(|text| format!("  {}", text.repeat(101)));
+                let source = lines.join(&format!("{newline}　{newline}")) + final_newline;
+                let chapter = chapter(source);
+                let mut numbered = String::new();
+                for (index, line) in lines.iter().enumerate() {
+                    let ending = if index == 3 && final_newline.is_empty() {
+                        "\n"
+                    } else {
+                        newline
+                    };
+                    write!(numbered, "[L{}] {line}{ending}", index + 1).unwrap();
+                }
+                for mask in 1u32..8 {
+                    let selected = (1..4).filter(|index| mask & (1 << (index - 1)) != 0);
+                    let detection = ChapterBoundaryDetection {
+                        boundaries: selected
+                            .clone()
+                            .map(|index| ChapterBoundary { line: index + 1 })
+                            .collect(),
+                    };
+                    let count = mask.count_ones() as usize;
+                    let prompt = build_prompt(&chapter, count).unwrap();
+                    assert!(prompt.contains(&format!("Return exactly {count} boundaries")));
+                    assert_eq!(
+                        prompt.split_once("<<<SOURCE_START>>>\n").unwrap().1,
+                        format!("{numbered}\n<<<SOURCE_END>>>"),
+                    );
+                    validate_detection(&detection, &chapter.content, count).unwrap();
+                    let split = split_chapter(&chapter, &detection, count).unwrap();
+                    let bounds = [0]
+                        .into_iter()
+                        .chain(selected)
+                        .chain([lines.len()])
+                        .collect::<Vec<_>>();
+                    assert_eq!(split.len(), count + 1);
+                    for (index, (part, range)) in split.iter().zip(bounds.windows(2)).enumerate() {
+                        assert_eq!(
+                            part.content,
+                            lines[range[0]..range[1]]
+                                .join(&format!("{newline}　{newline}"))
+                                .trim()
+                        );
+                        assert_eq!(
+                            part.title,
+                            if index == 0 {
+                                chapter.title.clone()
+                            } else {
+                                None
+                            }
+                        );
+                        assert_eq!((part.novel_id, part.chapter_number), (chapter.novel_id, 0));
+                        assert!(
+                            !part.is_key_node
+                                && part.summary.is_none()
+                                && part.key_node_description.is_none()
+                        );
+                    }
+                }
+            }
+        }
+        let source = chapter("🌙".repeat(220_000));
+        assert!(build_prompt(&source, 1).is_ok());
+        let oversized = chapter(source.content + "a");
+        assert_eq!(
+            build_prompt(&oversized, 1).unwrap_err().to_string(),
+            "oversized chapter repair source exceeds 220000 characters",
+        );
+
+        for cuts in [32, 33] {
+            let source = chapter(vec!["界".repeat(101); cuts + 1].join("\n"));
+            let detection = ChapterBoundaryDetection {
+                boundaries: (2..=cuts + 1)
+                    .map(|line| ChapterBoundary { line })
+                    .collect(),
+            };
+            let validation = validate_detection(&detection, &source.content, cuts);
+            let split = split_chapter(&source, &detection, cuts);
+            if cuts == 32 {
+                validation.unwrap();
+                assert_eq!(split.unwrap().len(), 33);
+            } else {
+                let error = "expected exactly 33 missing chapter boundaries";
+                assert_eq!(validation.unwrap_err().to_string(), error);
+                assert_eq!(split.unwrap_err().to_string(), error);
+            }
+        }
+    }
+
+    #[test]
+    fn repair_rejects_invalid_requests_before_short_content() {
+        let line_error = "boundary line must identify a displayed non-empty source line";
+        let order_error = "boundary lines must be ordered after the source chapter start";
+        let short_error = "detected chapter content is too short";
+        for first_length in [100, 101] {
+            for leading in ["", "\r\n　\n"] {
+                let source = chapter(format!(
+                    "{leading}{}\n{}",
+                    "🌙".repeat(first_length),
+                    "界".repeat(101)
+                ));
+                for (lines, expected, error) in [
+                    (&[2, 0][..], 2, Some(line_error)),
+                    (&[2, 4], 2, Some(line_error)),
+                    (&[2, 2], 2, Some(order_error)),
+                    (&[2, 1], 2, Some(order_error)),
+                    (
+                        &[1],
+                        1,
+                        Some(if leading.is_empty() {
+                            order_error
+                        } else {
+                            short_error
+                        }),
+                    ),
+                    (&[2], 1, (first_length == 100).then_some(short_error)),
+                    (
+                        &[],
+                        1,
+                        Some("expected exactly 1 missing chapter boundaries"),
+                    ),
+                    (
+                        &[],
+                        0,
+                        Some("expected exactly 0 missing chapter boundaries"),
+                    ),
+                ] {
+                    let detection = ChapterBoundaryDetection {
+                        boundaries: lines.iter().map(|&line| ChapterBoundary { line }).collect(),
+                    };
+                    let validation = validate_detection(&detection, &source.content, expected);
+                    let split = split_chapter(&source, &detection, expected);
+                    assert_eq!(
+                        validation.err().map(|err| err.to_string()).as_deref(),
+                        error
+                    );
+                    assert_eq!(split.err().map(|err| err.to_string()).as_deref(), error);
+                }
+            }
+        }
     }
 
     #[test]

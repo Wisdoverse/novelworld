@@ -141,6 +141,39 @@ theorem at_most_one_logical_call (enrollment : Enrollment) (actions : List Actio
     (run (initial enrollment) actions).calls ≤ 1 :=
   Nat.le_trans (trace_consistent enrollment actions).2.1 (trace_consistent enrollment actions).1
 
+inductive UnsentRelease where
+  | expired | deferred
+
+def unsentActions (attempt : Nat) : List UnsentRelease → List Action
+  | [] => []
+  | .expired :: rest =>
+      [.claim attempt, .expire, .sweep] ++ unsentActions (attempt + 1) rest
+  | .deferred :: rest =>
+      [.claim attempt, .defer (attempt + 1)] ++ unsentActions (attempt + 1) rest
+
+theorem unsent_releases_preserve_enrollment
+    (enrolled : Enrollment) (attempt : Nat) (releases : List UnsentRelease) :
+    run { initial enrolled with attempt } (unsentActions attempt releases) =
+      { initial enrolled with attempt := attempt + releases.length } := by
+  induction releases generalizing attempt with
+  | nil => simp [run, unsentActions]
+  | cons release releases ih =>
+    have count : attempt + 1 + releases.length = attempt + (releases.length + 1) := by omega
+    cases release <;> simp [unsentActions, run, step, owns, initial] <;>
+      simpa [run, initial, count] using ih (attempt + 1)
+
+theorem after_unsent_releases_at_most_one
+    (enrolled : Enrollment) (releases : List UnsentRelease) (later : List Action) :
+    (run { initial enrolled with attempt := releases.length } later).calls ≤ 1 := by
+  have bound := at_most_one_logical_call enrolled (unsentActions 0 releases ++ later)
+  have append : run (initial enrolled) (unsentActions 0 releases ++ later) =
+      run (run { initial enrolled with attempt := 0 } (unsentActions 0 releases)) later := by
+    simp [run, initial, List.foldl_append]
+  rwa [append, unsent_releases_preserve_enrollment, Nat.zero_add] at bound
+
+example : (run (initial ⟨10, 4⟩)
+    (unsentActions 0 [.expired, .deferred] ++ [.claim 1])).phase = .pending := by decide
+
 theorem unknown_step_stays_terminal (unknown : s.phase = .unknown) :
     (step s action).phase = .unknown := by
   cases action <;> simp [step, owns, unknown] <;> split <;> simp [unknown]

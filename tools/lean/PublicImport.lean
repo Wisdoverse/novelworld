@@ -166,11 +166,87 @@ def shelf (raw : Option String) : Shelf :=
   | some message => ⟨some message, action message⟩
   | none => ⟨none, .retry⟩
 
-theorem allowlisted_messages_round_trip (message : Message) :
-    shelf (some (text message)) = ⟨some message, action message⟩ := by
+theorem lookup_exact (message : Message) : lookup (some (text message)) = some message := by
   cases message with
   | base reason => cases reason <;> decide
   | exhausted | validationAtCap | balanceAtCap | rejectionAtCap | legacy => decide
+
+theorem allowlisted_messages_round_trip (message : Message) :
+    shelf (some (text message)) = ⟨some message, action message⟩ := by
+  simp [shelf, lookup_exact]
+
+def publicParseError : Option String → Option String
+  | none => none
+  | some raw =>
+    some (if (allowlist.map text).contains raw then raw else text (.base .unknown))
+
+private theorem recognized_iff (raw : String) :
+    raw ∈ allowlist.map text ↔ ∃ message, raw = text message := by
+  constructor
+  · intro known
+    obtain ⟨message, _, same⟩ := List.mem_map.mp known
+    exact ⟨message, same.symm⟩
+  · rintro ⟨message, rfl⟩
+    apply List.mem_map.mpr
+    exact ⟨message, List.mem_of_find?_eq_some (lookup_exact message), rfl⟩
+
+theorem absent_stays_absent : publicParseError none = none := rfl
+
+theorem stored_text_survives_exactly (raw : String) :
+    publicParseError (some raw) = some raw ↔ ∃ message, raw = text message := by
+  rw [← recognized_iff]
+  by_cases known : raw ∈ allowlist.map text
+  · simp [publicParseError, known]
+  · have fallbackKnown : text (.base .unknown) ∈ allowlist.map text :=
+      (recognized_iff _).mpr ⟨_, rfl⟩
+    have distinct : text (.base .unknown) ≠ raw := by
+      intro same
+      rw [same] at fallbackKnown
+      exact known fallbackKnown
+    simp [publicParseError, known, distinct]
+
+theorem unknown_text_projects_to_fallback (raw : String)
+    (unknown : ∀ message, raw ≠ text message) :
+    publicParseError (some raw) = some (text (.base .unknown)) := by
+  have absent : raw ∉ allowlist.map text := by
+    intro member
+    obtain ⟨message, same⟩ := (recognized_iff raw).mp member
+    exact unknown message same
+  simp [publicParseError, absent]
+
+theorem projection_is_idempotent (raw : Option String) :
+    publicParseError (publicParseError raw) = publicParseError raw := by
+  cases raw with
+  | none => rfl
+  | some value =>
+    by_cases known : ∃ message, value = text message
+    · have fixed := (stored_text_survives_exactly value).mpr known
+      rw [fixed]
+      exact fixed
+    · rw [unknown_text_projects_to_fallback value (fun message same => known ⟨message, same⟩)]
+      exact (stored_text_survives_exactly _).mpr ⟨.base .unknown, rfl⟩
+
+theorem projection_then_shelf (raw : Option String) :
+    shelf (publicParseError raw) =
+      match raw with
+      | none => ⟨none, .retry⟩
+      | some value =>
+        match lookup (some value) with
+        | none => ⟨some (.base .unknown), .retry⟩
+        | some message => ⟨some message, action message⟩ := by
+  cases raw with
+  | none => decide
+  | some value =>
+    cases found : lookup (some value) with
+    | none =>
+      have unknown : ∀ message, value ≠ text message := by
+        intro message same
+        simp [same, lookup_exact] at found
+      simp [unknown_text_projects_to_fallback value unknown, allowlisted_messages_round_trip,
+        found, action, permanentAdvice]
+    | some message =>
+      have same : value = text message := by simpa using List.find?_some found
+      simp [(stored_text_survives_exactly value).mpr ⟨message, same⟩, shelf, found]
 
 theorem unknown_persisted_messages_fall_back (raw : Option String)
     (unknown : ∀ message, raw ≠ some (text message)) : shelf raw = ⟨none, .retry⟩ := by
@@ -211,5 +287,13 @@ example : (shelf (some (publish [⟨some .storageUnavailable, "private"⟩] 3).2
 example : shelf (some (text .legacy)) = ⟨some .legacy, .retry⟩ := by decide
 example : shelf (some "toString") = ⟨none, .retry⟩ := by decide
 example : shelf (some "unrecognized stored message") = ⟨none, .retry⟩ := by decide
+
+example : publicParseError (some (text .legacy ++ " private provider detail")) =
+    some (text (.base .unknown)) := by decide
+example : shelf (publicParseError (some "private provider balance detail")) =
+    ⟨some (.base .unknown), .retry⟩ := by decide
+example : shelf (publicParseError
+    (some (publish [⟨some .providerBalance, "private provider balance detail"⟩] 3).2)) =
+    ⟨some .balanceAtCap, .reupload⟩ := by decide
 
 end PublicImport

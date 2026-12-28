@@ -85,10 +85,15 @@ def test_pr_push_rename_and_history():
         (root / "frontend" / "src").mkdir(parents=True)
         (root / "frontend" / "src" / "App.tsx").write_text("frontend\n")
         after = commit(git, "frontend change")
-        paths = scope.changed_paths(
-            {"before": before, "after": after, "ref": "refs/heads/main"}, "push"
-        )
-        assert paths == ["frontend/src/App.tsx"]
+        first = {"before": before, "after": after, "ref": "refs/heads/main"}
+        assert scope.changed_paths(first, "push") == ["frontend/src/App.tsx"]
+        (root / "tools" / "lean").mkdir(parents=True)
+        (root / "tools" / "lean" / "Import.lean").write_text("proof\n")
+        later = commit(git, "proof change")
+        second = {"before": after, "after": later, "ref": first["ref"]}
+        assert scope.changed_paths(second, "push") == ["tools/lean/Import.lean"]
+        assert output_for(first, "push") == outputs({"frontend", "desktop", "runtime"})
+        assert output_for(second, "push") == outputs({"lean"})
     with repo() as (root, git), chdir(root):
         (root / "services").mkdir()
         (root / "services" / "legacy.rs").write_text("legacy\n")
@@ -138,6 +143,17 @@ def output_for(event, event_name, full="false"):
             with redirect_stdout(io.StringIO()):
                 scope.main()
         return dict(line.split("=", 1) for line in output_path.read_text().splitlines())
+
+def test_workflow_concurrency():
+    workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+    block = workflow.read_text().split("\nconcurrency:\n", 1)[1].split("\n\n", 1)[0]
+    group = (
+        "  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' "
+        "&& github.ref_type == 'branch' && github.run_id "
+        "|| github.event.pull_request.number || github.ref }}"
+    )
+    assert group in block.splitlines(), ("branch push CI must use the run ID", block)
+    assert "  cancel-in-progress: true" in block.splitlines()
 
 def gate_script():
     workflow = Path(__file__).parents[1] / ".github" / "workflows" / "ci.yml"
@@ -205,6 +221,7 @@ def test_outputs_and_gate():
 if __name__ == "__main__":
     test_scopes()
     test_pr_push_rename_and_history()
+    test_workflow_concurrency()
     test_lean_policy_outputs()
     test_outputs_and_gate()
     print("ci_scope self-check: OK")

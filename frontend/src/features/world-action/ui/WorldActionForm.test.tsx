@@ -1,9 +1,9 @@
-import { beforeEach as beforeLocaleTest } from 'vitest';
-import { setLocale } from '@/shared/lib/i18n';
+import { setLocale, type Locale } from '@/shared/lib/i18n';
+import { LanguageSwitcher } from '@/shared/ui/LanguageSwitcher';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { suggestWorldAction } from '@/entities/narrative';
-import type { OpenWorldView } from '@/shared/types';
+import type { OpenWorldView, WorldAction } from '@/shared/types';
 import { WorldActionForm } from './WorldActionForm';
 
 vi.mock('@/entities/narrative', () => ({ suggestWorldAction: vi.fn() }));
@@ -41,8 +41,33 @@ function openAdvanced() {
   fireEvent.click(screen.getByText('调整行动方式与目标'));
 }
 
+beforeEach(() => {
+  vi.clearAllMocks();
+  setLocale('zh-CN');
+});
+
+const draftCopy = {
+  en: {
+    language: 'Language', intent: 'Your intent', submit: 'Execute action',
+    warning: 'The scene changed. Choose a new suggestion or confirm this draft.',
+    confirm: 'Confirm for the current scene',
+  },
+  'zh-CN': {
+    language: '语言', intent: '你的意图', submit: '执行行动',
+    warning: '场景已变化，请重新选择建议或确认这份草稿。', confirm: '确认在当前场景继续',
+  },
+};
+
+function formWithLanguage(scene: OpenWorldView, onSubmit: (action: WorldAction) => Promise<unknown>) {
+  return <><LanguageSwitcher /><WorldActionForm view={scene} isPending={false} onSubmit={onSubmit} /></>;
+}
+
+function selectLanguage(from: Locale, to: Locale) {
+  fireEvent.change(screen.getByRole('combobox', { name: draftCopy[from].language }), { target: { value: to } });
+  expect(screen.getByRole('combobox', { name: draftCopy[to].language })).toHaveProperty('value', to);
+}
+
 describe('WorldActionForm', () => {
-  beforeEach(() => vi.clearAllMocks());
 
   it('shows three numbered scene suggestions and a free-input entry', () => {
     render(<WorldActionForm view={view} isPending={false} onSubmit={vi.fn()} />);
@@ -125,8 +150,8 @@ describe('WorldActionForm', () => {
   });
 
   it('requires one confirmation before using an authored draft after its scene changes', async () => {
-    const onSubmit = vi.fn();
-    const { rerender } = render(<WorldActionForm view={view} isPending={false} onSubmit={onSubmit} />);
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(formWithLanguage(view, onSubmit));
     fireEvent.click(screen.getByRole('button', { name: '1. 与守门人交谈' }));
     fireEvent.change(screen.getByLabelText('你的意图'), { target: { value: '问守门人城门是否安全' } });
 
@@ -137,16 +162,25 @@ describe('WorldActionForm', () => {
         { location_id: 'gate', actor_character_ids: ['character'] },
       ] } }],
     } as unknown as OpenWorldView;
-    rerender(<WorldActionForm view={changed} isPending={false} onSubmit={onSubmit} />);
+    rerender(formWithLanguage(changed, onSubmit));
 
     expect(screen.getByLabelText('你的意图')).toHaveProperty('value', '问守门人城门是否安全');
     expect(screen.getByRole('button', { name: '执行行动' }).hasAttribute('disabled')).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: '确认在当前场景继续' }));
-    expect(screen.getByRole('button', { name: '执行行动' }).hasAttribute('disabled')).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: '执行行动' }));
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({
+    selectLanguage('zh-CN', 'en');
+    expect(screen.getByLabelText('Your intent')).toHaveProperty('value', '问守门人城门是否安全');
+    expect(screen.getByText(draftCopy.en.warning)).toBeTruthy();
+    const execute = screen.getByRole('button', { name: 'Execute action' });
+    expect(execute.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(execute);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(suggestWorldAction).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm for the current scene' }));
+    expect(execute.hasAttribute('disabled')).toBe(false);
+    await act(async () => { fireEvent.click(execute); });
+    expect(onSubmit.mock.calls).toEqual([[{
       kind: 'pursue_goal', target_id: null, intent: '问守门人城门是否安全',
-    }));
+    }]]);
+    expect(suggestWorldAction).not.toHaveBeenCalled();
   });
 
   it('keeps an equivalent refreshed view draft and selection', () => {
@@ -373,19 +407,69 @@ describe('WorldActionForm', () => {
   });
 });
 
-// This suite retains the Simplified Chinese journey; locale tests cover the English default.
-beforeLocaleTest(() => setLocale('zh-CN'));
+const draftChoices = [
+  {
+    kind: 'converse', target_id: 'character',
+    labels: { en: '1. Talk to 守门人', 'zh-CN': '1. 与守门人交谈' },
+    intents: { en: 'Try talking to 守门人 about the situation.', 'zh-CN': '尝试与守门人交谈，了解当前局势。' },
+  },
+  {
+    kind: 'investigate', target_id: 'siege',
+    labels: { en: '2. Check on 围城仍在继续', 'zh-CN': '2. 留意围城仍在继续' },
+    intents: { en: 'Check on 围城仍在继续 and plan your next move.', 'zh-CN': '看看围城仍在继续的情况，想好下一步。' },
+  },
+  {
+    kind: 'travel', target_id: 'tower',
+    labels: { en: '3. Travel to 北塔', 'zh-CN': '3. 前往北塔' },
+    intents: { en: 'Travel to 北塔 and see what is happening there.', 'zh-CN': '前往北塔，看看那里的情况。' },
+  },
+] as const;
 
-it('changes UI language without invalidating or replacing an action draft', async () => {
-  setLocale('en');
+async function checkDraftLanguage(choice: typeof draftChoices[number], start: Locale, roundTrip: boolean,
+  edited: boolean, scene = view) {
+  setLocale(start);
   const onSubmit = vi.fn().mockResolvedValue(undefined);
-  render(<WorldActionForm view={view} isPending={false} onSubmit={onSubmit} />);
-  fireEvent.click(screen.getByRole('button', { name: '2. Check on 围城仍在继续' }));
-  const intent = (screen.getByLabelText('Your intent') as HTMLTextAreaElement).value;
-  act(() => setLocale('zh-CN'));
-  expect(screen.getByLabelText('你的意图')).toHaveProperty('value', intent);
-  expect(screen.queryByText('场景已变化，请重新选择建议或确认这份草稿。')).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: '执行行动' }));
-  await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({ kind: 'investigate', target_id: 'siege', intent }));
+  const { rerender } = render(formWithLanguage(scene, onSubmit));
+  fireEvent.click(screen.getByRole('button', { name: choice.labels[start] }));
+  expect(screen.getByLabelText(draftCopy[start].intent)).toHaveProperty('value', choice.intents[start]);
+  const intent = edited ? '保留我的原话 — wait by the gate.' : choice.intents[start];
+  if (edited) fireEvent.change(screen.getByLabelText(draftCopy[start].intent), { target: { value: intent } });
+
+  const checkDraft = (locale: Locale) => {
+    const copy = draftCopy[locale];
+    expect(screen.getByLabelText(copy.intent)).toHaveProperty('value', intent);
+    expect(screen.queryByText(copy.warning)).toBeNull();
+    expect(screen.queryByRole('button', { name: copy.confirm })).toBeNull();
+    expect(screen.getByRole('button', { name: copy.submit }).hasAttribute('disabled')).toBe(false);
+    if (!edited) expect(screen.getByRole('button', { name: choice.labels[locale] }).getAttribute('aria-pressed')).toBe('true');
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(suggestWorldAction).not.toHaveBeenCalled();
+  };
+  const next = start === 'en' ? 'zh-CN' : 'en';
+  checkDraft(start);
+  selectLanguage(start, next);
+  checkDraft(next);
+  rerender(formWithLanguage(structuredClone(scene), onSubmit));
+  checkDraft(next);
+  if (roundTrip) {
+    selectLanguage(next, start);
+    checkDraft(start);
+  }
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: draftCopy[roundTrip ? start : next].submit }));
+  });
+  expect(onSubmit.mock.calls).toEqual([[{ kind: choice.kind, target_id: choice.target_id, intent }]]);
   expect(suggestWorldAction).not.toHaveBeenCalled();
-});
+}
+
+it('changes UI language without invalidating or replacing an action draft', () =>
+  checkDraftLanguage(draftChoices[1], 'en', false, false));
+
+const otherDraftCases = draftChoices.flatMap(choice => (['en', 'zh-CN'] as const).flatMap(start =>
+  [false, true].flatMap(roundTrip => [false, true]
+    .filter(edited => choice !== draftChoices[1] || start !== 'en' || roundTrip || edited)
+    .map(edited => ({ choice, kind: choice.kind, start, roundTrip, edited }))),
+));
+const sceneWithClassifier = { ...view, action_suggestions_available: true };
+it.each(otherDraftCases)('preserves $kind draft in $start (round trip=$roundTrip, edited=$edited)',
+  ({ choice, start, roundTrip, edited }) => checkDraftLanguage(choice, start, roundTrip, edited, sceneWithClassifier));
