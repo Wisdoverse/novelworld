@@ -59,29 +59,32 @@ const CHAPTER_ROW_FIXED_BYTES: usize = CHAPTER_ARRAYS * 4 + 16 + 16 + 4 + 1 + 4 
 const CHUNK_ROW_FIXED_BYTES: usize = CHUNK_ARRAYS * 4 + 16 + 16 + 4;
 
 /// Returns trimmed, non-empty overlapping windows that borrow `content`.
-fn split_chapter_content(content: &str) -> Vec<&str> {
-    let bounds: Vec<usize> = content
-        .char_indices()
-        .map(|(offset, _)| offset)
-        .chain([content.len()])
-        .collect();
-    let chars = bounds.len() - 1;
-    let mut chunks = Vec::new();
-    let mut start = 0;
-
-    while start < chars {
-        let end = (start + CHUNK_CHARS).min(chars);
-        let chunk = content[bounds[start]..bounds[end]].trim();
-        if !chunk.is_empty() {
-            chunks.push(chunk);
+fn split_chapter_content(mut content: &str) -> impl Iterator<Item = &str> {
+    let ascii = content.is_ascii();
+    let width = move |text: &str, count: usize| {
+        if ascii || text.len() <= count {
+            return count.min(text.len());
         }
-        if end == chars {
-            break;
-        }
-        start = end - CHUNK_OVERLAP_CHARS;
-    }
+        let mut chars = text.chars();
+        chars.nth(count - 1);
+        text.len() - chars.as_str().len()
+    };
 
-    chunks
+    std::iter::from_fn(move || {
+        if content.is_empty() {
+            return None;
+        }
+        let stride = width(content, CHUNK_CHARS - CHUNK_OVERLAP_CHARS);
+        let end = stride + width(&content[stride..], CHUNK_OVERLAP_CHARS);
+        let window = &content[..end];
+        content = if end == content.len() {
+            ""
+        } else {
+            &content[stride..]
+        };
+        Some(window.trim())
+    })
+    .filter(|window| !window.is_empty())
 }
 
 struct ChunkRow<'a> {
@@ -91,11 +94,10 @@ struct ChunkRow<'a> {
 }
 
 /// Splits one chapter and numbers its kept windows from zero.
-fn chapter_chunk_rows(chapter: &Chapter) -> Vec<(ChunkRow<'_>, usize)> {
+fn chapter_chunk_rows(chapter: &Chapter) -> impl Iterator<Item = (ChunkRow<'_>, usize)> {
     split_chapter_content(&chapter.content)
-        .into_iter()
         .enumerate()
-        .map(|(chunk_index, content)| {
+        .map(move |(chunk_index, content)| {
             let row = ChunkRow {
                 chapter_id: chapter.id,
                 chunk_index: chunk_index as i32,
@@ -103,7 +105,6 @@ fn chapter_chunk_rows(chapter: &Chapter) -> Vec<(ChunkRow<'_>, usize)> {
             };
             (row, CHUNK_ROW_FIXED_BYTES + content.len())
         })
-        .collect()
 }
 
 fn chapter_row(chapter: &Chapter) -> (&Chapter, usize) {
@@ -491,7 +492,7 @@ mod tests {
     #[test]
     fn chapter_chunks_are_unicode_safe_and_overlap() {
         let content = "界".repeat(CHUNK_CHARS + 10);
-        let chunks = split_chapter_content(&content);
+        let chunks: Vec<_> = split_chapter_content(&content).collect();
 
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].chars().count(), CHUNK_CHARS);
@@ -506,6 +507,59 @@ mod tests {
                 .take(CHUNK_OVERLAP_CHARS)
                 .collect::<String>()
         );
+    }
+
+    #[test]
+    fn chapter_chunk_rows_match_scalar_reference() {
+        let lengths = [
+            0, 1, 150, 1049, 1050, 1051, 1199, 1200, 1201, 2249, 2250, 2251, 4400,
+        ];
+        let mixed = [' ', 'a', 'é', '界', '🦊', '\t', '\u{3000}', '\n'];
+        for length in lengths {
+            for shape in 0..5 {
+                let content = (0..length)
+                    .map(|index| match shape {
+                        0 => mixed[index % mixed.len()],
+                        1 => [' ', '\t', '\u{3000}'][index % 3],
+                        2 if index < 1200 || (1300..3500).contains(&index) => '\u{3000}',
+                        2 => '界',
+                        3 if index == 0 || index + 1 == length => '🦊',
+                        4 => ['x', ' ', '\t', 'y'][index % 4],
+                        _ => ' ',
+                    })
+                    .collect();
+                let chapter = Chapter::new(Uuid::nil(), 1, None, content);
+                let scalars = chapter.content.chars().collect::<Vec<_>>();
+                let last_start = scalars.len().saturating_sub(1200).div_ceil(1050) * 1050;
+                let expected = (0..=last_start)
+                    .step_by(1050)
+                    .map(|start| {
+                        scalars[start..(start + 1200).min(scalars.len())]
+                            .iter()
+                            .collect::<String>()
+                            .trim()
+                            .to_owned()
+                    })
+                    .filter(|window| !window.is_empty())
+                    .enumerate()
+                    .map(|(index, window)| {
+                        let bytes = 52 + window.len();
+                        (chapter.id, index as i32, window, bytes)
+                    })
+                    .collect::<Vec<_>>();
+                let actual = chapter_chunk_rows(&chapter)
+                    .map(|(row, bytes)| {
+                        (
+                            row.chapter_id,
+                            row.chunk_index,
+                            row.content.to_owned(),
+                            bytes,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "length {length}, shape {shape}");
+            }
+        }
     }
 
     /// Drives `Batch` the way the writer does.
