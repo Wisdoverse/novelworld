@@ -127,6 +127,26 @@ and role check at each attempt to Boolean values. It assumes the same
 deterministic fact identity at each retry. Embedding and fact payload matching
 are outside this proof. See [SPEC §6.2.4](../../SPEC.md#624-permanent-layer).
 
+After any finite trace from the initial state, the outstanding request's
+source equals the world's current source. Expiry leaves the SQL row in
+`in_progress`. Reclaim or supersession replaces the expired owner in one
+transaction. The slot opens after a fenced failure or after the pending
+projection is saved or skipped. Historical journal entries retain the source
+at which they were committed.
+
+The repository checks exercise fresh adjacent source commands against live,
+expired, and pending turns, then replay an accepted receipt after release.
+The shared row lock and the extension's statement timeout are transaction
+local. The timeout tests compare the same session's inherited settings after
+rollback and successful retry. The proof abstracts the PostgreSQL transaction,
+lease clock, and acknowledgement boundaries. The test outcomes establish
+SQLSTATE and durable state under the fixture conditions.
+
+```bash
+cargo test --locked -p integration-tests --test repository_contracts world_source_busy_preserves_outstanding_turn_authority -- --exact
+cargo test --locked -p integration-tests --test repository_contracts row_lock_wait_is_bounded_and_writes_nothing
+```
+
 The scan proof models `rotate_pending_memory_projections` as rotation of the
 selected prefix to the tail. It proves that after each earlier row rotates,
 the target reaches the front. That statement assumes a fixed finite queue of
