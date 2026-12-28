@@ -95,6 +95,19 @@ A schedule with three status retries, one complete empty JSON result and
 another retryable response dispatches five times. Resetting the status
 counter on fallback incorrectly admits a sixth dispatch.
 
+The status rule applies to the whole `u16` domain, including codes above
+599. The delay model takes a parsed number or a fallback. Rust parses
+`Retry-After` as `u64` seconds, so overflow and HTTP dates use the fallback.
+The proofs bound a status retry's counter and delay and rule out continuation
+on 3xx. Loopback tests check the regular client response and target delivery.
+The allowance and deadline tests above check the budgeted loop separately.
+
+```sh
+cargo test --locked -p llm-client --lib tests::test_should
+cargo test --locked -p llm-client --lib tests::test_retry
+cargo test --locked -p llm-client --lib tests::redirects_are_not_followed_or_observed_as_target_responses -- --exact
+```
+
 ## Stream usage
 
 [BudgetStream.lean](BudgetStream.lean) starts at ordered decoded SSE frames
