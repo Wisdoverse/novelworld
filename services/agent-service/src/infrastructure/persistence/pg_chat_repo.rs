@@ -490,9 +490,7 @@ impl ChatRepository for PgChatRepository {
               AND message.user_id = $2
               AND message.novel_id = $3
               AND turn.status = 'completed'
-              AND turn.persona_source_chapter_high_water BETWEEN 1 AND $5
-              AND turn.persona_source_chapter_high_water <= turn.chapter_context
-              AND turn.chapter_context <= $5
+              AND COALESCE(turn.persona_source_chapter_high_water BETWEEN 1 AND turn.chapter_context, FALSE)
               AND (
                     ($4::uuid IS NULL
                         AND turn.reader_identity_type = 'self'

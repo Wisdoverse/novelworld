@@ -15,6 +15,14 @@ last, character before user before any other role, and descending message ID.
 The inner join excludes messages without a turn. Prompt assembly selects the
 newest limited rows and reverses that prefix for oldest-first display.
 
+In #1011, `find_recent` reduces the three persona and turn bounds from
+`fac38a212a0c3b7ad5fb2eb89ab8d6e7881aed6f` to an inclusive persona range
+against the turn chapter. The joined chapter equality and the message
+progress ceiling already put the turn chapter at or below reader
+progress. The explicit false default excludes null markers. The
+`chat_requires_committed_scoped_evidence` theorem describes the
+resulting visibility condition.
+
 The key for `find_by_layer` in [the memory repository](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs)
 is descending importance, timestamp, and ID. `find_permanent_candidates`
 limits the UUID-v5 journey bucket by timestamp and ID and the legacy bucket
