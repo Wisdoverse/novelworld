@@ -1,0 +1,285 @@
+import Init
+
+namespace WorldEvolutionReplay
+
+structure Scope where
+  user : Nat
+  novel : Nat
+  deriving DecidableEq
+
+structure World where
+  turn : Nat
+  time : Nat
+  originSource : Nat
+  source : Option Nat
+  playerCheckpoint : Nat
+  latestChoice : Nat
+  inventory : List Nat
+  playerLocation : Option Nat
+  events : List (Nat × Nat × Nat)
+  deriving DecidableEq
+
+structure Transition where
+  take : List Nat
+  give : List Nat
+  destination : Option Nat
+  eventPayloads : List Nat
+  deriving DecidableEq
+
+structure Entry where
+  id : Nat
+  expectedTurn : Nat
+  expectedSource : Option Nat
+  frozenCheck : Option Nat
+  transition : Transition
+  deriving DecidableEq
+
+structure Completion where
+  entry : Entry
+  submittedCheck : Option Nat
+
+def removeStock : List Nat → List Nat → Option (List Nat)
+  | inventory, [] => some inventory
+  | inventory, item :: rest =>
+    if item ∈ inventory then removeStock (inventory.erase item) rest else none
+
+def effectiveSource (world : World) : Nat := world.source.getD world.originSource
+
+def sourceMatches (world : World) (expected : Option Nat) : Bool :=
+  match expected with
+  | none => world.source.isNone
+  | some chapter => chapter == effectiveSource world
+
+def reduce (world : World) (entry : Entry) : Option World := do
+  if entry.id = 0 || entry.expectedTurn ≠ world.turn || !sourceMatches world entry.expectedSource then none
+  else
+    let inventory ← removeStock world.inventory entry.transition.take
+    let turn := world.turn + 1
+    let time := world.time + 1
+    some { world with
+      turn := turn, time := time, inventory := inventory ++ entry.transition.give,
+      playerLocation := entry.transition.destination.or world.playerLocation,
+      events := world.events ++ entry.transition.eventPayloads.map (fun event => (turn, time, event)) }
+
+theorem commit_ticks_clocks (world next : World) (entry : Entry)
+    (accepted : reduce world entry = some next) :
+    next.turn = world.turn + 1 ∧ next.time = world.time + 1 := by
+  simp only [reduce] at accepted
+  split at accepted
+  · contradiction
+  · cases h : removeStock world.inventory entry.transition.take
+    · simp [h] at accepted
+    · simp [h] at accepted
+      subst next
+      simp
+
+structure Timeline where
+  world : World
+  journal : List Entry
+  deriving DecidableEq
+
+def complete (timeline : Timeline) (completion : Completion) : Timeline × Bool :=
+  if completion.submittedCheck ≠ completion.entry.frozenCheck then (timeline, false)
+  else
+    match reduce timeline.world completion.entry with
+    | none => (timeline, false)
+    | some next => (⟨next, timeline.journal ++ [completion.entry]⟩, true)
+
+theorem rejected_completion_preserves_checkpoint (timeline : Timeline) (completion : Completion)
+    (rejected : (complete timeline completion).2 = false) :
+    (complete timeline completion).1 = timeline := by
+  by_cases check : completion.submittedCheck = completion.entry.frozenCheck
+  · cases h : reduce timeline.world completion.entry <;> simp_all [complete]
+  · simp [complete, check]
+
+def replay : World → List Entry → Option World
+  | world, [] => some world
+  | world, entry :: rest => (reduce world entry).bind (replay · rest)
+
+theorem replay_append (world : World) (first suffix : List Entry) :
+    replay world (first ++ suffix) = (replay world first).bind (replay · suffix) := by
+  induction first generalizing world with
+  | nil => rfl
+  | cons entry rest ih =>
+    cases h : reduce world entry <;> simp [replay, h, ih]
+
+def runLocal (timeline : Timeline) : List Completion → Timeline
+  | [] => timeline
+  | completion :: rest => runLocal (complete timeline completion).1 rest
+
+theorem rejected_prefix_preserves_checkpoint (timeline : Timeline) (attempts : List Completion)
+    (rejected : ∀ attempt ∈ attempts, (complete timeline attempt).2 = false) :
+    runLocal timeline attempts = timeline := by
+  induction attempts with
+  | nil => rfl
+  | cons first rest ih =>
+    have ignored := rejected_completion_preserves_checkpoint timeline first (rejected first (by simp))
+    simp only [runLocal, ignored]
+    exact ih (fun attempt member => rejected attempt (by simp [member]))
+
+theorem completed_journal_replays (checkpoint : World) (timeline : Timeline)
+    (history : List Completion) (already : replay checkpoint timeline.journal = some timeline.world) :
+    let result := runLocal timeline history
+    replay checkpoint result.journal = some result.world := by
+  induction history generalizing timeline with
+  | nil => exact already
+  | cons completion rest ih =>
+    apply ih
+    by_cases check : completion.submittedCheck = completion.entry.frozenCheck
+    · cases h : reduce timeline.world completion.entry <;>
+        simp [complete, check, h, replay_append, already, replay]
+    · simpa [complete, check] using already
+
+theorem replay_ticks_for_each_journal_entry (checkpoint world : World) (journal : List Entry)
+    (result : replay checkpoint journal = some world) :
+    world.turn = checkpoint.turn + journal.length ∧ world.time = checkpoint.time + journal.length := by
+  induction journal generalizing checkpoint with
+  | nil =>
+    simp [replay] at result
+    subst world
+    simp
+  | cons entry rest ih =>
+    cases h : reduce checkpoint entry with
+    | none => simp [replay, h] at result
+    | some updated =>
+      obtain ⟨turn, time⟩ := commit_ticks_clocks checkpoint updated entry h
+      obtain ⟨finalTurn, finalTime⟩ := ih updated (by simpa [replay, h] using result)
+      simp only [List.length_cons]
+      omega
+
+abbrev Repository := Scope → Timeline
+
+def applyScoped (store : Repository) (scope : Scope) (completion : Completion) : Repository :=
+  fun reader => if reader = scope then (complete (store reader) completion).1 else store reader
+
+def runScoped (store : Repository) : List (Scope × Completion) → Repository
+  | [] => store
+  | (scope, completion) :: rest => runScoped (applyScoped store scope completion) rest
+
+def selected (scope : Scope) (history : List (Scope × Completion)) : List Completion :=
+  (history.filter (fun request => request.1 == scope)).map Prod.snd
+
+theorem histories_observe_only_their_own_scope (store : Repository) (scope : Scope)
+    (history : List (Scope × Completion)) :
+    runScoped store history scope = runLocal (store scope) (selected scope history) := by
+  induction history generalizing store with
+  | nil => rfl
+  | cons next rest ih =>
+    rcases next with ⟨owner, completion⟩
+    simp only [runScoped, ih, selected, List.filter_cons]
+    by_cases same : owner = scope
+    · subst owner
+      simp [applyScoped, runLocal]
+    · simp [applyScoped, Ne.symm same, same]
+
+inductive Status where
+  | inProgress | completed | failed
+  deriving DecidableEq
+
+inductive Projection where
+  | pending | saved | skipped
+  deriving DecidableEq
+
+structure StatusRow where
+  scope : Scope
+  id : Nat
+  status : Status
+  projection : Projection
+  deriving DecidableEq
+
+structure StatusView where
+  status : Status
+  projection : Option Projection
+  source : Option Nat
+  deriving DecidableEq
+
+def readStatus (store : Repository) (rows : List StatusRow) (scope : Scope) (id : Nat) :
+    Repository × List StatusRow × Option StatusView :=
+  let matching := rows.find? (fun row => row.scope == scope && row.id == id)
+  (store, rows, matching.map fun row =>
+    ⟨row.status, if row.status = .completed then some row.projection else none,
+     some (max (effectiveSource (store scope).world)
+       (max (store scope).world.playerCheckpoint (store scope).world.latestChoice))⟩)
+
+theorem status_leaves_both_stores_unchanged (store : Repository) (rows : List StatusRow)
+    (scope : Scope) (id : Nat) :
+    (readStatus store rows scope id).1 = store ∧
+    (readStatus store rows scope id).2.1 = rows := by
+  exact ⟨rfl, rfl⟩
+
+theorem status_does_not_expose_foreign_row (store : Repository) (scope : Scope) (id : Nat)
+    (rows : List StatusRow) (foreign : ∀ row ∈ rows, row.scope ≠ scope ∨ row.id ≠ id) :
+    (readStatus store rows scope id).2.2 = none := by
+  induction rows with
+  | nil => rfl
+  | cons row rest ih =>
+    have head := foreign row (by simp)
+    have tail := ih (fun other mem => foreign other (by simp [mem]))
+    have misses : (row.scope == scope && row.id == id) = false := by
+      rcases head with different | different <;> simp [different]
+    simpa only [readStatus, List.find?_cons, misses, Bool.false_eq_true, ite_false] using tail
+
+inductive Reply where
+  | rejectedTransition
+  | acceptedTransition (validConsequence : Bool)
+  | providerFailure
+  | oversized
+  deriving DecidableEq
+
+inductive Choice where
+  | awaiting | exhausted | accepted | invalidConsequence | providerFailure | oversized
+  deriving DecidableEq
+
+def choiceCall : Nat → List Reply → Nat × Choice
+  | 0, _ => (0, .exhausted)
+  | _ + 1, [] => (0, .awaiting)
+  | fuel + 1, reply :: rest =>
+    match reply with
+    | .providerFailure => (1, .providerFailure)
+    | .oversized => (1, .oversized)
+    | .acceptedTransition valid => (1, if valid then .accepted else .invalidConsequence)
+    | .rejectedTransition =>
+      let next := choiceCall fuel rest
+      (next.1 + 1, next.2)
+
+theorem choice_dispatch_limit (fuel : Nat) (replies : List Reply) :
+    (choiceCall fuel replies).1 ≤ fuel := by
+  induction fuel generalizing replies with
+  | zero => simp [choiceCall]
+  | succ fuel ih =>
+    cases replies with
+    | nil => simp [choiceCall]
+    | cons reply rest =>
+      have bound := ih rest
+      cases reply <;> simp [choiceCall] <;> omega
+
+theorem choice_stops_on_terminal_outcome (fuel : Nat) (reply : Reply) (rest : List Reply)
+    (terminal : reply ≠ .rejectedTransition) :
+    choiceCall (fuel + 1) (reply :: rest) = choiceCall (fuel + 1) [reply] := by
+  cases reply <;> simp_all [choiceCall]
+
+def checkpoint : World := ⟨2, 8, 2, some 3, 2, 1, [1, 2], some 4, []⟩
+def timeline : Timeline := ⟨checkpoint, []⟩
+def badRemoval : Entry := ⟨9, 2, some 3, some 1, ⟨[1, 3], [8], some 9, [7]⟩⟩
+def proper : Completion :=
+  ⟨{ badRemoval with transition := { badRemoval.transition with take := [1] } }, some 1⟩
+
+example : sourceMatches { checkpoint with source := none } (some 2) = true := by decide
+example : sourceMatches { checkpoint with source := none } none = true := by decide
+example : sourceMatches checkpoint none = false := by decide
+example : complete timeline ⟨badRemoval, some 1⟩ = (timeline, false) := by decide
+example : (runLocal timeline [⟨badRemoval, some 1⟩, proper]).world.inventory = [2, 8] := by decide
+example : runScoped (fun _ => timeline) [(⟨1, 2⟩, proper)] ⟨4, 2⟩ = timeline := by decide
+example : (readStatus (fun _ => timeline) [⟨⟨1, 2⟩, 9, .completed, .saved⟩] ⟨4, 2⟩ 9).2.2 =
+    none := by decide
+example : choiceCall 3 [.rejectedTransition, .rejectedTransition, .rejectedTransition,
+    .acceptedTransition true] = (3, .exhausted) := by decide
+example : choiceCall 3 [.rejectedTransition, .providerFailure, .acceptedTransition true] =
+    (2, .providerFailure) := by decide
+
+example : choiceCall 3 [.rejectedTransition, .oversized, .acceptedTransition true] =
+    (2, .oversized) := by decide
+example : choiceCall 3 [.acceptedTransition false, .acceptedTransition true] =
+    (1, .invalidConsequence) := by decide
+
+end WorldEvolutionReplay
