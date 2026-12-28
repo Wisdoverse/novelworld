@@ -1,0 +1,187 @@
+# Reader decisions
+
+A delayed confirmation preserves a newer foreground recovery view. Narrative
+exposes an active turn only if it matches the displayed world and remains
+legal. Chat requires the claimed revision at its last revision read before
+commit. Advanced player entry requires a ready template and an exact
+allocation. Novel exposes the legacy relationship graph at exact completion
+through its final progress read.
+
+Run `bash tools/lean/check.sh` with the [pinned Lean toolchain](./lean-toolchain)
+from the repository root. The Reader family uses independent modules and
+Lean's bundled libraries. The source sync revision is
+`daa0addb43b6a7677f75e20d748ee8d187e41def`.
+
+## Read-only confirmation and pending keys
+
+[ReaderRecovery.lean](./ReaderRecovery.lean) separates the confirmation status
+from publishing a refreshed world. In
+[`useWorldTurnConfirmation`](../../frontend/src/entities/narrative/api.ts),
+a matching `failed` result or a `completed` result with a saved or skipped
+projection triggers a world GET. An unresolved confirmation makes no world
+write. Publication compares both player and world scope, object identity, data
+update count, turn number, and update time. An unchanged object with a changed
+count also blocks replacement if it contains a recoverable turn or pending
+journal entry. A duplicate idle read alone permits the confirmation refresh.
+
+The counterexample to the old revision check uses equal turn numbers and
+timestamps. The delayed idle response replaces a view that contains an
+active turn. The first fix (`f6e488ae`) compared cache references. A foreground
+read that preserves the same reference still needs the update-count check
+from `f8aa6dc1`. The proof uses opaque object identities and read counters as
+observed by the hook. It assumes correctly parsed server timestamps and
+does not model React or TanStack Query scheduling.
+
+[`pendingRequestFromView` and the dashboard effects](../../frontend/src/widgets/world-dashboard/ui/WorldDashboard.tsx)
+prefer the server's pending journal entry over a recoverable turn. A valid
+server request can replace stale local storage for that reader and novel.
+A clear operation preserves a stored request with a different key and a
+local request in a different scope. A matching terminal journal entry can
+clear the local key if the server has no pending request. A confirmation
+clear also waits for a successful refresh in scope, the parent to render the
+same turn and timestamp, and the refreshed view to have no pending request.
+Completed confirmation requires at least one turn of advance from the
+original request. The model uses requests accepted by the
+[storage validator](../../frontend/src/shared/lib/worldTurnStorage.ts).
+It leaves malformed JSON parsing and unavailable browser storage outside
+the state model. A published confirmation refresh comes only from the
+terminal branch of the hook.
+
+A POST with an unknown outcome keeps the key. An explicitly rejected POST
+clears the attempted key and unlocks the form when there is no other
+authoritative request or pending mutation. The error classification follows
+[`isWorldTurnOutcomeUnknown`](../../frontend/src/entities/narrative/api.ts).
+The separate [API interceptor](../../frontend/src/shared/api/client.ts)
+can refresh once for a protected request's 401. On replay, a 401 for the
+still-current bearer clears the session. A resource 403 keeps the session
+and does not refresh. A late 401 with an old bearer preserves the new
+session. `Session.afterResourceResponse` models the invalidation decision
+after the refresh path has resolved. The model uses opaque bearer identities
+and leaves refresh request coalescing, credentials, and redirect delivery
+to the client tests.
+
+Run the frontend suites from `frontend`. The narrative suite includes both
+foreground/confirmation orders, replacement keys, and structurally shared
+active and idle views. The dashboard suite includes the durable failed
+confirmation, protected stored keys, projection pending, and terminal
+rejection. The client suite checks replay status 401 and 403 separately.
+
+```bash
+pnpm test src/entities/narrative/api.test.ts src/widgets/world-dashboard/ui/WorldDashboard.test.tsx src/shared/api/client.test.ts
+```
+
+## Displayed authority and chat revision
+
+[ReaderAuthority.lean](./ReaderAuthority.lean) follows
+[`open_world_view`](../../services/narrative-service/src/application/handlers/mod.rs).
+A recoverable turn must match the displayed turn, the effective source
+chapter, and the action gate. A missing expected source chapter matches
+only a legacy world without an admitted source. Source visibility checks
+use a saved self-reader progress record and the maximum of the stored player
+checkpoint, committed choices, and effective source high-water. Each
+successful view attempt used matching world fingerprints and visible progress
+at both reads. The handler may retry a changed fingerprint once. The proof
+covers the successful attempt's publication conditions.
+
+[`validate_world_action`](../../services/narrative-service/src/domain/entities/narrative_node.rs)
+and [`WorldAction::validate` and `WorldSession::validate_action`](../../services/narrative-service/src/domain/entities/world_session.rs)
+check the committed checkpoint, bounded trimmed text, and the target's
+membership in the effective context. Thread advancement and resolution
+also require an open thread. Character actions require a visible UUID that
+is alive in both the canonical context and the session. The model uses
+the character count, trim equality, and disallowed-control result from
+decoded text. It assumes decoded and structurally validated world data,
+well-formed identifiers, correctly scoped repository reads, and the world
+fingerprint as an opaque identity.
+
+The Agent
+[`chat_stream_with_expected` and `chat_with_expected`](../../services/agent-service/src/application/handlers/mod.rs)
+compare the final world revision to the claimed revision. A different
+revision, unavailable context, or lost lease prevents commit on either
+path. Only after a matching read and reading-lease confirmation can the
+repository accept the atomic pair. An unbuffered stream can already have
+emitted a delta before the final comparison. Requests with an expected
+reading context or a chapter-chat projection buffer those deltas. The model
+covers a new claimed turn after provider output. It does not cover replay
+of a prior committed turn, provider output validity, or delivery after
+commit.
+
+```bash
+cargo test --locked -p narrative-service --lib toctou_tests::open_world_view_recovers_a_context_valid_active_turn_only -- --exact
+cargo test --locked -p narrative-service --lib toctou_tests::client_world_revision_is_the_claim_and_stale_requests_stop_before_provider -- --exact
+cargo test --locked -p agent-service --lib chat_world_revision_histories
+```
+
+The Agent command uses the merged history test from #848. At the source sync
+revision, its cases are in `changed_branch_revision_after_provider_commits_no_messages`,
+`equivalent_visible_context_with_new_revision_streams_no_done_or_commit`, and
+`unavailable_final_revision_commits_no_messages`.
+
+## Player entry
+
+[ReaderEntry.lean](./ReaderEntry.lean) models the button and submit handler
+in [PlayerEntryForm](../../frontend/src/features/player-entry/ui/PlayerEntryForm.tsx).
+Pending and timeline locks stop submission in either mode.
+An advanced submission requires a selected template, the exact number of
+score keys, an in-range integer for each attribute, and the exact point
+budget. The payload retains the selected canon, schema, prompt, and optional
+series binding. A narrative payload requires the narrative mode. Empty
+location choices initialize the location to null. A reader's explicit null
+selection stays null when later choices are available.
+
+The model takes the browser's constraint-validation result separately from
+the handler. It checks that bypassing browser validation still cannot bypass
+the form guard. The older handler before `0d142255` checked only the two
+locks. A native submit event could therefore send the narrative fallback
+while advanced mode was selected and the template was absent. The
+model assumes a valid template with distinct attributes and the distinct
+keys of a JavaScript score object. Integer scores and sums must lie within
+the exact range used by the template.
+
+The frontend cases use `requestSubmit`, exercise the disabled button and
+bypassed browser constraints, and check binding, mode switch, and null
+location. Run from `frontend`.
+
+```bash
+pnpm test src/features/player-entry/ui/PlayerEntryForm.test.tsx
+```
+
+## Legacy relationship graph
+
+[ReaderGraph.lean](./ReaderGraph.lean) records the read order of
+[`list_available_relationships`](../../services/novel-service/src/application/handlers/mod.rs):
+owned book, initial progress, its chapter, relationships, and final progress.
+A non-ready book returns empty before any progress or relationship read.
+The first progress read must be valid and at exact full completion before
+the relationship read. After reading the graph, Novel checks the saved
+progress again against the captured book. A rewind observed there prevents
+exposure. A rewind after the last read can still occur before delivery.
+The handler does not take a joint SQL snapshot or repeat the chapter read
+after the last progress check. The model assumes the scoped repository
+contracts for the book and progress reads.
+
+```bash
+cargo test --locked -p novel-service --lib application::handlers::reading_progress_handler_tests::legacy_relationship_progress_matrix -- --exact
+```
+
+The command uses the merged matrix from #865. At the source sync revision,
+its cases are in `relationships_require_exact_full_progress_and_recheck_after_io`
+and `non_ready_novel_never_reads_or_exposes_relationships`.
+
+## Source drift
+
+Compare each linked owner against the sync revision when changing its guards.
+For example, inspect the cache, dashboard, and form decisions with:
+
+```bash
+git diff daa0addb43b6a7677f75e20d748ee8d187e41def -- \
+  frontend/src/entities/narrative/api.ts frontend/src/widgets/world-dashboard/ui/WorldDashboard.tsx \
+  frontend/src/shared/api/client.ts frontend/src/features/player-entry/ui/PlayerEntryForm.tsx
+```
+
+For the service decisions, also compare the linked Narrative, Agent, and
+Novel handler and domain files. Move this guide's sync revision with the
+proof only after rechecking the correspondence. Keep the existing browser,
+handler, and repository tests. The Lean results concern the modeled
+decisions under these assumptions. React scheduling, SQL snapshots, actual
+reader identity, and provider outcomes require separate evidence.

@@ -161,6 +161,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn public_serialization_preserves_legacy_guidance_and_redacts_near_matches() {
+        let mut novel = Novel::create(Uuid::nil(), "Source".into(), None);
+        let legacy = "Previous import failed; retry or re-upload the source";
+        let fallback = "Import processing failed; retry the import";
+        for (stored, expected) in [
+            (None, None),
+            (Some(legacy.to_owned()), Some(legacy)),
+            (
+                Some(format!("{legacy}: private provider detail")),
+                Some(fallback),
+            ),
+            (
+                Some(format!("private provider detail: {legacy}")),
+                Some(fallback),
+            ),
+        ] {
+            novel.parse_error = stored;
+            let value = serde_json::to_value(&novel).unwrap();
+            assert_eq!(value["parse_error"], serde_json::json!(expected));
+        }
+    }
+
+    #[test]
     fn public_serialization_omits_internal_ownership_and_storage_fields() {
         let mut novel = Novel::create(Uuid::new_v4(), "Private source".into(), None);
         novel.retain_source_file("source-files/private-user/private-novel".into());

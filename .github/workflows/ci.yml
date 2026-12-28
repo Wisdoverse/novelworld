@@ -40,6 +40,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Test CI scope selection
         run: python3 tools/ci_scope_test.py
       - name: Select affected jobs
@@ -59,6 +60,29 @@ jobs:
         if: steps.scope.outputs.backend == 'true'
         timeout-minutes: 10
         run: tests/e2e/gitleaks_self_test.sh
+      - name: Check Lean proofs
+        if: steps.scope.outputs.lean == 'true'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=4.37.1
+          if [[ $(<tools/lean/lean-toolchain) != "leanprover/lean4:v$version" ]]; then
+            printf 'Lean toolchain must be leanprover/lean4:v%s.\n' "$version" >&2
+            exit 1
+          fi
+          tool_dir=$(mktemp -d "$RUNNER_TEMP/lean.XXXXXX")
+          trap 'rm -rf -- "$tool_dir"' EXIT
+          archive="$tool_dir/lean.tar.zst"
+          curl --proto '=https' --proto-redir '=https' --location --fail --silent --show-error \
+            --connect-timeout 10 --max-time 180 --output "$archive" \
+            "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst"
+          printf 'dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  %s\n' "$archive" |
+            sha256sum --check
+          tar --zstd -xf "$archive" -C "$tool_dir"
+          lean_bin="$tool_dir/lean-$version-linux/bin"
+          test -x "$lean_bin/lean"
+          PATH="$lean_bin:$PATH" bash tools/lean/check.sh
 
   unix-launcher:
     name: Unix Launcher
