@@ -1026,6 +1026,7 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
             evidence.mkdir(mode=0o700)
             public = Path(directory) / "public"
             public.mkdir(mode=0o755)
+            public.chmod(0o755)
             occupied = Path(directory) / "occupied"
             occupied.mkdir(mode=0o700)
             (occupied / "old.json").write_bytes(b"old")
@@ -1037,19 +1038,22 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
             file.touch(mode=0o600)
             invalid = (evidence, Path(directory), public, occupied, link, file,
                        Path(directory) / "missing", Path(in_checkout), Path("relative"))
+            sentinel = RuntimeError("stop before Docker")
             for reports in invalid:
                 with self.subTest(reports=reports), \
                      mock.patch.object(LIFECYCLE.shutil, "which", return_value="/usr/bin/socat"), \
-                     mock.patch.object(runner, "docker_inventory_snapshot") as inventory, \
+                     mock.patch.object(runner, "docker_inventory_snapshot", side_effect=sentinel) as inventory, \
                      mock.patch.object(runner, "write_private") as write:
                     lifecycle = self.ingress_lifecycle(network=False)
                     lifecycle.subnet = "10.254.241.0/28"
-                    with self.assertRaises((LIFECYCLE.Failure, runner.diagnostic.DiagnosticFailure)):
+                    with self.assertRaises((LIFECYCLE.Failure, runner.diagnostic.DiagnosticFailure)) as failure:
                         lifecycle.journey_wiring(None, evidence, reports)
+                    if reports == public:
+                        self.assertIsInstance(failure.exception, runner.diagnostic.DiagnosticFailure)
+                        self.assertEqual(failure.exception.code, "diagnostic_private_permissions_invalid")
                     inventory.assert_not_called()
                     write.assert_not_called()
                     self.assertEqual(list(evidence.iterdir()), [])
-            sentinel = RuntimeError("stop before Docker")
             with mock.patch.object(LIFECYCLE.shutil, "which", return_value="/usr/bin/socat"), \
                  mock.patch.object(runner, "docker_inventory_snapshot", side_effect=sentinel) as inventory, \
                  mock.patch.object(runner, "write_private") as write:
