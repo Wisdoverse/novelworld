@@ -290,6 +290,13 @@ Run the branch retry property with
 It checks bounded response histories and reader authority before each retry.
 It uses local fixtures. PostgreSQL linearization and provider quality require separate evidence.
 
+Run `cargo test --locked -p narrative-service --lib world_turn_stops_at_first_rejection`
+and `cargo test --locked -p narrative-service --lib client_world_revision_is_the_claim`.
+The matrix checks which rejection wins when faults affect different stages.
+It checks exact claim failures and the journal, provider, commit, and memory boundaries.
+It uses in-memory repositories and a scripted provider. Database ordering
+and provider behavior require separate evidence.
+
 Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
 to check the SSE decoder and provider parsers at every byte split. This
 synthetic test checks cumulative token accounting and failure handling offline.
