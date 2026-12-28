@@ -146,6 +146,27 @@ location. Run from `frontend`.
 pnpm test src/features/player-entry/ui/PlayerEntryForm.test.tsx
 ```
 
+### Shared series rules
+
+The #953 checks follow source revision `17e953e8376ed0029be21aabfe0622d1cb5b98ec`.
+The [series binding](https://github.com/Wisdoverse/novelworld/blob/17e953e8376ed0029be21aabfe0622d1cb5b98ec/frontend/src/shared/types/index.ts#L121-L131)
+contains a series ID and a revision. The form [requests rules for the target](https://github.com/Wisdoverse/novelworld/blob/17e953e8376ed0029be21aabfe0622d1cb5b98ec/frontend/src/features/player-entry/ui/PlayerEntryForm.tsx#L25-L45)
+and [loads the returned template and initial scores](https://github.com/Wisdoverse/novelworld/blob/17e953e8376ed0029be21aabfe0622d1cb5b98ec/frontend/src/features/player-entry/ui/PlayerEntryForm.tsx#L135-L164).
+Its [submit handler](https://github.com/Wisdoverse/novelworld/blob/17e953e8376ed0029be21aabfe0622d1cb5b98ec/frontend/src/features/player-entry/ui/PlayerEntryForm.tsx#L66-L91)
+uses the player's form data and local scores with the selected binding.
+
+The model represents opaque IDs by distinct natural numbers and assumes exact
+representations for revisions and version tags. It starts with the selected
+template and decoded scores. `different_series_bindings_different_payload`
+proves unequal payloads for successful advanced submissions with different
+selected series bindings. `narrative_after_switch` also applies with a shared template and
+edited scores still loaded. The tests cross two series IDs, two revisions,
+and all five 20-point allocations between 8 and 12. They check the target
+request, the complete callback payload and preservation of the supplied
+source template. The extra revision is synthetic callback input. Service
+issuance, server-side binding retention and rendered copy are outside the
+Lean projection.
+
 ## Legacy relationship graph
 
 [ReaderGraph.lean](./ReaderGraph.lean) records the read order of
