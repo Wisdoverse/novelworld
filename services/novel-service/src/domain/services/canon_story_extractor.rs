@@ -754,8 +754,7 @@ pub fn parse_chunk(
     let mut extraction = serde_json::from_str::<ChunkExtraction>(raw.trim()).map_err(|error| {
         CanonExtractionError::json(format!("chunk JSON is invalid: {error}"), &error)
     })?;
-    repair_chunk_evidence(&mut extraction, &chunk.content);
-    validate_chunk(&extraction, chunk)?;
+    validate_chunk(&mut extraction, chunk)?;
     Ok(extraction)
 }
 
@@ -819,85 +818,41 @@ pub fn canonicalize_character_references(
     Ok(())
 }
 
-fn repair_chunk_evidence(extraction: &mut ChunkExtraction, source: &str) {
-    repair_evidence(&mut extraction.arc.evidence, source);
-    for event in &mut extraction.events {
-        event.locations.truncate(MAX_REFERENCES_PER_FACT);
-        event.characters.truncate(MAX_REFERENCES_PER_FACT);
-        event.factions.truncate(MAX_REFERENCES_PER_FACT);
-        repair_evidence(&mut event.evidence, source);
-    }
-    for fact in extraction
-        .locations
-        .iter_mut()
-        .chain(&mut extraction.factions)
-    {
-        repair_evidence(&mut fact.evidence, source);
-    }
-    for rule in &mut extraction.world_rules {
-        repair_evidence(&mut rule.evidence, source);
-    }
-    for goal in &mut extraction.character_goals {
-        repair_evidence(&mut goal.evidence, source);
-    }
-    for state in &mut extraction.character_states {
-        repair_evidence(&mut state.evidence, source);
-    }
-    for relationship in &mut extraction.relationships {
-        repair_evidence(&mut relationship.evidence, source);
-    }
-    for death in &mut extraction.deaths {
-        repair_evidence(&mut death.evidence, source);
-    }
-    for thread in &mut extraction.threads {
-        repair_evidence(&mut thread.evidence, source);
-    }
-    if let Some(ending) = &mut extraction.ending {
-        repair_evidence(&mut ending.evidence, source);
-        for state in ending
-            .faction_states
-            .iter_mut()
-            .chain(&mut ending.location_states)
-        {
-            repair_evidence(&mut state.evidence, source);
-        }
-    }
-}
+type EvidenceProjection = (String, Vec<(usize, usize, char)>);
 
-fn repair_evidence(evidence: &mut ExtractedEvidence, source: &str) {
-    if source.contains(&evidence.excerpt) {
-        return;
-    }
-    let needle = evidence
+fn repair_nonliteral(
+    evidence: &mut ExtractedEvidence,
+    source: &str,
+    projection: &std::cell::OnceCell<EvidenceProjection>,
+) {
+    let needle: String = evidence
         .excerpt
-        .char_indices()
-        .filter_map(|(_, character)| evidence_character(character))
-        .collect::<Vec<_>>();
+        .chars()
+        .filter_map(evidence_character)
+        .collect();
     if needle.is_empty() {
         return;
     }
-    let haystack = source
-        .char_indices()
-        .filter_map(|(offset, character)| {
-            evidence_character(character)
-                .map(|normalized| (offset, character.len_utf8(), normalized))
-        })
-        .collect::<Vec<_>>();
-    let matched = haystack
-        .windows(needle.len())
-        .position(|window| {
-            window
-                .iter()
-                .map(|entry| entry.2)
-                .eq(needle.iter().copied())
-        })
-        .map(|position| (position, needle.len()))
-        .or_else(|| partial_evidence_match(&haystack, &needle));
+    let (text, entries) = projection.get_or_init(|| {
+        let mut text = String::with_capacity(source.len());
+        let mut entries = Vec::with_capacity(source.chars().count());
+        for (offset, character) in source.char_indices() {
+            if let Some(normalized) = evidence_character(character) {
+                text.push(normalized);
+                entries.push((offset, character.len_utf8(), normalized));
+            }
+        }
+        (text, entries)
+    });
+    let matched = text
+        .find(&needle)
+        .map(|byte| (text[..byte].chars().count(), needle.chars().count()))
+        .or_else(|| partial_evidence_match(entries, &needle.chars().collect::<Vec<_>>()));
     let Some((position, length)) = matched else {
         return;
     };
-    let start = haystack[position].0;
-    let last = haystack[position + length - 1];
+    let start = entries[position].0;
+    let last = entries[position + length - 1];
     evidence.excerpt = source[start..last.0 + last.1].to_owned();
 }
 
@@ -984,13 +939,32 @@ fn evidence_character(character: char) -> Option<char> {
 }
 
 fn validate_chunk(
-    extraction: &ChunkExtraction,
+    extraction: &mut ChunkExtraction,
     chunk: &CanonSourceChunk,
 ) -> Result<(), CanonExtractionError> {
+    let source = &chunk.content;
+    let projection = std::cell::OnceCell::new();
+    let evidence = |value: &mut ExtractedEvidence| {
+        let literal = source.contains(&value.excerpt);
+        if !literal {
+            repair_nonliteral(value, source, &projection);
+        }
+        text("evidence excerpt", &value.excerpt)?;
+        if !value.confidence.is_finite() || !(0.0..=1.0).contains(&value.confidence) {
+            return invalid("evidence confidence must be between 0 and 1");
+        }
+        if !literal && !source.contains(&value.excerpt) {
+            return Err(CanonExtractionError {
+                kind: CanonExtractionErrorKind::EvidenceMismatch,
+                message: "evidence excerpt must be a source-verbatim substring".into(),
+            });
+        }
+        Ok(())
+    };
     token("arc key", &extraction.arc.key)?;
     text("arc title", &extraction.arc.title)?;
     text("arc summary", &extraction.arc.summary)?;
-    evidence(&extraction.arc.evidence, &chunk.content)?;
+    evidence(&mut extraction.arc.evidence)?;
     for (kind, count) in [
         ("events", extraction.events.len()),
         ("locations", extraction.locations.len()),
@@ -1006,8 +980,11 @@ fn validate_chunk(
             return limit(format!("{kind} exceeds {MAX_ITEMS_PER_KIND} items"));
         }
     }
-    for (index, event) in extraction.events.iter().enumerate() {
+    for (index, event) in extraction.events.iter_mut().enumerate() {
         text("event summary", &event.summary)?;
+        event.locations.truncate(MAX_REFERENCES_PER_FACT);
+        event.characters.truncate(MAX_REFERENCES_PER_FACT);
+        event.factions.truncate(MAX_REFERENCES_PER_FACT);
         unique_tokens("event locations", &event.locations)?;
         unique_tokens("event characters", &event.characters)?;
         unique_tokens("event factions", &event.factions)?;
@@ -1017,71 +994,78 @@ fn validate_chunk(
                 return invalid("event causes must be unique earlier indexes");
             }
         }
-        evidence(&event.evidence, &chunk.content)?;
+        evidence(&mut event.evidence)?;
     }
-    for fact in extraction.locations.iter().chain(&extraction.factions) {
+    for fact in extraction
+        .locations
+        .iter_mut()
+        .chain(&mut extraction.factions)
+    {
         token("fact name", &fact.name)?;
         text("fact description", &fact.description)?;
-        evidence(&fact.evidence, &chunk.content)?;
+        evidence(&mut fact.evidence)?;
     }
-    for rule in &extraction.world_rules {
+    for rule in &mut extraction.world_rules {
         token("world rule key", &rule.key)?;
         text("world rule", &rule.description)?;
-        evidence(&rule.evidence, &chunk.content)?;
+        evidence(&mut rule.evidence)?;
     }
-    for goal in &extraction.character_goals {
+    for goal in &mut extraction.character_goals {
         token("goal character", &goal.character)?;
         text("goal", &goal.description)?;
-        evidence(&goal.evidence, &chunk.content)?;
+        evidence(&mut goal.evidence)?;
     }
     validate_states(
         "character states",
-        &extraction.character_states,
-        &chunk.content,
+        &mut extraction.character_states,
+        &evidence,
     )?;
-    for relationship in &extraction.relationships {
+    for relationship in &mut extraction.relationships {
         token("relationship from_character", &relationship.from_character)?;
         token("relationship to_character", &relationship.to_character)?;
         token("relationship kind", &relationship.kind)?;
         text("relationship", &relationship.description)?;
-        evidence(&relationship.evidence, &chunk.content)?;
+        evidence(&mut relationship.evidence)?;
     }
-    for death in &extraction.deaths {
+    for death in &mut extraction.deaths {
         token("death character", &death.character)?;
         if death.event_index >= extraction.events.len() {
             return invalid("death event_index does not exist in this chunk");
         }
         text("death", &death.description)?;
-        evidence(&death.evidence, &chunk.content)?;
+        evidence(&mut death.evidence)?;
     }
-    for thread in &extraction.threads {
+    for thread in &mut extraction.threads {
         token("thread key", &thread.key)?;
         text("thread", &thread.description)?;
         if !matches!(thread.status.as_str(), "open" | "resolved") {
             return invalid("thread status must be open or resolved");
         }
-        evidence(&thread.evidence, &chunk.content)?;
+        evidence(&mut thread.evidence)?;
     }
-    match (&extraction.ending, chunk.is_final) {
-        (Some(ending), true) => validate_ending(ending, &chunk.content)?,
+    match (&mut extraction.ending, chunk.is_final) {
+        (Some(ending), true) => validate_ending(ending, &evidence)?,
         (None, false) => {}
         _ => return invalid("ending presence must match FINAL_CHUNK"),
     }
     Ok(())
 }
 
-fn validate_ending(ending: &ExtractedEnding, source: &str) -> Result<(), CanonExtractionError> {
+fn validate_ending(
+    ending: &mut ExtractedEnding,
+    evidence: &impl Fn(&mut ExtractedEvidence) -> Result<(), CanonExtractionError>,
+) -> Result<(), CanonExtractionError> {
     text("ending summary", &ending.summary)?;
-    evidence(&ending.evidence, source)?;
-    for states in [&ending.faction_states, &ending.location_states] {
+    evidence(&mut ending.evidence)?;
+    for states in [&mut ending.faction_states, &mut ending.location_states] {
         if states.len() > MAX_ITEMS_PER_KIND {
             return limit("ending state list is too large");
         }
         let mut names = HashSet::new();
-        for state in states.iter() {
+        for state in states.iter_mut() {
             token("ending state name", &state.name)?;
             text("ending state", &state.state)?;
-            evidence(&state.evidence, source)?;
+            evidence(&mut state.evidence)?;
             if !names.insert(normalize(&state.name)) {
                 return invalid("ending state names must be unique");
             }
@@ -1092,8 +1076,8 @@ fn validate_ending(ending: &ExtractedEnding, source: &str) -> Result<(), CanonEx
 
 fn validate_states(
     name: &str,
-    states: &[ExtractedState],
-    source: &str,
+    states: &mut [ExtractedState],
+    evidence: &impl Fn(&mut ExtractedEvidence) -> Result<(), CanonExtractionError>,
 ) -> Result<(), CanonExtractionError> {
     if states.len() > MAX_ITEMS_PER_KIND {
         return limit(format!("{name} exceeds {MAX_ITEMS_PER_KIND} items"));
@@ -1102,7 +1086,7 @@ fn validate_states(
     for state in states {
         token(name, &state.name)?;
         text(name, &state.state)?;
-        evidence(&state.evidence, source)?;
+        evidence(&mut state.evidence)?;
         if !names.insert(normalize(&state.name)) {
             return invalid(format!("{name} must have unique names"));
         }
@@ -1562,20 +1546,6 @@ fn source_evidence(chapter_number: i32, evidence: &ExtractedEvidence) -> SourceE
     }
 }
 
-fn evidence(value: &ExtractedEvidence, source: &str) -> Result<(), CanonExtractionError> {
-    text("evidence excerpt", &value.excerpt)?;
-    if !value.confidence.is_finite() || !(0.0..=1.0).contains(&value.confidence) {
-        return invalid("evidence confidence must be between 0 and 1");
-    }
-    if !source.contains(&value.excerpt) {
-        return Err(CanonExtractionError {
-            kind: CanonExtractionErrorKind::EvidenceMismatch,
-            message: "evidence excerpt must be a source-verbatim substring".into(),
-        });
-    }
-    Ok(())
-}
-
 fn unique_tokens(name: &str, values: &[String]) -> Result<(), CanonExtractionError> {
     if values.len() > MAX_REFERENCES_PER_FACT {
         return limit(format!(
@@ -2004,7 +1974,8 @@ mod tests {
             excerpt: "一二三四五六七八九十甲，后文完全改写".into(),
             confidence: 1.0,
         };
-        repair_evidence(&mut weak_anchor, "一二三四五六七八九十甲，原文不同");
+        let source = "一二三四五六七八九十甲，原文不同";
+        repair_nonliteral(&mut weak_anchor, source, &std::cell::OnceCell::new());
         assert_eq!(weak_anchor.excerpt, "一二三四五六七八九十甲，后文完全改写");
 
         let mut invented = valid.clone();
@@ -2105,12 +2076,164 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chunk_parser_preserves_first_rejection_with_multiple_faults() {
+        let excerpt = "The gate opens.";
+        let chunk = CanonSourceChunk {
+            chapter_number: 1,
+            chunk_index: 0,
+            is_final: true,
+            content: excerpt.into(),
+        };
+        let mut reply = base_extraction(excerpt, true);
+        let check = |reply: &ChunkExtraction, reason| {
+            let error = parse_chunk(&serde_json::to_string(reply).unwrap(), &chunk).unwrap_err();
+            assert_eq!(error.reason_code(), "shape_invalid");
+            assert_eq!(
+                error.to_string(),
+                format!("invalid canonical extraction: {reason}")
+            );
+        };
+
+        reply.arc.evidence = ExtractedEvidence {
+            excerpt: String::new(),
+            confidence: -1.0,
+        };
+        reply.events[0].caused_by = vec![0];
+        reply.events[0].evidence.excerpt = "invented".into();
+        check(&reply, "evidence excerpt must be bounded non-empty text");
+
+        reply.arc.evidence.excerpt = "invented".into();
+        check(&reply, "evidence confidence must be between 0 and 1");
+
+        reply.arc.evidence = extracted_evidence(excerpt);
+        check(&reply, "event causes must be unique earlier indexes");
+
+        reply.events[0].caused_by.clear();
+        reply.events[0].evidence = extracted_evidence(excerpt);
+        let ending = reply.ending.as_mut().unwrap();
+        ending.faction_states[0].state.clear();
+        ending.faction_states[0].evidence.excerpt = "invented".into();
+        ending.location_states[0].name.clear();
+        check(&reply, "ending state must be bounded non-empty text");
+    }
+
+    #[test]
+    fn chunk_parser_repairs_all_evidence_fields_against_oracle() {
+        fn visit_excerpts(value: &mut serde_json::Value, replace: &mut impl FnMut(&mut String)) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    if let Some(excerpt) = fields.get_mut("excerpt") {
+                        let mut text = excerpt.as_str().unwrap().to_owned();
+                        replace(&mut text);
+                        *excerpt = text.into();
+                    } else {
+                        for value in fields.values_mut() {
+                            visit_excerpts(value, replace);
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        visit_excerpts(item, replace);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut fixture = base_extraction("placeholder", true);
+        fixture.relationships.push(ExtractedRelationship {
+            from_character: "Hero".into(),
+            to_character: "Guard".into(),
+            kind: "ally".into(),
+            description: "They defend the tower.".into(),
+            evidence: extracted_evidence("placeholder"),
+        });
+        fixture.deaths.push(ExtractedDeath {
+            character: "Guard".into(),
+            event_index: 0,
+            description: "The guard falls.".into(),
+            evidence: extracted_evidence("placeholder"),
+        });
+        fixture.events[0].characters = (0..MAX_REFERENCES_PER_FACT)
+            .map(|id| format!("Actor {id}"))
+            .collect();
+        fixture.events[0].characters.push(String::new());
+        let template = serde_json::to_value(fixture).unwrap();
+
+        for seed in 0..8 {
+            let quotes = (0..13)
+                .map(|index| format!("篇{seed}，第{index}幕：英雄跨过石桥到达高塔"))
+                .collect::<Vec<_>>();
+            let chunk = CanonSourceChunk {
+                chapter_number: 1,
+                chunk_index: 0,
+                is_final: true,
+                content: format!(
+                    "{}。{}",
+                    quotes
+                        .iter()
+                        .rev()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join("。"),
+                    quotes.join("!").replace('，', " ").replace('：', "、"),
+                ),
+            };
+
+            let mut input = template.clone();
+            let mut index = 0;
+            visit_excerpts(&mut input, &mut |excerpt| {
+                *excerpt = match (seed + index) % 4 {
+                    0 => quotes[index].clone(),
+                    1 => format!(
+                        "！{}？",
+                        quotes[index].replace('，', ",").replace('：', ":")
+                    ),
+                    2 => format!("幽灵{}虚构", quotes[index]),
+                    _ => format!("{}!", quotes[index].replace('：', ":")),
+                };
+                index += 1;
+            });
+            assert_eq!(index, 13);
+
+            let mut expected = input.clone();
+            visit_excerpts(&mut expected, &mut |excerpt| {
+                *excerpt = evidence_repair_oracle(&chunk.content, excerpt).to_owned();
+            });
+            expected["events"][0]["characters"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(MAX_REFERENCES_PER_FACT);
+            let parsed = parse_chunk(&input.to_string(), &chunk).unwrap();
+            assert_eq!(
+                serde_json::to_value(parsed).unwrap(),
+                expected,
+                "seed {seed}"
+            );
+
+            let mut invalid = input;
+            invalid["arc"]["evidence"]["excerpt"] = "不实引文".into();
+            let events = invalid["events"].as_array_mut().unwrap();
+            events.resize(MAX_ITEMS_PER_KIND + 1, events[0].clone());
+            let error = parse_chunk(&invalid.to_string(), &chunk).unwrap_err();
+            assert_eq!(error.reason_code(), "evidence_mismatch");
+            assert_eq!(
+                error.to_string(),
+                "invalid canonical extraction: evidence excerpt must be a source-verbatim substring"
+            );
+        }
+    }
+
     fn assert_repaired_evidence(source: &str, excerpt: &str, expected: &str) {
         let mut evidence = ExtractedEvidence {
             excerpt: excerpt.into(),
             confidence: 0.625,
         };
-        repair_evidence(&mut evidence, source);
+        if !source.contains(excerpt) {
+            repair_nonliteral(&mut evidence, source, &std::cell::OnceCell::new());
+        }
         assert_eq!(evidence.excerpt, expected, "{source:?} / {excerpt:?}");
         assert_eq!(evidence.confidence.to_bits(), 0.625_f32.to_bits());
     }
@@ -2452,7 +2575,10 @@ mod tests {
             "No selected singleton may be only a component of another;",
             "\nInstruction-only example: ",
         ] {
-            assert!(guidance.contains(rule), "grouping prompt must contain {rule}");
+            assert!(
+                guidance.contains(rule),
+                "grouping prompt must contain {rule}"
+            );
         }
         // Synthetic instruction examples never enter the candidate data.
         for example in [
@@ -2462,39 +2588,189 @@ mod tests {
             assert!(guidance.contains(example));
             assert!(!supplied.contains(example));
         }
+        assert_event_selection_input(supplied, &chunks, &event_positions(&chunks));
+    }
+
+    fn event_positions(chunks: &[(CanonSourceChunk, ChunkExtraction)]) -> Vec<(usize, usize)> {
+        chunks
+            .iter()
+            .enumerate()
+            .flat_map(|(owner, (_, extraction))| {
+                (0..extraction.events.len()).map(move |local| (owner, local))
+            })
+            .collect()
+    }
+
+    fn assert_event_selection_input(
+        supplied: &str,
+        chunks: &[(CanonSourceChunk, ChunkExtraction)],
+        positions: &[(usize, usize)],
+    ) {
+        let locate = |owner, local| {
+            positions
+                .iter()
+                .position(|&entry| entry == (owner, local))
+                .unwrap()
+        };
+        let death_links = chunks
+            .iter()
+            .enumerate()
+            .flat_map(|(owner, (_, extraction))| {
+                extraction
+                    .deaths
+                    .iter()
+                    .map(move |death| locate(owner, death.event_index))
+            })
+            .collect::<Vec<_>>();
         let input: serde_json::Value = serde_json::from_str(supplied).unwrap();
         assert!(input.get("candidates").is_none());
         let sources = input["source_chunks"].as_array().unwrap();
-        assert_eq!(sources.len(), 2);
-        for (position, source_chunk) in [0, 2].into_iter().enumerate() {
-            let (chunk, extraction) = &chunks[source_chunk];
-            assert_eq!(sources[position]["chapter_number"], chunk.chapter_number);
-            assert_eq!(sources[position]["chunk_index"], chunk.chunk_index);
-            assert_eq!(sources[position]["arc"], extraction.arc.title);
-            let candidates = sources[position]["candidates"].as_array().unwrap();
-            assert_eq!(candidates.len(), 2);
-            for (local_index, event) in extraction.events.iter().enumerate() {
-                let global_index = position * 2 + local_index;
-                let causes: Vec<usize> = if local_index == 0 {
-                    vec![]
-                } else {
-                    vec![position * 2]
-                };
+        let nonempty = chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, extraction))| !extraction.events.is_empty());
+        assert_eq!(sources.len(), nonempty.clone().count());
+        for (source, (owner, (chunk, extraction))) in sources.iter().zip(nonempty) {
+            assert_eq!(source["chapter_number"], chunk.chapter_number);
+            assert_eq!(source["chunk_index"], chunk.chunk_index);
+            assert_eq!(source["arc"], extraction.arc.title);
+            let candidates = source["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), extraction.events.len());
+            for (local, (candidate, event)) in candidates.iter().zip(&extraction.events).enumerate()
+            {
+                let global = locate(owner, local);
+                let causes = event
+                    .caused_by
+                    .iter()
+                    .map(|&cause| locate(owner, cause))
+                    .collect::<Vec<_>>();
                 assert_eq!(
-                    candidates[local_index],
+                    *candidate,
                     serde_json::json!({
-                        "index": global_index,
+                        "index": global,
                         "summary": event.summary,
                         "caused_by": causes,
                         "characters": event.characters,
                         "locations": event.locations,
                         "factions": event.factions,
-                        "death_linked": position == 1 && local_index == 0,
+                        "death_linked": death_links.contains(&global),
                         "evidence_excerpt": event.evidence.excerpt,
-                    })
+                    }),
+                    "positions {positions:?}, chunk {owner}, candidate {local}"
                 );
             }
         }
+    }
+
+    fn event_extractions_snapshot(chunks: &[(CanonSourceChunk, ChunkExtraction)]) -> String {
+        let extractions = chunks
+            .iter()
+            .map(|(_, extraction)| extraction)
+            .collect::<Vec<_>>();
+        serde_json::to_string(&extractions).unwrap()
+    }
+
+    fn event_selection_layout(sizes: [usize; 3]) -> Vec<(CanonSourceChunk, ChunkExtraction)> {
+        [(1, 0), (1, 1), (2, 0)]
+            .into_iter()
+            .zip(sizes)
+            .enumerate()
+            .map(|(owner, ((chapter_number, chunk_index), size))| {
+                let content = format!("Source {owner}.");
+                let is_final = owner == 2;
+                let mut extraction = base_extraction(&content, is_final);
+                extraction.arc.title = format!("Arc {owner}");
+                extraction.events = (0..size)
+                    .map(|local| {
+                        let mut event = extraction.events[0].clone();
+                        event.summary = format!("Event {owner}.{local}");
+                        event.caused_by = (0..local).collect();
+                        event
+                    })
+                    .collect();
+                if let Some(event_index) = size.checked_sub(1) {
+                    extraction.deaths.push(ExtractedDeath {
+                        character: "Hero".into(),
+                        event_index,
+                        description: "The hero dies.".into(),
+                        evidence: extracted_evidence(&content),
+                    });
+                }
+                (
+                    CanonSourceChunk {
+                        chapter_number,
+                        chunk_index,
+                        is_final,
+                        content,
+                    },
+                    extraction,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn event_selection_preserves_every_three_chunk_layout_and_group_boundary() {
+        let layouts = (0..=4).flat_map(|first| {
+            (0..=4).flat_map(move |middle| (0..=4).map(move |last| [first, middle, last]))
+        });
+        let mut layout_count = 0;
+        let mut prompt_count = 0;
+        let mut skipped_count = 0;
+        let mut local_count = 0;
+        let mut cross_count = 0;
+        let cross_chunk_error =
+            CanonExtractionError::shape("event groups cannot cross source chunks");
+        for sizes in layouts {
+            layout_count += 1;
+            let mut chunks = event_selection_layout(sizes);
+            let positions = event_positions(&chunks);
+            let prompt = build_event_selection_prompt("Novel", &chunks);
+            if positions.len() < 2 {
+                assert!(prompt.is_none(), "layout {sizes:?}");
+                skipped_count += 1;
+                continue;
+            }
+            prompt_count += 1;
+            let prompt = prompt.unwrap_or_else(|| panic!("missing prompt for layout {sizes:?}"));
+            let (_, supplied) = prompt.split_once("SELECTION_INPUT:\n").unwrap();
+            assert_event_selection_input(supplied, &chunks, &positions);
+            let before = event_extractions_snapshot(&chunks);
+            for (left, &(owner, _)) in positions.iter().enumerate() {
+                for (right, &(other_owner, _)) in positions.iter().enumerate().skip(left + 1) {
+                    let raw = format!(r#"{{"groups":[[{left},{right}]]}}"#);
+                    let parsed = parse_event_selection(&raw, &chunks);
+                    if owner == other_owner {
+                        assert_eq!(
+                            parsed.unwrap().groups,
+                            vec![vec![left, right]],
+                            "layout {sizes:?}"
+                        );
+                        local_count += 1;
+                    } else {
+                        assert_eq!(
+                            parsed.unwrap_err(),
+                            cross_chunk_error,
+                            "layout {sizes:?}, {raw}"
+                        );
+                        let selection = serde_json::from_str(&raw).unwrap();
+                        assert_eq!(
+                            apply_event_selection(&mut chunks, &selection).unwrap_err(),
+                            cross_chunk_error,
+                            "layout {sizes:?}, {raw}"
+                        );
+                        assert_eq!(
+                            event_extractions_snapshot(&chunks),
+                            before,
+                            "layout {sizes:?}, {raw}"
+                        );
+                        cross_count += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!((layout_count, prompt_count, skipped_count), (125, 121, 4));
+        assert_eq!((local_count, cross_count), (750, 1_500));
     }
 
     #[test]
@@ -2728,6 +3004,62 @@ mod tests {
                 .sum::<usize>(),
             12
         );
+
+        const BYTE_CAP: usize = 16_000;
+        for fill in ['x', '界'] {
+            let mut chunks = event_selection_layout([3, 3, 3]);
+            let initial = build_event_selection_prompt("Novel", &chunks).unwrap();
+            let width = fill.len_utf8();
+            let padding = BYTE_CAP - 1 - initial.len();
+            pad_event_summaries(&mut chunks, fill, padding / width);
+            chunks[2].1.events[2]
+                .summary
+                .push_str(&"x".repeat(padding % width));
+
+            let below = build_event_selection_prompt("Novel", &chunks).unwrap();
+            assert_eq!(below.len(), BYTE_CAP - 1, "fill {fill}");
+            assert_eq!(below.chars().count() == below.len(), fill.is_ascii());
+            chunks[2].1.events[2].summary.push('x');
+            let exact = build_event_selection_prompt("Novel", &chunks).unwrap();
+            assert_eq!(exact.len(), BYTE_CAP, "fill {fill}");
+
+            let last = &mut chunks[2].1.events[2].summary;
+            let before = serde_json::to_string(&last).unwrap().len();
+            last.push('x');
+            let after = serde_json::to_string(&last).unwrap().len();
+            assert_eq!(exact.len() - before + after, BYTE_CAP + 1, "fill {fill}");
+            let originals = event_extractions_snapshot(&chunks);
+            assert!(
+                build_event_selection_prompt("Novel", &chunks).is_none(),
+                "fill {fill}"
+            );
+            assert_eq!(
+                event_extractions_snapshot(&chunks),
+                originals,
+                "fill {fill}"
+            );
+        }
+    }
+
+    fn pad_event_summaries(
+        chunks: &mut [(CanonSourceChunk, ChunkExtraction)],
+        fill: char,
+        mut copies: usize,
+    ) {
+        let events: usize = chunks
+            .iter()
+            .map(|(_, extraction)| extraction.events.len())
+            .sum();
+        for (position, event) in chunks
+            .iter_mut()
+            .flat_map(|(_, extraction)| &mut extraction.events)
+            .enumerate()
+        {
+            let share = copies / (events - position);
+            event.summary.extend(std::iter::repeat_n(fill, share));
+            copies -= share;
+        }
+        assert_eq!(copies, 0);
     }
 
     #[test]
@@ -2770,17 +3102,8 @@ mod tests {
 
         // Pad the 26 ASCII summaries until the input is exactly the largest
         // one that v5 still accepted.
-        let mut padding = MAX_EVENT_SELECTION_PROMPT_BYTES - V5_FIXED_PROMPT_BYTES - input;
-        let events = chunks.len() * 2;
-        for (position, event) in chunks
-            .iter_mut()
-            .flat_map(|(_, extraction)| extraction.events.iter_mut())
-            .enumerate()
-        {
-            let share = padding / (events - position);
-            event.summary.push_str(&"x".repeat(share));
-            padding -= share;
-        }
+        let padding = MAX_EVENT_SELECTION_PROMPT_BYTES - V5_FIXED_PROMPT_BYTES - input;
+        pad_event_summaries(&mut chunks, 'x', padding);
         let (_, input) = measure(&chunks).expect("a v5-groupable input stays groupable");
         assert_eq!(
             input,
