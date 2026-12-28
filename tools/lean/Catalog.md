@@ -66,10 +66,22 @@ fills empty optional fields and preserves populated fields. Role ranking and
 first appearance have their own rules. The indexed lookup proof is tracked
 separately by #873.
 
+The retained-alias law `retained_alias_agreement` takes the nonempty list of
+claims for one normalized key after truncation. Without a canonical match,
+all retained claims must agree. Removing one of two owners can make an alias
+usable. The merge and lexical witnesses use the character extractor at
+[`ce1556350d7b147937658766f9284ee0f93478f4`](https://github.com/Wisdoverse/novelworld/blob/ce1556350d7b147937658766f9284ee0f93478f4/services/novel-service/src/domain/services/character_extractor.rs#L705-L863).
+[Lexical source matching](https://github.com/Wisdoverse/novelworld/blob/ce1556350d7b147937658766f9284ee0f93478f4/services/novel-service/src/domain/services/character_extractor.rs#L901-L975)
+checks the source spelling separately. The local Rust cases
+check actual profile and relationship ranking, lexical evidence and Canon IDs.
+The Lean model assumes routed retained owners and does not model storage or liveness.
+
 ```sh
 cargo test --locked -p novel-service --lib repeated_alias_identities_fit_the_canon_prompt
 cargo test --locked -p novel-service --lib large_cast_keeps_profile_evidence_and_resolves_only_retained_relationships
 cargo test --locked -p novel-service --lib normalized_relationship_endpoints_prefer_canonical_names_and_unique_aliases
+cargo test --locked -p novel-service --lib merged_name_variants_resolve_to_one_character_in_canon
+cargo test --locked -p novel-service --lib prompt_example_names_are_grounded_only_when_present_in_source
 ```
 
 ## Book clues
@@ -133,6 +145,9 @@ migration test.
 ```sh
 cargo test --locked -p integration-tests --test legacy_migration lore_migration_backfills_only_chapters_without_chunks
 ```
+
+See [LoreWriter.md](LoreWriter.md) for the runtime writer's window rules and
+examples where the backfill emits different pieces.
 
 ## Proof controls
 
