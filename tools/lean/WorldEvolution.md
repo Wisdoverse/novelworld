@@ -221,3 +221,6 @@ Compare the linked owners against the sync revision when changing a
 modeled decision. The Lean results establish the stated projections.
 The existing source, repository and browser tests cover their concrete
 implementation boundaries.
+
+[Whole-event source authority](./WorldAuthority.md) covers the earlier Novel
+projection that supplies source definitions and events to this admission step.
