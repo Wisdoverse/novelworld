@@ -38,6 +38,11 @@ cargo test --locked -p gateway --bin gateway metrics::tests::http_methods_and_pa
 cargo test --locked -p gateway --bin gateway metrics::tests::request_metrics_match_overlapping_request_histories -- --exact
 ```
 
+## Local embedding prestart
+
+[Local embedding prestart](./LocalProbe.md) describes the retry model and
+the offline command, profile and registration tests.
+
 ## H4 journey source identity
 
 [Journey source identity](./JourneySource.md) documents the stage-bound
