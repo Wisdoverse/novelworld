@@ -368,6 +368,13 @@ It tests retries, timeout handling, restart deduplication and resolved notificat
 It removes only its project resources and makes no real receiver or provider call.
 It does not qualify operator receipt, paging or journey SLOs.
 
+The import ordering tests exercise the production batch, Canon, and character
+planners with bounded generated inputs. Use the existing commands in
+[Canon planning](tools/lean/Canon.md) and [character scan parts](tools/lean/Parts.md).
+Read those guides for the abstract batch and UTF-8 premises. The tests check
+local row and byte order, including intended character-scan overlap. Database
+packet sizes and provider outcomes require separate evidence.
+
 Run the bounded protocol models with Python 3, Java and curl:
 
 ```bash
