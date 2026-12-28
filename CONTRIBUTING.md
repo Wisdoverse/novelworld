@@ -418,6 +418,13 @@ SQL NULL and absent choice keys are separate cases from JSON null. This finite
 domain establishes the tested stored shapes. Arbitrary JSON semantics and
 concurrent migration safety need separate evidence.
 
+The lore backfill test exercises all eight survivor sets of three stored
+windows on that disposable PostgreSQL instance. It checks row identity,
+content, and tuple markers per chapter before and after replay. See
+[the lore backfill model](tools/lean/Catalog.md#lore-backfill) for the
+logical guard. The tuple checks cover this schedule and do not establish
+lock behavior under arbitrary interleavings.
+
 To run the Diagnostic budget properties, start and migrate the disposable
 PostgreSQL database shown in the integration test instructions below. Run the three test groups.
 
