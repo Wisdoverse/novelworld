@@ -465,6 +465,17 @@ publication, and end-to-end latency require separate evidence.
 
 ## First world turn timing
 
+A separate local route screen used the two-chapter capacity fixture on
+PostgreSQL with eight concurrent lanes and 12 alternating pairs, each with a
+fresh environment per arm. At 20 pool connections, the candidate reduced
+ordinary progress GET checkouts from six to four and preserved all six SQL
+statements and their separate autocommit snapshots. Pooled p95 fell from
+7.892827 to 7.133679 ms (9.6182%), below the 10% gate. The median paired p95
+ratio was 1.0816×, with seven wins in 12 pairs and both order medians above
+one. At two connections, ordinary GET p95 fell 20.4493%. No control triggered
+a repeat. The screen rejected the candidate before a whole-turn trial.
+[Local measurement #1028](https://github.com/Wisdoverse/novelworld/issues/1028).
+
 The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
 used release services from `9ef74fb` and an observing proxy between Narrative
 and Novel. Each batch opened eight fresh timelines. The run excluded one
