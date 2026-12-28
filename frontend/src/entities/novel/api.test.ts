@@ -4,10 +4,13 @@ import React, { type PropsWithChildren } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { AxiosError, type AxiosResponse } from 'axios';
 import { apiClient } from '@/shared/api/client';
 import { worldTurnPendingStorageKey } from '@/shared/lib/worldTurnStorage';
 import type { WorldSeries } from '@/shared/types';
 import {
+  NovelBatchUploadError,
+  useUploadNovelsBatch,
   buildNovelBatchUploadFormData,
   splitNovelUploadBatches,
   buildNovelUploadFormData,
@@ -87,15 +90,93 @@ describe('novel file uploads', () => {
 });
 
 describe('upload batch planning', () => {
-  it('splits 50 selected novels into ten requests, preserving order', () => {
-    const files = Array.from({ length: 50 }, (_, index) => new File(['x'], `${index}.txt`));
-    const batches = splitNovelUploadBatches(files);
-    expect(batches.map(batch => batch.length)).toEqual(Array(10).fill(5));
-    expect(batches.flat()).toEqual(files);
-  });
-  it('splits on the byte boundary independently of the file count', () => {
-    const files = [20, 20, 1, 20].map((mib, index) => ({ name: `${index}.epub`, size: mib * 1024 * 1024 } as File));
+  it('splits up to 50 files into maximal nonempty requests, preserving order and identity', () => {
+    const mib = 1024 * 1024;
+    for (let count = 1; count <= 50; count++) {
+      for (const sizes of [[1], [20 * mib, 20 * mib, 1, 20 * mib], [1, 20 * mib, 20 * mib - 1]]) {
+        const files = Array.from({ length: count }, (_, index) =>
+          ({ name: `${index}.epub`, size: sizes[index % sizes.length] }) as File);
+        const batches = splitNovelUploadBatches(files);
+        expect(batches.flat()).toHaveLength(count);
+        batches.flat().forEach((file, index) => expect(file).toBe(files[index]));
+        batches.forEach((batch, index) => {
+          const bytes = batch.reduce((sum, file) => sum + file.size, 0);
+          expect(batch.length).toBeGreaterThan(0);
+          expect(batch.length).toBeLessThanOrEqual(5);
+          expect(bytes).toBeLessThanOrEqual(40 * mib);
+          const next = batches[index + 1]?.[0];
+          if (next) expect(batch.length === 5 || bytes + next.size > 40 * mib).toBe(true);
+        });
+        if (sizes.length === 1 && count === 50) {
+          expect(batches.map(batch => batch.length)).toEqual(Array(10).fill(5));
+        }
+      }
+    }
+    const files = [20, 20, 1, 20].map((size, index) => ({ name: `${index}.epub`, size: size * mib } as File));
     expect(splitNovelUploadBatches(files)).toEqual([files.slice(0, 2), files.slice(2)]);
+    expect(() => splitNovelUploadBatches([])).toThrow();
+    expect(() => splitNovelUploadBatches(Array(51).fill(files[0]))).toThrow('最多导入 50 本');
+  });
+
+  it.each([
+    ['success', -1], ['rejected', 0], ['rejected', 1], ['rejected', 2],
+    ['unknown', 0], ['unknown', 1], ['unknown', 2],
+  ] as const)('keeps delayed POSTs sequential with %s at batch %i', async (outcome, failing) => {
+    const files = Array.from({ length: 11 }, (_, i) => new File(['x'], `${i}.txt`));
+    const groups = [files.slice(0, 5), files.slice(5, 10), files.slice(10)];
+    const records = files.map(file => ({ novel_id: file.name, status: 'pending' }));
+    const requests = groups.map(() => {
+      let resolve!: (response: AxiosResponse) => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<AxiosResponse>((ok, fail) => { resolve = ok; reject = fail; });
+      return { promise, resolve, reject };
+    });
+    const post = vi.spyOn(apiClient, 'post');
+    for (const request of requests) post.mockImplementationOnce(() => request.promise);
+    const client = new QueryClient();
+    const wrapper = ({ children }: PropsWithChildren) => (
+      React.createElement(QueryClientProvider, { client }, children)
+    );
+    try {
+      const { result } = renderHook(useUploadNovelsBatch, { wrapper });
+      const done = result.current.mutateAsync({ files, deviationMode: 'canon' })
+        .then(value => value, (error: unknown) => error);
+      const reached = failing === -1 ? groups.length : failing + 1;
+      for (let index = 0; index < reached; index++) {
+        await waitFor(() => expect(post).toHaveBeenCalledTimes(index + 1));
+        await act(async () => {});
+        expect(post).toHaveBeenCalledTimes(index + 1);
+        const [url, form] = post.mock.calls[index];
+        expect(url).toBe('/novels/upload/batch');
+        const sent = (form as FormData).getAll('file');
+        expect(sent).toHaveLength(groups[index].length);
+        sent.forEach((file, offset) => expect(file).toBe(groups[index][offset]));
+        if (index === failing) {
+          requests[index].reject(outcome === 'unknown' ? new Error('lost response')
+            : new AxiosError('rejected', undefined, undefined, undefined, { status: 413 } as AxiosResponse));
+        } else {
+          requests[index].resolve({ data: { novels: records.slice(index * 5, (index + 1) * 5) } } as AxiosResponse);
+        }
+      }
+      const resultValue = await done;
+      expect(post).toHaveBeenCalledTimes(reached);
+      if (failing === -1) {
+        expect(resultValue).toEqual({ novels: records });
+      } else {
+        expect(resultValue).toBeInstanceOf(NovelBatchUploadError);
+        const error = resultValue as NovelBatchUploadError;
+        expect(error.accepted).toEqual(records.slice(0, failing * 5));
+        const unknown = outcome === 'unknown' ? groups[failing] : [];
+        const remainder = files.slice((failing + Number(outcome === 'unknown')) * 5);
+        for (const [actual, expected] of [[error.unknownFiles, unknown], [error.remainingFiles, remainder]]) {
+          expect(actual).toHaveLength(expected.length);
+          actual.forEach((file, index) => expect(file).toBe(expected[index]));
+        }
+      }
+    } finally {
+      post.mockRestore();
+      client.clear();
+    }
   });
 });
 
@@ -111,10 +192,15 @@ describe('novel ingestion status', () => {
       created_at: new Date(0).toISOString(),
       updated_at: new Date(0).toISOString(),
     });
-    expect(shouldPollNovelList([novel('parsing')])).toBe(true);
-    expect(shouldPollNovelList([novel('pending')])).toBe(true);
-    expect(shouldPollNovelList([novel('ready')])).toBe(false);
-    expect(shouldPollNovelList([novel('error')])).toBe(false);
+    const statuses = ['ready', 'error', 'pending', 'parsing'] as const;
+    expect(shouldPollNovelList(undefined)).toBe(false);
+    for (let length = 0; length <= 4; length++) {
+      for (let code = 0; code < 4 ** length; code++) {
+        const digits = Array.from({ length }, (_, index) => Math.floor(code / 4 ** index) % 4);
+        const entries = digits.map((digit, index) => ({ ...novel(statuses[digit]), id: String(index) }));
+        expect(shouldPollNovelList(entries)).toBe(digits.some(digit => digit >= 2));
+      }
+    }
   });
 });
 
