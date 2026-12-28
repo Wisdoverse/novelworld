@@ -74,7 +74,7 @@ describe('world source authority recovery', () => {
   });
   it('refreshes authoritative turn recovery after busy without discarding the source request', async () => {
     api.source.mockRejectedValue({ isAxiosError: true, response: { status: 409, data: { error: { code: 'world_source_busy' } } } });
-    const recovery = { ...view, recoverable_turn: { turn_id: 'original', action: { kind: 'travel', target_id: 'tower', intent: 'continue original' }, expected_turn_number: 19, expected_source_chapter: 1 } };
+    const recovery = { ...terminalTurn, world_state: { user_id: 'user', novel_id: 'novel', updated_at: '2026-11-29T11:00:00Z' }, recoverable_turn: { turn_id: 'original', action: { kind: 'travel', target_id: 'tower', intent: 'continue original' }, expected_turn_number: 19, expected_source_chapter: 1 } };
     api.world.mockResolvedValue(recovery);
     const hook = renderHook(() => useWorldSourceProgression({ novelId: 'novel', progress, routeChapter: 1, navigate: vi.fn() }), { wrapper });
     act(() => hook.result.current.start(view));
@@ -104,7 +104,7 @@ describe('world source authority recovery', () => {
     const turnId = 'ed8cbd3f-a179-4108-8525-cb99eec065f9';
     const before = {
       ...terminalTurn, player: { ...terminalTurn.player, ...scope }, journal: [],
-      world_state: { ...scope, updated_at: '2026-11-29T11:00:00Z' },
+      world_state: { ...scope, updated_at: '2026-11-29T11:00:00Z', state: { choices: [], world_events: [] } },
     } as OpenWorldView;
     const recovery: OpenWorldView = outcome === 'projection'
       ? { ...before, journal: [{ ...terminalTurn.journal[0], turn_id: turnId, memory_projection_status: 'pending' }] }
@@ -155,6 +155,71 @@ describe('world source authority recovery', () => {
       hook.unmount();
       client.clear();
       get.mockRestore();
+    }
+  });
+
+  it.each(['turn', 'source', 'world timestamp', 'state timestamp', 'player scope', 'world scope'] as const)(
+    'preserves existing Busy recovery caches when %s blocks publication', async fence => {
+      const current = {
+        ...terminalTurn,
+        world_state: { user_id: 'user', novel_id: 'novel', updated_at: '2026-11-29T11:00:00Z' },
+      } as OpenWorldView;
+      const updatedState = { ...current.world_state, updated_at: '2026-11-29T11:01:00Z' };
+      const cachedWorld = fence === 'turn' ? { ...current, session: { ...current.session, turn_number: 20 } }
+        : fence === 'source' ? { ...current, session: expanded.session }
+        : fence === 'world timestamp' ? { ...current, world_state: updatedState } : current;
+      const cachedState = fence === 'state timestamp' ? updatedState : current.world_state;
+      const incoming = fence === 'player scope' ? { ...current, player: { ...current.player, user_id: 'other' } }
+        : fence === 'world scope' ? { ...current, world_state: { ...current.world_state, novel_id: 'other' } }
+          : { ...current, journal: [] };
+      const worldKey = narrativeKeys.openWorld('novel');
+      const worldStateKey = narrativeKeys.worldState('novel');
+      client.setQueryData(worldKey, cachedWorld);
+      client.setQueryData(worldStateKey, cachedState);
+      api.world.mockResolvedValue(incoming);
+      api.source.mockRejectedValue({
+        isAxiosError: true, response: { status: 409, data: { error: { code: 'world_source_busy' } } },
+      });
+      const hook = renderHook(() => useWorldSourceProgression({ novelId: 'novel', progress, routeChapter: 1, navigate: vi.fn() }), { wrapper });
+      act(() => hook.result.current.start(view));
+      await waitFor(() => expect(hook.result.current.isPending).toBe(false));
+      expect(api.world).toHaveBeenCalledOnce();
+      expect(client.getQueryData(worldKey)).toEqual(cachedWorld);
+      expect(client.getQueryData(worldStateKey)).toEqual(cachedState);
+      expect(hook.result.current.locked).toBe(true);
+      expect(readPendingWorldSource('user', 'novel')?.idempotencyKey).toBe(api.source.mock.calls[0][2]);
+    },
+  );
+
+  it.each(['reader', 'book', 'identity'] as const)('withholds Busy publication after cancellation if %s changes', async changed => {
+    const cancellation = deferred();
+    const cancel = vi.spyOn(client, 'cancelQueries').mockImplementation(async () => { await cancellation.promise; });
+    api.source.mockRejectedValue({
+      isAxiosError: true, response: { status: 409, data: { error: { code: 'world_source_busy' } } },
+    });
+    api.world.mockResolvedValue({
+      ...terminalTurn, world_state: { user_id: 'user', novel_id: 'novel', updated_at: '2026-11-29T11:00:00Z' },
+    });
+    const hook = renderHook(({ reading }) => useWorldSourceProgression({
+      novelId: reading.novel_id, progress: reading, routeChapter: 1, navigate: vi.fn(),
+    }), { wrapper, initialProps: { reading: progress } });
+    try {
+      act(() => hook.result.current.start(view));
+      await waitFor(() => expect(cancel).toHaveBeenCalledTimes(2));
+      const pending = readPendingWorldSource('user', 'novel');
+      expect(pending?.awaitingTurn).toBe(true);
+      hook.rerender({ reading: {
+        ...progress,
+        ...(changed === 'reader' && { user_id: 'other' }),
+        ...(changed === 'book' && { novel_id: 'other' }),
+        ...(changed === 'identity' && { reader_identity_type: 'character' as const }),
+      } });
+      await act(async () => cancellation.resolve(undefined));
+      expect(readPendingWorldSource('user', 'novel')).toEqual(pending);
+      expect(client.getQueryData(narrativeKeys.openWorld('novel'))).toBeUndefined();
+      expect(client.getQueryData(narrativeKeys.worldState('novel'))).toBeUndefined();
+    } finally {
+      cancel.mockRestore();
     }
   });
 
@@ -374,6 +439,57 @@ describe('automatic world source progression', () => {
     act(() => reloaded.result.current.advanceIfReady(expandedTurn, 5));
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(api.source).toHaveBeenCalledOnce();
+  });
+
+  const clocks = [1, 2].flatMap(source => (['saved', 'skipped'] as const).flatMap(status =>
+    [false, true].map(legacy => ({ source, status, legacy })),
+  ));
+  it.each(clocks)('only admits a new $status turn after lock-free remount at source $source (legacy $legacy)', async ({ source, status, legacy }) => {
+    const nextSource = source + 1;
+    const before = { ...progress, current_chapter: source };
+    const after = { ...progress, current_chapter: nextSource };
+    const first = {
+      ...terminalTurn,
+      session: { ...terminalTurn.session, entry_context: { ...terminalTurn.session.entry_context, unlocked_through_chapter: source } },
+      journal: [{ ...terminalTurn.journal[0], turn_id: 'a733c562-44d3-4ae0-83b8-33a28c7be35a',
+        expected_source_chapter: legacy ? undefined : source, memory_projection_status: status }],
+    };
+    const admitted = { ...first, session: { ...first.session,
+      source_context: { ...first.session.entry_context, unlocked_through_chapter: nextSource } } };
+    const next = { ...admitted, session: { ...admitted.session, turn_number: 20 },
+      journal: [{ ...first.journal[0], turn_id: 'ed8cbd3f-a179-4108-8525-cb99eec065f9',
+        turn_number: 20, expected_source_chapter: nextSource }] };
+    api.advance.mockResolvedValue(after);
+    api.savedProgress.mockResolvedValueOnce(before).mockResolvedValue(after);
+    api.source.mockResolvedValueOnce({ operation_id: 'operation', previous_source_chapter: source,
+      source_chapter: nextSource, view: admitted }).mockRejectedValue(new Error('response lost'));
+    const navigate = vi.fn();
+    const mount = (current: ReadingProgress) => renderHook(
+      ({ reading }) => useWorldSourceProgression({ novelId: 'novel', progress: reading, routeChapter: reading.current_chapter, navigate }),
+      { wrapper, initialProps: { reading: current } },
+    );
+    const started = mount(before);
+    act(() => started.result.current.advanceIfReady(first, 6));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith(`/reader/novel/${nextSource}#latest-world-narrative`));
+    expect(api.source).toHaveBeenCalledExactlyOnceWith('novel', {
+      expected_turn_number: 19, expected_source_chapter: source, target_chapter: nextSource,
+    }, expect.any(String));
+    started.rerender({ reading: after });
+    await waitFor(() => expect(started.result.current.locked).toBe(false));
+    started.unmount();
+    expect(readPendingWorldSource('user', 'novel')).toBeNull();
+
+    const remounted = mount(after);
+    expect(remounted.result.current.locked).toBe(false);
+    await act(async () => remounted.result.current.advanceIfReady(admitted, 6));
+    expect(api.source).toHaveBeenCalledOnce();
+    expect(readPendingWorldSource('user', 'novel')).toBeNull();
+    await act(async () => remounted.result.current.advanceIfReady(next, 6));
+    expect(api.source).toHaveBeenCalledTimes(2);
+    expect(api.source.mock.calls[1]).toEqual(['novel', {
+      expected_turn_number: 20, expected_source_chapter: nextSource, target_chapter: nextSource + 1,
+    }, expect.any(String)]);
+    expect(api.source.mock.calls[1][2]).not.toBe(api.source.mock.calls[0][2]);
   });
 
   it('admits the next terminal turn against its own expected source chapter', async () => {

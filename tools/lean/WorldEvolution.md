@@ -157,6 +157,22 @@ exact progress, world and world-state reads before replacing any cache.
 and [the world scope check](../../frontend/src/entities/narrative/api.ts#L103-L111)
 own these predicates.
 
+[WorldBusyRecovery.lean](WorldBusyRecovery.lean) covers the separate Busy
+refresh in [the source hook at the original revision](https://github.com/Wisdoverse/novelworld/blob/24af93e9218d60f02048f329fe857c78567bc2e9/frontend/src/features/world-source/model/useWorldSourceProgression.ts#L274-L296).
+The model assumes cancellation prevents an already-started query from
+publishing after it settles. A same-revision read can add a recoverable
+turn. An older response cannot replace a newer scoped cache, and a failed
+refresh leaves the bootstrap read eligible to finish. The real QueryClient
+tests cover both response orders and both turn representations. The
+automatic admission law uses the committed turn's source, or its entry
+source fallback, so the turn stays ineligible after source expansion even
+without a local lock.
+
+```sh
+lean -j1 -DwarningAsError=true tools/lean/WorldBusyRecovery.lean
+pnpm --dir frontend test src/features/world-source/model/useWorldSourceProgression.test.tsx -t 'preserves Busy recovery|only admits a new'
+```
+
 After each receipt, world, progress and cancellation wait, the reader must
 still be mounted, self, un-aborted and on the same user, novel, route and
 operation key. The retry sleep observes the same currentness and fixed
