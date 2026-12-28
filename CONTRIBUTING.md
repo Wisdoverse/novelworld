@@ -348,6 +348,11 @@ They use a scripted model and a fixed sequence of context reads. Real
 PostgreSQL race coverage lives in the integration suite. Provider quality
 requires separate evidence.
 
+Run `cargo test --locked -p agent-service --lib chat_entry_rejection_histories`
+to exercise both chat entry paths against the same 12 rejection inputs.
+The matrix checks typed errors, claim timing and identity, failure disposition,
+and absence of model dispatch or message writes using scripted repositories.
+
 For monitoring configuration or notification changes, run:
 
 ```bash
