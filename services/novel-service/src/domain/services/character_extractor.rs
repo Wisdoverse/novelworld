@@ -1246,9 +1246,65 @@ mod tests {
         assert!(plan.len() > 24);
         assert!(plan.first().unwrap().render().contains("Chapter 1:"));
         assert!(plan.last().unwrap().render().contains("Chapter 30:"));
-        assert!(plan
-            .iter()
-            .all(|chunk| chunk.render().len() <= SCAN_CHUNK_BYTES));
+        for chapters in std::iter::once(chapters).chain([7, 19, 97].map(|first| {
+            [0, 1, 12, 103]
+                .into_iter()
+                .enumerate()
+                .map(|(index, offset)| {
+                    let body = ["aé界🙂", "🙂", "界a", "é🙂界"][index];
+                    chapter(
+                        first + offset,
+                        &format!(
+                            "start-{index} {} end-{index}",
+                            body.repeat(9_000 + index * 613)
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })) {
+            let plan = build_scan_plan(&chapters);
+            assert_eq!(count_scan_chunks(&chapters), plan.len());
+            for chunk in &plan {
+                let rendered = chunk.render();
+                assert!(rendered.len() <= 24_000);
+                let mut rendered_parts = rendered.split("\n\n");
+                for part in &chunk.parts {
+                    let (label, body) = rendered_parts.next().unwrap().split_once('\n').unwrap();
+                    assert_eq!(label, format!("Chapter {}:", part.chapter_number));
+                    assert_eq!(body, part.content);
+                }
+                assert!(rendered_parts.next().is_none());
+            }
+            let mut parts = plan.iter().flat_map(|chunk| &chunk.parts).peekable();
+            for chapter in chapters {
+                let mut covered = 0;
+                while parts
+                    .peek()
+                    .is_some_and(|part| part.chapter_number == chapter.chapter_number)
+                {
+                    let part = parts.next().unwrap();
+                    let start = if covered == 0 {
+                        0
+                    } else {
+                        let window = covered - 256;
+                        (window..=covered)
+                            .find(|offset| chapter.content.is_char_boundary(*offset))
+                            .unwrap()
+                    };
+                    let end = start + part.content.len();
+                    assert!(end > covered);
+                    assert_eq!(chapter.content.get(start..end), Some(part.content.as_str()));
+                    covered = end;
+                }
+                assert_eq!(
+                    covered,
+                    chapter.content.len(),
+                    "chapter {}",
+                    chapter.chapter_number
+                );
+            }
+            assert!(parts.next().is_none());
+        }
     }
 
     #[test]

@@ -424,23 +424,90 @@ mod validated_json_tests {
         }
     }
 
+    async fn assert_headers_only_summary_stop(chapters: &[Chapter], smaller: Option<Vec<&str>>) {
+        let full = chapters
+            .iter()
+            .map(|chapter| chapter.content.as_str())
+            .collect();
+        let expected: Vec<_> = std::iter::once(full)
+            .chain(smaller)
+            .map(|bodies| {
+                let sample = chapters
+                    .iter()
+                    .zip(bodies)
+                    .map(|(chapter, body)| format!("Chapter {}:\n{body}", chapter.chapter_number))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                build_extraction_prompt("test", &sample)
+            })
+            .collect();
+        let llm = SummaryScript::new(
+            (1..=expected.len())
+                .map(summary_truncated)
+                .chain([Ok(VALID_SUMMARY.into())]),
+        );
+        let budget = ImportLlmDispatchBudget::new(3);
+        let error = extract_character_summary(&llm, &budget, Uuid::nil(), "test", chapters)
+            .await
+            .unwrap_err();
+        let truncated = error.downcast_ref::<LlmOutputTruncated>().unwrap();
+        assert_eq!(
+            truncated.0.to_string(),
+            format!("output limit at dispatch {}", expected.len()),
+            "{} chapters",
+            chapters.len()
+        );
+        let unread = llm.replies.lock().unwrap().pop_front().unwrap().unwrap();
+        assert_eq!(unread, VALID_SUMMARY);
+        llm.assert_prompts(&expected);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 3 - expected.len());
+    }
+
     #[tokio::test]
     async fn character_summary_skips_headers_only_fallback() {
         let chapters: Vec<_> = (1..=142)
             .map(|number| Chapter::new(Uuid::nil(), number, None, "漢".into()))
             .collect();
-        let llm = SummaryScript::new([summary_truncated(1)]);
-        let budget = ImportLlmDispatchBudget::new(3);
-        let error = extract_character_summary(&llm, &budget, Uuid::nil(), "test", &chapters)
-            .await
-            .unwrap_err();
-        assert!(import_error::<LlmOutputTruncated>(&error).is_some());
-        let sample = (1..=142)
-            .map(|number| format!("Chapter {number}:\n漢"))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        llm.assert_prompts(&[build_extraction_prompt("test", &sample)]);
-        assert_eq!(budget.remaining.load(Ordering::Relaxed), 2);
+        assert_headers_only_summary_stop(&chapters, None).await;
+
+        // Accepted imports use contiguous chapter numbers. At 118 chapters the
+        // 2,000-byte sample drops the last source scalars from all three widths.
+        for count in [117, 118] {
+            let chapters: Vec<_> = (1..=count)
+                .map(|number| {
+                    let body = match number {
+                        1..=9 => "🦀a",
+                        10..=99 => "漢b",
+                        _ => "éc",
+                    };
+                    Chapter::new(Uuid::nil(), number, None, body.into())
+                })
+                .collect();
+            assert!(chapters_are_importable(&chapters));
+            let smaller = (count == 117).then(|| {
+                [("🦀", 9), ("漢", 90), ("é", 18)]
+                    .into_iter()
+                    .flat_map(|(body, count)| std::iter::repeat_n(body, count))
+                    .collect()
+            });
+            assert_headers_only_summary_stop(&chapters, smaller).await;
+        }
+
+        // Seven-digit identifiers isolate header width beyond the real import cap.
+        for (count, has_smaller_sample) in [(95, true), (96, false), (190, true), (191, false)] {
+            let chapters: Vec<_> = (1_000_000..1_000_000 + count)
+                .zip(["éa", "漢b", "🦀c"].into_iter().cycle())
+                .map(|(number, body)| Chapter::new(Uuid::nil(), number, None, body.into()))
+                .collect();
+            let smaller = has_smaller_sample.then(|| {
+                ["é", "", ""]
+                    .into_iter()
+                    .cycle()
+                    .take(chapters.len())
+                    .collect()
+            });
+            assert_headers_only_summary_stop(&chapters, smaller).await;
+        }
     }
 
     #[tokio::test]
@@ -1149,9 +1216,32 @@ mod translation_tests {
 
     #[tokio::test]
     async fn translation_counts_alphabetic_roman_numerals_at_the_han_boundary() {
-        for (source, expected, calls) in [("中Ⅰ", "译：中Ⅰ", 1), ("中中Ⅰ", "中中Ⅰ", 0)]
-        {
-            let chapter_repo = Arc::new(FixedChapterRepository::new(source.to_owned()));
+        let triples = (1usize..=42).flat_map(|letters| {
+            (0..=2.min(letters))
+                .flat_map(move |kana| (0..=letters - kana).map(move |han| (letters, kana, han)))
+        });
+        let mut count = 0;
+        let generated = triples.map(|(letters, kana, han)| {
+            count += 1;
+            let source = "中".repeat(han) + &"あ".repeat(kana) + &"Ⅰ".repeat(letters - han - kana);
+            let skip = han > 0 && han >= (2 * letters).div_ceil(3) && kana <= (letters - 1) / 20;
+            let expected = if skip {
+                source.clone()
+            } else {
+                format!("译：{source}")
+            };
+            (source, expected, usize::from(!skip))
+        });
+        let controls = [
+            ("中Ⅰ", "译：中Ⅰ", 1),
+            ("中中Ⅰ", "中中Ⅰ", 0),
+            ("中中Ⅰ2026。！", "中中Ⅰ2026。！", 0),
+            ("𠀀𠀁Ⅰ", "𠀀𠀁Ⅰ", 0),
+            ("123。", "译：123。", 1),
+        ]
+        .map(|(source, expected, calls)| (source.to_owned(), expected.to_owned(), calls));
+        for (source, expected, calls) in generated.chain(controls) {
+            let chapter_repo = Arc::new(FixedChapterRepository::new(source.clone()));
             let translation_repo = Arc::new(MemoryTranslationRepository::default());
             let translator = Arc::new(EchoTranslator {
                 calls: AtomicUsize::new(0),
@@ -1164,14 +1254,16 @@ mod translation_tests {
                 permits: Arc::new(Semaphore::new(1)),
             };
 
-            assert_eq!(
-                handler
-                    .translate(Uuid::nil(), Uuid::nil(), 1, source)
-                    .await
-                    .unwrap(),
-                expected,
-                "{source}"
-            );
+            for _ in 0..2 {
+                assert_eq!(
+                    handler
+                        .translate(Uuid::nil(), Uuid::nil(), 1, &source)
+                        .await
+                        .unwrap(),
+                    expected,
+                    "{source}"
+                );
+            }
             assert_eq!(translator.calls.load(Ordering::Relaxed), calls, "{source}");
             let source_hash = Sha256::digest(source.as_bytes());
             let ready = translation_repo
@@ -1184,7 +1276,7 @@ mod translation_tests {
                 .unwrap();
             assert_eq!(
                 ready.as_deref(),
-                (calls == 1).then_some(expected),
+                (calls == 1).then_some(expected.as_str()),
                 "{source}"
             );
             assert_eq!(
@@ -1193,6 +1285,7 @@ mod translation_tests {
                 "{source}"
             );
         }
+        assert_eq!(count, 2_709);
     }
 
     #[tokio::test]
@@ -5785,6 +5878,81 @@ mod reading_progress_handler_tests {
             ));
             calls.assert_eq(&["evidence:[1, 3]"]);
         }
+        let requested = HashSet::from([1, 3, 5]);
+        let rows = [1, 3, 5].map(|n| Chapter::new(novel_id, n, None, format!("Evidence {n}")));
+        let mut orders = vec![vec![]];
+        for first in 0..3 {
+            orders.push(vec![first]);
+            for second in 0..3 {
+                if first != second {
+                    orders.push(vec![first, second]);
+                    orders.push(vec![first, second, 3 - first - second]);
+                }
+            }
+        }
+        assert_eq!(orders.len(), 16);
+        let repository = |result| {
+            Arc::new(TestChapterRepository {
+                chapters: HashMap::new(),
+                batch_result: Some(result),
+                calls: calls.clone(),
+            })
+        };
+        for order in orders {
+            let returned: Vec<_> = order.iter().map(|&index| rows[index].clone()).collect();
+            calls.clear();
+            handler.chapter_repo = repository(Ok(returned.clone()));
+            let observed = handler
+                .source_chapters_for(novel_id, requested.clone())
+                .await
+                .unwrap();
+            assert_eq!(observed.len(), returned.len(), "{order:?}");
+            for row in &returned {
+                assert_eq!(
+                    serde_json::to_value(&observed[&row.chapter_number]).unwrap(),
+                    serde_json::to_value(row).unwrap(),
+                    "{order:?}"
+                );
+            }
+            calls.assert_eq(&["evidence:[1, 3, 5]"]);
+
+            for position in 0..=returned.len() {
+                let unexpected = Chapter::new(novel_id, 2, None, "Unexpected".into());
+                let foreign = Chapter::new(Uuid::new_v4(), 3, None, "Foreign".into());
+                for fault in [unexpected, foreign]
+                    .into_iter()
+                    .chain(returned.first().cloned())
+                {
+                    let mut malformed = returned.clone();
+                    malformed.insert(position, fault);
+                    calls.clear();
+                    handler.chapter_repo = repository(Ok(malformed));
+                    let error = handler
+                        .source_chapters_for(novel_id, requested.clone())
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(error, ReadingProgressError::Internal(cause)
+                        if cause.to_string() == "chapter evidence query returned invalid rows"));
+                    calls.assert_eq(&["evidence:[1, 3, 5]"]);
+                }
+            }
+        }
+
+        calls.clear();
+        handler.chapter_repo = repository(Err("database unavailable"));
+        assert!(handler
+            .source_chapters_for(novel_id, HashSet::new())
+            .await
+            .unwrap()
+            .is_empty());
+        calls.assert_eq(&[]);
+        let error = handler
+            .source_chapters_for(novel_id, requested)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ReadingProgressError::Internal(cause)
+            if cause.to_string() == "database unavailable"));
+        calls.assert_eq(&["evidence:[1, 3, 5]"]);
     }
 
     #[tokio::test]
@@ -6220,6 +6388,7 @@ mod reading_progress_handler_tests {
             responses: Vec<Result<String>>,
             expected_dispatches: usize,
         ) -> Result<()> {
+            let expected_unread = responses.len() - expected_dispatches;
             let novel = pending_novel();
             let chapters = [Chapter::new(novel.id, 1, None, CANON_SOURCE.into())];
             let characters = [Character::new(
@@ -6254,14 +6423,9 @@ mod reading_progress_handler_tests {
                 readers: HashSet::new(),
                 calls: calls.clone(),
             });
+            let budget = Arc::new(ImportLlmDispatchBudget::new(4));
             let result = handler
-                .complete_canon_async(
-                    &novel,
-                    &chapters,
-                    &characters,
-                    &claim,
-                    Arc::new(ImportLlmDispatchBudget::new(MAX_IMPORT_LLM_DISPATCHES)),
-                )
+                .complete_canon_async(&novel, &chapters, &characters, &claim, budget.clone())
                 .await;
 
             let prompts = llm.prompts.lock().unwrap();
@@ -6269,13 +6433,24 @@ mod reading_progress_handler_tests {
             let (initial, retries) = prompts.split_first().unwrap();
             assert!(initial.contains(CANON_SOURCE));
             assert!(!initial.contains("CORRECTION REQUIRED"));
+            let expected_correction = format!(
+                "{initial}\n\nCORRECTION REQUIRED: the previous response was rejected because invalid canonical extraction: evidence excerpt must be a source-verbatim substring. Return a completely new JSON object. Fix that validation error; copy every evidence excerpt directly from SOURCE."
+            );
             for retry in retries {
-                let correction = retry
-                    .strip_prefix(initial)
-                    .expect("retry retains source prompt");
-                assert!(correction.contains("CORRECTION REQUIRED"));
-                assert!(correction.contains("evidence excerpt must be a source-verbatim substring"));
-                assert!(correction.contains("copy every evidence excerpt directly from SOURCE"));
+                assert!(
+                    retry == &expected_correction,
+                    "incorrect Canon correction prompt"
+                );
+            }
+            assert_eq!(
+                budget.remaining.load(Ordering::Relaxed),
+                4 - expected_dispatches
+            );
+            let unread = llm.responses.lock().unwrap();
+            assert_eq!(unread.len(), expected_unread);
+            let valid = canon_response(CANON_EXCERPT).unwrap();
+            for reply in unread.iter() {
+                assert_eq!(reply.as_ref().unwrap(), &valid);
             }
 
             let checkpoints = canon_repo.saved_checkpoints.lock().unwrap();
@@ -6338,31 +6513,64 @@ mod reading_progress_handler_tests {
 
         #[tokio::test]
         async fn canon_chunk_stops_after_three_rejections() {
-            let responses = REJECTED_EXCERPTS
-                .into_iter()
-                .chain([CANON_EXCERPT])
-                .map(canon_response)
-                .collect();
-            let error = run_canon_chunk_script(responses, 3).await.unwrap_err();
-            let failure = error.downcast_ref::<CanonValidationFailed>().unwrap();
-            let validation = failure
-                .0
-                .downcast_ref::<canon_story_extractor::CanonExtractionError>()
-                .unwrap();
-            assert_eq!(validation.reason_code(), "evidence_mismatch");
+            for first in REJECTED_EXCERPTS {
+                for second in REJECTED_EXCERPTS {
+                    for third in REJECTED_EXCERPTS {
+                        let responses = [first, second, third, CANON_EXCERPT]
+                            .into_iter()
+                            .map(canon_response)
+                            .collect();
+                        let error = run_canon_chunk_script(responses, 3).await.unwrap_err();
+                        let failure = error.downcast_ref::<CanonValidationFailed>().unwrap();
+                        assert_eq!(
+                            failure.to_string(),
+                            "AI story model response could not be validated"
+                        );
+                        let validation = failure
+                            .0
+                            .downcast_ref::<canon_story_extractor::CanonExtractionError>()
+                            .unwrap();
+                        assert_eq!(validation.reason_code(), "evidence_mismatch");
+                        assert_eq!(
+                            validation.to_string(),
+                            "invalid canonical extraction: evidence excerpt must be a source-verbatim substring"
+                        );
+                    }
+                }
+            }
         }
 
         #[tokio::test]
         async fn canon_chunk_stops_on_provider_failure() {
-            let responses = vec![
-                canon_response(REJECTED_EXCERPTS[0]),
-                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()),
-                canon_response(CANON_EXCERPT),
-            ];
-            let error = run_canon_chunk_script(responses, 2).await.unwrap_err();
-            let failure = error.downcast_ref::<CanonProviderFailed>().unwrap();
-            let transport = failure.0.downcast_ref::<std::io::Error>().unwrap();
-            assert_eq!(transport.kind(), std::io::ErrorKind::ConnectionReset);
+            let rejection_histories = std::iter::once(vec![])
+                .chain(REJECTED_EXCERPTS.map(|excerpt| vec![excerpt]))
+                .chain(
+                    REJECTED_EXCERPTS
+                        .into_iter()
+                        .flat_map(|first| REJECTED_EXCERPTS.map(|second| vec![first, second])),
+                );
+            for history in rejection_histories {
+                let dispatch = history.len() + 1;
+                let message = format!("connection reset at dispatch {dispatch}");
+                let transport =
+                    std::io::Error::new(std::io::ErrorKind::ConnectionReset, message.clone());
+                let responses = history
+                    .into_iter()
+                    .map(canon_response)
+                    .chain([Err(transport.into()), canon_response(CANON_EXCERPT)])
+                    .collect();
+                let error = run_canon_chunk_script(responses, dispatch)
+                    .await
+                    .unwrap_err();
+                let failure = error.downcast_ref::<CanonProviderFailed>().unwrap();
+                assert_eq!(
+                    failure.to_string(),
+                    "AI request for story model analysis failed"
+                );
+                let transport = failure.0.downcast_ref::<std::io::Error>().unwrap();
+                assert_eq!(transport.kind(), std::io::ErrorKind::ConnectionReset);
+                assert_eq!(transport.to_string(), message);
+            }
         }
 
         fn count(calls: &CallLog, call: &str) -> usize {

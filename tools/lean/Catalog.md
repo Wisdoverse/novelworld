@@ -127,6 +127,9 @@ migration test.
 cargo test --locked -p integration-tests --test legacy_migration lore_migration_backfills_only_chapters_without_chunks
 ```
 
+See [LoreWriter.md](LoreWriter.md) for the runtime writer's window rules and
+examples where the backfill emits different pieces.
+
 ## Proof controls
 
 | Fault in a disposable model copy | Check that rejects it |
