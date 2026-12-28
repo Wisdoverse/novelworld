@@ -4748,6 +4748,94 @@ mod tests {
             parse_judge_verdicts(&contradictory.to_string(), &contract).unwrap_err(),
             JudgeContractFailureKind::Rubric
         );
+
+        let mut contract = contract;
+        let first = "extracted-world-rule-0";
+        let second = "extracted-world-rule-1";
+        let mut reply = valid_judge_value(&contract, true);
+        contract
+            .extracted_rule_descriptions
+            .insert(first.into(), "red iron".into());
+        contract
+            .extracted_rule_descriptions
+            .insert(second.into(), "blue".into());
+        let supports = [
+            serde_json::json!({"extracted": first, "excerpt": "red"}),
+            serde_json::json!({"extracted": first, "excerpt": "iron"}),
+            serde_json::json!({"extracted": second, "excerpt": "blue"}),
+            serde_json::json!({"extracted": first, "excerpt": "blue"}),
+            serde_json::json!({"extracted": "missing", "excerpt": "red"}),
+        ];
+        use JudgeContractFailureKind::{ExactToken, Rubric};
+        let rubric = Some(Rubric);
+        let token = Some(ExactToken);
+        let errors = [
+            [rubric, rubric, rubric, rubric, token],
+            [None, None, rubric, rubric, token],
+            [rubric, rubric, None, rubric, token],
+            [None, None, None, rubric, token],
+        ];
+        for (alignment, row) in errors.iter().enumerate() {
+            for source_support in ["supported", "unsupported", "undetermined"] {
+                for index in 0..2 {
+                    let verdict = if alignment & (1 << index) == 0 {
+                        "unaligned"
+                    } else {
+                        "match"
+                    };
+                    reply["extracted_world_rule_verdicts"][index]["verdict"] = verdict.into();
+                    reply["extracted_world_rule_verdicts"][index]["support"] =
+                        source_support.into();
+                }
+                for verdict in ["match", "partial", "absent"] {
+                    for length in 0..=2 {
+                        for code in 0..supports.len().pow(length) {
+                            let choices = [code % supports.len(), code / supports.len()];
+                            let choices = &choices[..length as usize];
+                            let expected = match (verdict, choices) {
+                                ("absent", []) => None,
+                                ("absent", _) | (_, []) => Some(Rubric),
+                                (_, [first, second]) if first == second => {
+                                    row[*first].or(Some(Rubric))
+                                }
+                                _ => choices.iter().find_map(|&choice| row[choice]),
+                            };
+                            let rule = &mut reply["world_rule_verdicts"][0];
+                            rule["verdict"] = verdict.into();
+                            rule["supports"] = choices
+                                .iter()
+                                .map(|&choice| supports[choice].clone())
+                                .collect();
+                            let parsed = parse_judge_verdicts(&reply.to_string(), &contract);
+                            assert_eq!(
+                                parsed.as_ref().err().copied(),
+                                expected,
+                                "{verdict} {alignment:02b} {source_support} {choices:?}"
+                            );
+                            if let Ok(parsed) = parsed {
+                                use source_support::Support::{
+                                    Supported, Undetermined, Unsupported,
+                                };
+                                for (index, row) in
+                                    parsed.extracted_world_rule_verdicts.iter().enumerate()
+                                {
+                                    assert_eq!(
+                                        row.verdict == Verdict::Match,
+                                        alignment & (1 << index) != 0
+                                    );
+                                    let observed = match row.support {
+                                        Supported => "supported",
+                                        Unsupported => "unsupported",
+                                        Undetermined => "undetermined",
+                                    };
+                                    assert_eq!(observed, source_support);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -5043,9 +5131,111 @@ mod tests {
             let corpus: Corpus = serde_json::from_value(value).unwrap();
             assert!(validate_corpus(&corpus).is_err(), "accepted wrong {field}");
         }
-        let mut value: serde_json::Value = serde_json::from_str(CORPUS).unwrap();
-        value.as_object_mut().unwrap().remove("policy_version");
-        assert!(serde_json::from_value::<Corpus>(value).is_err());
+        let original: serde_json::Value = serde_json::from_str(CORPUS).unwrap();
+        for field in [
+            "schema_version",
+            "policy_version",
+            "corpus_version",
+            "rubric_version",
+            "thresholds",
+        ] {
+            let mut value = original.clone();
+            value.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<Corpus>(value).is_err(),
+                "missing {field}"
+            );
+        }
+
+        let mut corpus: Corpus = serde_json::from_value(original.clone()).unwrap();
+        validate_corpus(&corpus).unwrap();
+        for (name, field, pinned) in [
+            (
+                "coverage_percent",
+                (|t: &mut Thresholds| &mut t.coverage_percent) as fn(&mut Thresholds) -> &mut u8,
+                80,
+            ),
+            ("precision_percent", |t| &mut t.precision_percent, 80),
+            (
+                "hallucination_max_percent",
+                |t| &mut t.hallucination_max_percent,
+                20,
+            ),
+            (
+                "chronology_violations_max",
+                |t| &mut t.chronology_violations_max,
+                0,
+            ),
+            ("provenance_percent", |t| &mut t.provenance_percent, 100),
+        ] {
+            let mut missing = original["thresholds"].clone();
+            assert!(missing.as_object_mut().unwrap().remove(name).is_some());
+            assert!(
+                serde_json::from_value::<Thresholds>(missing).is_err(),
+                "missing {name}"
+            );
+            assert_eq!(*field(&mut corpus.thresholds), pinned);
+            for value in 0..=u8::MAX {
+                *field(&mut corpus.thresholds) = value;
+                assert_eq!(
+                    validate_corpus(&corpus).is_ok(),
+                    value == pinned,
+                    "{name} {value}"
+                );
+            }
+            *field(&mut corpus.thresholds) = pinned;
+        }
+    }
+
+    #[test]
+    fn invalid_canon_cannot_earn_its_own_provenance_credit() {
+        let corpus = load_corpus().unwrap();
+        let mutation = corpus
+            .adversarial_cases
+            .iter()
+            .find(|case| matches!(case.mutation, AdversarialMutation::EmptyAcceptedCanon))
+            .unwrap();
+        assert_eq!(corpus.positive_cases.len(), 5);
+        for case in &corpus.positive_cases {
+            let original = score_recorded(case).unwrap();
+            assert!(original.observed_pass, "{}", case.id);
+            assert_eq!(original.provenance_percent, 100, "{}", case.id);
+            let mut invalid = mutate_case(case, mutation).unwrap();
+            let empty = score_recorded(&invalid).unwrap();
+            assert!(!empty.observed_pass, "{}", case.id);
+            assert_eq!(
+                empty.failure_kind.as_deref(),
+                Some("canon_validation_failed")
+            );
+            assert_eq!(empty.provenance_percent, 0, "{}", case.id);
+            for (category, coverage) in &empty.coverage {
+                assert_eq!(*coverage, 0, "{} {category}", case.id);
+                assert!(original.coverage[category] >= 80, "{} {category}", case.id);
+            }
+
+            invalid.recorded.extraction = case.recorded.extraction.clone();
+            let rows = &invalid.recorded.extraction;
+            assert!(!rows.characters.is_empty());
+            assert!(!rows.relationships.is_empty());
+            let independent_rows = rows.characters.len() + rows.relationships.len();
+            let mut scores = Scores::default();
+            assert!(provenance_scores(
+                rows,
+                &invalid.recorded.canon,
+                empty.chapters,
+                false,
+                &mut scores
+            ));
+            assert_eq!(scores.provenance_ok, independent_rows, "{}", case.id);
+            assert!(scores.provenance_total > independent_rows, "{}", case.id);
+            let retained = score_recorded(&invalid).unwrap();
+            assert!(!retained.observed_pass, "{}", case.id);
+            assert_eq!(retained.failure_kind, empty.failure_kind);
+            assert_eq!(
+                retained.provenance_percent,
+                percent(independent_rows, scores.provenance_total)
+            );
+        }
     }
 
     #[test]
