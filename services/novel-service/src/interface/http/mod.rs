@@ -467,13 +467,10 @@ async fn export_account(
     headers: HeaderMap,
 ) -> Response {
     if !internal_request_authorized(&state, &headers) {
-        return (
+        return api_error(
             StatusCode::UNAUTHORIZED,
-            Json(ApiError {
-                error: "Invalid internal service identity".into(),
-            }),
-        )
-            .into_response();
+            "Invalid internal service identity",
+        );
     }
 
     let stream = state.account_export.export_user(user_id).map(|result| {
@@ -568,24 +565,10 @@ async fn get_canon_context(
     }
     let user_id = match extract_user_id(&headers) {
         Some(id) => id,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: "Missing user ID".into(),
-                }),
-            )
-                .into_response()
-        }
+        None => return api_error(StatusCode::UNAUTHORIZED, "Missing user ID"),
     };
     if requested_chapter < 1 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: "chapter must be at least 1".into(),
-            }),
-        )
-            .into_response();
+        return api_error(StatusCode::BAD_REQUEST, "chapter must be at least 1");
     }
     let progress = match state.progress_handler.get(user_id, novel_id).await {
         Ok(progress) => progress,
@@ -594,50 +577,24 @@ async fn get_canon_context(
     let checkpoint = requested_chapter.min(progress.current_chapter);
     let model = match state.canon_repo.find_latest(novel_id).await {
         Ok(Some(model)) => model,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(ApiError {
-                    error: "Canon context not found".into(),
-                }),
-            )
-                .into_response()
-        }
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "Canon context not found"),
         Err(error) => {
             tracing::error!(%error, %novel_id, "failed to load canon context");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: "Internal server error".into(),
-                }),
-            )
-                .into_response();
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error");
         }
     };
     let characters = match state.character_repo.find_by_novel(novel_id).await {
         Ok(characters) => characters,
         Err(error) => {
             tracing::error!(%error, %novel_id, "failed to load canon characters");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: "Internal server error".into(),
-                }),
-            )
-                .into_response();
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error");
         }
     };
     match build_canon_context(&model, &characters, checkpoint) {
         Ok(context) => (StatusCode::OK, Json(context)).into_response(),
         Err(error) => {
             tracing::error!(%error, %novel_id, checkpoint, "invalid canon context");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: "Internal server error".into(),
-                }),
-            )
-                .into_response()
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
         }
     }
 }
@@ -964,20 +921,13 @@ async fn import_novel(
     headers: HeaderMap,
     Json(req): Json<ImportNovelRequest>,
 ) -> impl IntoResponse {
-    let user_id = match headers
-        .get("X-User-Id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| Uuid::parse_str(v).ok())
-    {
+    let user_id = match extract_user_id(&headers) {
         Some(id) => id,
         None => {
-            return (
+            return api_error(
                 StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: "Missing or invalid X-User-Id header".into(),
-                }),
-            )
-                .into_response();
+                "Missing or invalid X-User-Id header",
+            );
         }
     };
 
@@ -1239,13 +1189,10 @@ async fn upload_novel(
     let user_id = match extract_user_id(&headers) {
         Some(id) => id,
         None => {
-            return (
+            return api_error(
                 StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: "Missing or invalid X-User-Id header".into(),
-                }),
-            )
-                .into_response();
+                "Missing or invalid X-User-Id header",
+            );
         }
     };
 
@@ -1327,26 +1274,14 @@ async fn upload_novel(
     let title = match title {
         Some(title) => title,
         _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiError {
-                    error: "Missing required field: title".into(),
-                }),
-            )
-                .into_response();
+            return api_error(StatusCode::BAD_REQUEST, "Missing required field: title");
         }
     };
 
     let content = match content {
         Some(c) if !c.is_empty() => c,
         _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiError {
-                    error: "Missing or empty file upload".into(),
-                }),
-            )
-                .into_response();
+            return api_error(StatusCode::BAD_REQUEST, "Missing or empty file upload");
         }
     };
 
@@ -1529,31 +1464,18 @@ async fn upload_novel_batch(
 }
 
 async fn list_novels(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let user_id = match headers
-        .get("X-User-Id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| Uuid::parse_str(v).ok())
-    {
+    let user_id = match extract_user_id(&headers) {
         Some(id) => id,
         None => {
-            return (
+            return api_error(
                 StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: "Missing or invalid X-User-Id header".into(),
-                }),
-            )
-                .into_response();
+                "Missing or invalid X-User-Id header",
+            );
         }
     };
     match state.novel_repo.find_by_user(user_id).await {
         Ok(novels) => (StatusCode::OK, Json(novels)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError {
-                error: e.to_string(),
-            }),
-        )
-            .into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -1628,36 +1550,21 @@ async fn delete_novel(
     };
     match state.handler.remove_from_shelf(user_id, id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(ShelfMutationError::NotFound) => (
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: "Novel not found".into(),
-            }),
-        )
-            .into_response(),
+        Err(ShelfMutationError::NotFound) => api_error(StatusCode::NOT_FOUND, "Novel not found"),
         Err(ShelfMutationError::PrivacyCleanup(error)) => privacy_cleanup_error(error),
         Err(ShelfMutationError::Repository(error)) => {
             tracing::error!(error = ?error, %user_id, novel_id = %id, "shelf removal failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: "Shelf removal failed".into(),
-                }),
-            )
-                .into_response()
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Shelf removal failed")
         }
     }
 }
 
 fn privacy_cleanup_error(error: anyhow::Error) -> Response {
     tracing::warn!(error = ?error, "shelf cache projection update failed");
-    (
+    api_error(
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(ApiError {
-            error: "Shelf update is temporarily unavailable; retry the request".into(),
-        }),
+        "Shelf update is temporarily unavailable; retry the request",
     )
-        .into_response()
 }
 
 async fn retry_novel(
@@ -1696,13 +1603,7 @@ async fn list_chapters(
     }
     match state.chapter_repo.find_by_novel(novel_id).await {
         Ok(chapters) => (StatusCode::OK, Json(chapters)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError {
-                error: e.to_string(),
-            }),
-        )
-            .into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -1716,20 +1617,8 @@ async fn get_chapter(
     }
     match state.chapter_repo.find_by_number(novel_id, num).await {
         Ok(Some(ch)) => (StatusCode::OK, Json(ch)).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: "Chapter not found".into(),
-            }),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError {
-                error: e.to_string(),
-            }),
-        )
-            .into_response(),
+        Ok(None) => api_error(StatusCode::NOT_FOUND, "Chapter not found"),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -1990,28 +1879,18 @@ async fn owned_novel(
     novel_id: Uuid,
 ) -> Result<Novel, Box<Response>> {
     let user_id = extract_user_id(headers).ok_or_else(|| {
-        Box::new(
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: "Missing or invalid X-User-Id header".into(),
-                }),
-            )
-                .into_response(),
-        )
+        Box::new(api_error(
+            StatusCode::UNAUTHORIZED,
+            "Missing or invalid X-User-Id header",
+        ))
     })?;
 
     match state.novel_repo.find_for_user(user_id, novel_id).await {
         Ok(Some(novel)) => Ok(novel),
-        Ok(_) => Err(Box::new(
-            (
-                StatusCode::NOT_FOUND,
-                Json(ApiError {
-                    error: "Novel not found".into(),
-                }),
-            )
-                .into_response(),
-        )),
+        Ok(_) => Err(Box::new(api_error(
+            StatusCode::NOT_FOUND,
+            "Novel not found",
+        ))),
         Err(error) => {
             tracing::error!(%error, %novel_id, "owned novel lookup failed");
             Err(Box::new(api_error(
@@ -2072,15 +1951,7 @@ async fn get_progress(
 ) -> impl IntoResponse {
     let user_id = match extract_user_id(&headers) {
         Some(id) => id,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: "Missing user ID".into(),
-                }),
-            )
-                .into_response()
-        }
+        None => return api_error(StatusCode::UNAUTHORIZED, "Missing user ID"),
     };
     match state.progress_handler.get(user_id, novel_id).await {
         Ok(progress) => (StatusCode::OK, Json(progress)).into_response(),
@@ -2094,15 +1965,7 @@ async fn get_saved_progress(
     Path(novel_id): Path<Uuid>,
 ) -> Response {
     let Some(user_id) = extract_user_id(&headers) else {
-        return private_no_store(
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: "Missing user ID".into(),
-                }),
-            )
-                .into_response(),
-        );
+        return private_no_store(api_error(StatusCode::UNAUTHORIZED, "Missing user ID"));
     };
     private_no_store(
         match state.progress_handler.get_saved(user_id, novel_id).await {
@@ -2120,15 +1983,7 @@ async fn update_progress(
 ) -> impl IntoResponse {
     let user_id = match extract_user_id(&headers) {
         Some(id) => id,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: "Missing user ID".into(),
-                }),
-            )
-                .into_response()
-        }
+        None => return api_error(StatusCode::UNAUTHORIZED, "Missing user ID"),
     };
     match state
         .progress_handler
@@ -2183,15 +2038,7 @@ async fn set_identity(
 ) -> impl IntoResponse {
     let user_id = match extract_user_id(&headers) {
         Some(id) => id,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: "Missing user ID".into(),
-                }),
-            )
-                .into_response()
-        }
+        None => return api_error(StatusCode::UNAUTHORIZED, "Missing user ID"),
     };
     match state
         .progress_handler
@@ -2217,15 +2064,7 @@ async fn search_lore(
 ) -> impl IntoResponse {
     let user_id = match extract_user_id(&headers) {
         Some(id) => id,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: "Missing user ID".into(),
-                }),
-            )
-                .into_response()
-        }
+        None => return api_error(StatusCode::UNAUTHORIZED, "Missing user ID"),
     };
 
     match state
