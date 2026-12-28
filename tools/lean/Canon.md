@@ -74,6 +74,11 @@ contain only rows for the requested novel and chapter numbers. Each chapter
 number can occur once. The result can omit a requested chapter. The empty
 request returns an empty map before querying. Database execution and the
 caller's separate completeness checks remain outside this model.
+For a nonempty request, those row checks also suffice for acceptance.
+Permuting the rows preserves acceptance. The model preserves input list
+order while Rust returns a map keyed by chapter number.
+[`source_chapters_for` at 70cc8d8d](https://github.com/Wisdoverse/novelworld/blob/70cc8d8d69a06e9c71f4251f381a1b38b0192ff5/services/novel-service/src/application/handlers/mod.rs#L3818-L3843)
+was checked for this source-row correspondence.
 
 The translation shortcut requires positive Han count and at least two Han
 counts per three letters. It requires strictly fewer than one Kana count

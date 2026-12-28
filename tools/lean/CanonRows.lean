@@ -51,6 +51,55 @@ theorem returned_rows_need_the_requested_novel_without_duplicates {novel : Nat}
     obtain ⟨valid, rfl⟩ := returned
     simpa using validated_rows_are_scoped_and_distinct novel requested [] rows valid
 
+theorem scoped_distinct_rows_are_valid (novel : Nat) (requested seen : List Int)
+    (rows : List ChapterRow)
+    (inScope : ∀ row ∈ rows, row.novel = novel ∧ row.number ∈ requested ∧ row.number ∉ seen)
+    (distinct : (rows.map ChapterRow.number).Nodup) :
+    rowsValid novel requested seen rows = true := by
+  induction rows generalizing seen with
+  | nil => rfl
+  | cons row rest ih =>
+    rw [List.map_cons, List.nodup_cons] at distinct
+    simp only [rowsValid, Bool.and_eq_true, decide_eq_true_eq]
+    refine ⟨inScope row (by simp), ih (row.number :: seen) ?_ distinct.2⟩
+    intro other member
+    have ⟨owner, wanted, fresh⟩ := inScope other (List.mem_cons_of_mem _ member)
+    refine ⟨owner, wanted, ?_⟩
+    intro h
+    obtain same | previous := List.mem_cons.mp h
+    · exact distinct.1 (List.mem_map.mpr ⟨other, member, same⟩)
+    · exact fresh previous
+
+theorem nonempty_request_accepts_iff {novel : Nat} {requested : List Int}
+    (nonempty : requested.isEmpty = false) (rows : List ChapterRow) :
+    sourceRows novel requested rows = some rows ↔
+      (∀ row ∈ rows, row.novel = novel ∧ row.number ∈ requested) ∧
+        (rows.map ChapterRow.number).Nodup := by
+  constructor
+  · exact returned_rows_need_the_requested_novel_without_duplicates
+  · intro ⟨inScope, distinct⟩
+    have valid := scoped_distinct_rows_are_valid novel requested [] rows
+      (by simpa using inScope) distinct
+    simp [sourceRows, nonempty, valid]
+
+theorem acceptance_independent_of_row_order {novel : Nat} {requested : List Int}
+    {rows reordered : List ChapterRow} (sameRows : rows.Perm reordered) :
+    (sourceRows novel requested rows).isSome = (sourceRows novel requested reordered).isSome := by
+  cases empty : requested.isEmpty with
+  | true => simp [sourceRows, empty]
+  | false =>
+    have accepts (r : List ChapterRow) :
+        (sourceRows novel requested r).isSome = true ↔
+          (∀ row ∈ r, row.novel = novel ∧ row.number ∈ requested) ∧
+            (r.map ChapterRow.number).Nodup := by
+      rw [← nonempty_request_accepts_iff empty]
+      cases valid : rowsValid novel requested [] r <;> simp [sourceRows, empty, valid]
+    rw [Bool.eq_iff_iff, accepts rows, accepts reordered]
+    exact and_congr
+      ⟨fun h row member => h row (sameRows.mem_iff.mpr member),
+        fun h row member => h row (sameRows.mem_iff.mp member)⟩
+      (sameRows.map ChapterRow.number).nodup_iff
+
 example : sourceRows 4 [1, 2] [⟨4, 1⟩] = some [⟨4, 1⟩] ∧
     (2 : Int) ∉ ([⟨4, 1⟩] : List ChapterRow).map ChapterRow.number := by decide
 

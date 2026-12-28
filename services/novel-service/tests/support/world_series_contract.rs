@@ -407,7 +407,7 @@ pub async fn run(pool: &PgPool, user: Uuid, other_user: Uuid, source: Uuid) {
             .unwrap();
         matcher.1.store(outcome, Ordering::SeqCst);
         let advisory = handler.suggest(user, target).await.unwrap();
-        assert_eq!(serde_json::to_value(&advisory.status).unwrap(), expected);
+        assert_eq!(serde_json::to_value(advisory.status).unwrap(), expected);
         assert!(advisory.suggestion.is_none());
         assert_eq!(
             repository.find_for_novel(user, target).await.unwrap(),
