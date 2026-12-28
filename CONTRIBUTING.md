@@ -434,6 +434,9 @@ In `repository_contracts`, use `delete_fixture_user` for terminal teardown
 of one fixture user. Keep deletions that exercise product behavior and any
 deletion followed by another operation explicit.
 
+Use `raw_world_state` to inspect persisted JSON, including malformed fixtures.
+`world_state_row` uses `get_or_create` and returns a domain object.
+
 Run retained-source replay checks with a loopback S3 fixture and the disposable
 PostgreSQL database below.
 
