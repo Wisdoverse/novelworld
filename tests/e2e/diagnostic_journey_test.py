@@ -128,7 +128,7 @@ class DiagnosticJourneyTest(unittest.TestCase):
             journey.diagnostic_registration = object() if registered else None
             journey.expected_model = "deepseek-v4-flash"
             journey.response_model_observations = []
-            journey.response_model_log_offsets = {}
+            journey.response_model_log_prefixes = {}
             journey.private_report = {}
             return journey
 
@@ -171,11 +171,11 @@ class DiagnosticJourneyTest(unittest.TestCase):
         journey.collect_response_models("candidate-final", services=("user-service",))
         self.assertTrue((output / "diagnostic-log-candidate-final-user-service.log").is_file())
         self.assertEqual(len(journey.response_model_observations), 1)
-        self.assertEqual(journey.response_model_log_offsets["user-service"], ("a" * 64, 1))
+        self.assertEqual(journey.response_model_log_prefixes["user-service"], ("a" * 64, journey.response_model_observations[:1]))
         journey.evidence_command = lambda command: "b" * 64 if command[1] == "inspect" else observed
         journey.collect_response_models("diagnostic-terminal", services=("user-service",))
         self.assertEqual(len(journey.response_model_observations), 2)
-        self.assertEqual(journey.response_model_log_offsets["user-service"], ("b" * 64, 1))
+        self.assertEqual(journey.response_model_log_prefixes["user-service"], ("b" * 64, journey.response_model_observations[1:]))
         self.assertEqual(journey.private_report["response_model_logs"][-1]["container_id"], "b" * 64)
         with self.assertRaises(RUNNER.QualificationFailure):
             journey.collect_response_models("base", services=("user-service",))
