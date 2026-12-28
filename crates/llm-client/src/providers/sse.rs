@@ -30,12 +30,13 @@ impl SseDecoder {
     }
 
     fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>> {
+        let start = self.buffer.len() - usize::from(self.buffer.last() == Some(&b'\r'));
         self.buffer.extend_from_slice(chunk);
-        self.drain_lines(false)
+        self.drain_lines(false, start)
     }
 
     fn finish(&mut self) -> Result<Vec<SseFrame>> {
-        let frames = self.drain_lines(true)?;
+        let frames = self.drain_lines(true, 0)?;
         if !self.buffer.is_empty() {
             std::str::from_utf8(&self.buffer)
                 .map_err(|_| anyhow!("invalid UTF-8 in SSE stream"))?;
@@ -47,14 +48,14 @@ impl SseDecoder {
         Ok(frames)
     }
 
-    fn drain_lines(&mut self, eof: bool) -> Result<Vec<SseFrame>> {
+    fn drain_lines(&mut self, eof: bool, mut start: usize) -> Result<Vec<SseFrame>> {
         let mut frames = Vec::new();
 
-        while let Some(index) = self
-            .buffer
+        while let Some(index) = self.buffer[start..]
             .iter()
             .position(|byte| matches!(*byte, b'\r' | b'\n'))
         {
+            let index = start + index;
             if self.buffer[index] == b'\r' && index + 1 == self.buffer.len() && !eof {
                 break;
             }
@@ -66,6 +67,7 @@ impl SseDecoder {
                     1
                 };
             let line = self.buffer.split_to(index + delimiter_len);
+            start = 0;
             self.frame_bytes = self
                 .frame_bytes
                 .checked_add(line.len())
