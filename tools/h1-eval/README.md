@@ -206,3 +206,5 @@ duplicate tokens, unregistered response models, non-commit SHA, dirty checkout,
 provider schema violations, or evidence/accounting failures. Reports contain
 versions, git SHA, provider/model identity, measurement status and sanitized
 aggregates only; they contain no secrets, prompts, raw responses, or user data.
+
+[The event-credit checks](../lean/EventCredit.md) cover the offline mapping and report contract.

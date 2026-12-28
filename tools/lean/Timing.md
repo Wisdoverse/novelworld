@@ -10,7 +10,7 @@ lean -j1 -DwarningAsError=true tools/lean/TimingRetry.lean
 
 The source baseline is
 [`111575112fe19eb07c6464a0595653eabfea3593`](https://github.com/Wisdoverse/novelworld/tree/111575112fe19eb07c6464a0595653eabfea3593).
-The [shared Novel guard from #867](../../services/novel-service/src/application/handlers/mod.rs#L1729-L1811)
+The [shared Novel guard from #867](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/services/novel-service/src/application/handlers/mod.rs#L1729-L1811)
 is pinned to source blob `4da68c99e8e5c1225ac3ecd0a78905b744280c16`.
 Compare these pins with the linked code whenever the interval, branch
 ordering, renewal identity, retry policy, deadline placement or runtime
