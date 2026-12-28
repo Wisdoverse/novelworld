@@ -79,6 +79,27 @@ cache, or authorization path supplies correct data.
 [Recent chat caller](../../services/agent-service/src/domain/services/memory_manager.rs#L620).
 [Unmarked and out-of-scope regression](../../services/agent-service/src/domain/services/memory_manager.rs#L2281).
 
+## Semantic retrieval limit
+
+Checked against `f63cd0b8bc253e820b0d767becd24e9c9c8892aa` for
+`PgMemoryRepository::search_similar` and the repository contract selector
+`postgres_chat_and_memory_provenance_is_noninterfering`.
+
+`eligiblePrefix_eq_take_filter` shows that, for any ordered list and Boolean
+eligibility predicate, scanning until the requested number of eligible rows
+has the same result as filtering before taking the prefix. At limit one, a
+closer Mid row followed by a Long row gives a counterexample to taking the
+prefix first. The model assumes the input order and supplied eligibility.
+It does not prove SQL execution, vector distances, or the other visibility
+clauses.
+
+The [repository query](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs#L285)
+ranks only eligible Long and Permanent rows. The PostgreSQL selector
+uses distinct distances and verifies exact typed results from limit zero
+through the full eligible set. A source-backed Mid row remains available
+through its direct layer read. The Permanent row is separate from the
+legacy quarantine case.
+
 ## Existing executable checks
 
 Run the corresponding Agent tests when changing the Rust implementation.

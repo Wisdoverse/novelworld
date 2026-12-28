@@ -7654,6 +7654,51 @@ async fn postgres_chat_and_memory_provenance_is_noninterfering() {
     .unwrap();
     assert_eq!(inserted.rows_affected(), 1);
     check_memory().await;
+
+    for (layer, marker, importance, source, angle) in [
+        (MemoryLayer::Mid, "mid-nearest", 8, Some(1), 0.0),
+        (MemoryLayer::Short, "short-near", 8, None, 0.25),
+        (MemoryLayer::Permanent, "legacy-permanent", 7, None, 0.5),
+        (MemoryLayer::Permanent, "visible-permanent", 8, None, 1.5),
+    ] {
+        let mut row = Memory::new_permanent(target, reader, book, marker.into(), importance, 1);
+        row.layer = layer;
+        row.persona_source_chapter_high_water = source;
+        let mut embedding = query_vector.clone();
+        embedding[1] = angle;
+        row.embedding = Some(embedding);
+        memory.save(&row).await.unwrap();
+    }
+    let mid = memory
+        .find_by_layer(target, reader, book, MemoryLayer::Mid, 1, 2, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        mid.iter()
+            .map(|row| row.content.as_str())
+            .collect::<Vec<_>>(),
+        ["mid-nearest"]
+    );
+
+    let expected = [
+        (&MemoryLayer::Long, "visible-similar"),
+        (&MemoryLayer::Permanent, "visible-permanent"),
+        (&MemoryLayer::Long, "visible-important"),
+    ];
+    for limit in 0..=expected.len() + 1 {
+        let found = memory
+            .search_similar(target, reader, book, &query_vector, 1, limit)
+            .await
+            .unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|row| (&row.layer, row.content.as_str()))
+                .collect::<Vec<_>>(),
+            expected[..limit.min(expected.len())],
+            "semantic eligibility before LIMIT {limit}"
+        );
+    }
 }
 
 #[tokio::test]
