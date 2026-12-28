@@ -6,6 +6,8 @@ import { useEffect, type PropsWithChildren } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OpenWorldView, ReadingProgress, WorldSourceConfirmation } from '@/shared/types';
 import { useWorldSourceProgression } from './useWorldSourceProgression';
+import { narrativeKeys, useOpenWorld } from '@/entities/narrative';
+import { apiClient } from '@/shared/api/client';
 import { readPendingWorldSource, storePendingWorldSource, type PendingWorldSource } from '@/shared/lib/worldSourceStorage';
 import { worldTurnPendingStorageKey } from '@/shared/lib/worldTurnStorage';
 
@@ -82,6 +84,78 @@ describe('world source authority recovery', () => {
     expect(hook.result.current.locked).toBe(true);
     expect(readPendingWorldSource('user', 'novel')?.request).toEqual({ expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 });
     expect(readPendingWorldSource('user', 'novel')?.terminal).not.toBe(true);
+  });
+
+  it.each([
+    { order: 'early', outcome: 'recoverable' },
+    { order: 'late', outcome: 'recoverable' },
+    { order: 'early', outcome: 'projection' },
+    { order: 'late', outcome: 'projection' },
+    { order: 'late', outcome: 'failed' },
+  ])('preserves Busy recovery with $order bootstrap and $outcome read', async ({ order, outcome }) => {
+    const scope = { user_id: progress.user_id, novel_id: progress.novel_id };
+    client.setDefaultOptions({ queries: { retry: false, staleTime: 30_000 } });
+    const pending = {
+      idempotencyKey: 'a733c562-44d3-4ae0-83b8-33a28c7be35a',
+      awaitingTurn: true,
+      request: { expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 },
+    };
+    storePendingWorldSource(scope.user_id, scope.novel_id, pending);
+    const turnId = 'ed8cbd3f-a179-4108-8525-cb99eec065f9';
+    const before = {
+      ...terminalTurn, player: { ...terminalTurn.player, ...scope }, journal: [],
+      world_state: { ...scope, updated_at: '2026-11-29T11:00:00Z' },
+    } as OpenWorldView;
+    const recovery: OpenWorldView = outcome === 'projection'
+      ? { ...before, journal: [{ ...terminalTurn.journal[0], turn_id: turnId, memory_projection_status: 'pending' }] }
+      : { ...before, recoverable_turn: { turn_id: turnId, action: { kind: 'travel', target_id: 'tower', intent: 'continue original' }, expected_turn_number: 19, expected_source_chapter: 1 } };
+    const bootstrap = deferred();
+    const refreshed = deferred();
+    const get = vi.spyOn(apiClient, 'get').mockImplementation(() => bootstrap.promise as ReturnType<typeof apiClient.get>);
+    api.world.mockReturnValue(refreshed.promise);
+    api.source.mockRejectedValue({
+      isAxiosError: true, response: { status: 409, data: { error: { code: 'world_source_busy' } } },
+    });
+    const navigate = vi.fn();
+    const hook = renderHook(() => {
+      const source = useWorldSourceProgression({ novelId: scope.novel_id, progress, routeChapter: 2, navigate });
+      const world = useOpenWorld(scope.novel_id, scope.user_id, Boolean(source.locked && !source.isPending && source.pending?.awaitingTurn));
+      return { source, world };
+    }, { wrapper });
+    const worldKey = narrativeKeys.openWorld(scope.novel_id);
+    const worldStateKey = narrativeKeys.worldState(scope.novel_id);
+    try {
+      await waitFor(() => expect(get).toHaveBeenCalledOnce());
+      if (order === 'early') {
+        await act(async () => bootstrap.resolve({ data: before }));
+        expect(client.getQueryData(worldKey)).toEqual(before);
+      }
+      let retry!: Promise<void>;
+      act(() => { retry = hook.result.current.source.recover(); });
+      await waitFor(() => expect(api.world).toHaveBeenCalledOnce());
+      await act(async () => {
+        if (outcome === 'failed') refreshed.reject(new Error('offline'));
+        else refreshed.resolve(recovery);
+        await retry;
+      });
+      if (outcome !== 'failed') expect(client.getQueryData(worldKey)).toEqual(recovery);
+      if (order === 'late') await act(async () => bootstrap.resolve({ data: before }));
+      await waitFor(() => expect(client.isFetching({ queryKey: worldKey, exact: true })).toBe(0));
+      expect(hook.result.current.source.locked).toBe(true);
+      expect(hook.result.current.source.errorNotice).toEqual({ key: 'The previous action is still being confirmed. The next scene cannot be admitted yet. Retry the original request later.' });
+      expect(readPendingWorldSource(scope.user_id, scope.novel_id)).toEqual(pending);
+      expect(api.source).toHaveBeenCalledExactlyOnceWith(scope.novel_id, pending.request, pending.idempotencyKey);
+      expect(api.advance).toHaveBeenCalledOnce();
+      expect(api.confirm).not.toHaveBeenCalled();
+      expect(navigate).not.toHaveBeenCalled();
+      expect(get).toHaveBeenCalledOnce();
+      expect(client.getQueryData(worldStateKey)).toEqual(outcome === 'failed' ? undefined : recovery.world_state);
+      expect(client.getQueryData(worldKey)).toEqual(outcome === 'failed' ? before : recovery);
+    } finally {
+      hook.unmount();
+      client.clear();
+      get.mockRestore();
+    }
   });
 
   it('stops before source admission when the fresh progress snapshot shows an other-tab rewind', async () => {
