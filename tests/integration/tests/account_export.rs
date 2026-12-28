@@ -132,6 +132,92 @@ async fn production_account_exports_are_complete_scoped_deterministic_and_secret
     .execute(&pool)
     .await
     .unwrap();
+    let mut additional_models = vec![
+        (
+            2,
+            r#"{"events":[{"evidence":{"confidence":1}}]}"#.to_owned(),
+            "uncertain",
+        ),
+        (1, r#"{"events":[]}"#.to_owned(), "uncertain"),
+        (
+            1,
+            r#"{"events":[{"evidence":{"confidence":1}}],"ending":null}"#.to_owned(),
+            "uncertain",
+        ),
+        (
+            1,
+            r#"{"events":[{"evidence":{"confidence":1}}],"arcs":null}"#.to_owned(),
+            "uncertain",
+        ),
+        (
+            1,
+            r#"{"events":[{"evidence":{"confidence":1}}],"extra":[]}"#.to_owned(),
+            "uncertain",
+        ),
+        (
+            1,
+            r#"{"events":[{"evidence":{"confidence":1},"nested":{"confidence":0.5}}]}"#.to_owned(),
+            "uncertain",
+        ),
+        (
+            1,
+            r#"{"ending":{"location_states":{"confidence":"closed"},"evidence":{"confidence":1}}}"#
+                .to_owned(),
+            "canon",
+        ),
+    ];
+    for section in [
+        "arcs",
+        "events",
+        "locations",
+        "factions",
+        "world_rules",
+        "character_goals",
+        "relationships",
+        "deaths",
+        "unresolved_threads",
+        "ending",
+    ] {
+        for (evidence, source) in [
+            (r#"{"confidence":1}"#, "canon"),
+            (r#"{"confidence":1.0000000000000000001}"#, "canon"),
+            (r#"{"confidence":0.9999999999999999999}"#, "uncertain"),
+            (r#"{"confidence":"1.0"}"#, "uncertain"),
+            (r#"{"confidence":null}"#, "uncertain"),
+            (r#"{"confidence":true}"#, "uncertain"),
+            ("{}", "uncertain"),
+        ] {
+            let fact = format!(r#"{{"evidence":{evidence}}}"#);
+            let section_value = if section == "ending" {
+                fact
+            } else {
+                format!("[{fact}]")
+            };
+            // Include a valid sibling so a missing confidence cannot pass by omission.
+            let sibling = if section == "events" {
+                "arcs"
+            } else {
+                "events"
+            };
+            let content = format!(
+                r#"{{"{section}":{section_value},"{sibling}":[{{"evidence":{{"confidence":1}}}}]}}"#
+            );
+            additional_models.push((1, content, source));
+        }
+    }
+    for (index, (schema, content, _)) in additional_models.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO canon_story_models (novel_id, model_version, schema_version, prompt_version, content)
+             VALUES ($1, $2, $3, 'account-export-test', $4::text::jsonb)",
+        )
+        .bind(novel_id)
+        .bind(i32::try_from(index).unwrap() + 5)
+        .bind(schema)
+        .bind(content)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     // H4 identity boundary: one progress row adopts character identity so the
     // export must prove identity data is portable (and stays out of canon).
     let identity_character_id = Uuid::new_v4();
@@ -467,6 +553,13 @@ async fn production_account_exports_are_complete_scoped_deterministic_and_secret
     // or below-1.0 confidence -> uncertain). The roadmap forbids silently
     // promoting uncertainty to canon, so confidence-less content is
     // uncertain, not canon.
+    assert_eq!(
+        novel_records
+            .iter()
+            .filter(|row| row["kind"] == "canon_story_model")
+            .count(),
+        4 + additional_models.len()
+    );
     for record in &novel_records {
         if record["kind"] != "canon_story_model" {
             continue;
@@ -483,7 +576,16 @@ async fn production_account_exports_are_complete_scoped_deterministic_and_secret
             ),
             2 => assert_eq!(source, "canon", "all-confident facts are canon"),
             3 => assert_eq!(source, "uncertain", "a sub-1.0 fact is uncertain"),
-            version => panic!("unexpected canon model version {version}"),
+            version => {
+                let (schema, content, expected) =
+                    &additional_models[usize::try_from(version - 5).unwrap()];
+                assert_eq!(source, *expected, "v{version}, schema {schema}: {content}");
+                assert_eq!(record["data"]["schema_version"], *schema);
+                assert_eq!(
+                    record["data"]["content"],
+                    serde_json::from_str::<serde_json::Value>(content).unwrap()
+                );
+            }
         }
     }
     assert_eq!(

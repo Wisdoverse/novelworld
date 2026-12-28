@@ -184,3 +184,23 @@ matching, including first-hit and partial tie order, mixed-width UTF-8,
 and the parsed reply. `chunk_parser_preserves_first_rejection_with_multiple_faults`
 checks validation order when multiple checks would fail. The proof abstracts
 over the decoder, search algorithm, and parser checks.
+
+## Account export confidence
+
+[CanonExport.lean](./CanonExport.lean) models the confidence aggregation in
+the [Novel export query](../../services/novel-service/src/infrastructure/persistence/account_export.rs)
+under issue #1031. The fact sections follow
+[`CanonStoryContent` at 5bd4712](https://github.com/Wisdoverse/novelworld/blob/5bd4712069b76c05fd2b655e9c7e9d75a1e4e9db/services/novel-service/src/domain/entities/canon_story_model.rs#L23-L34).
+`label_canon_iff` requires schema v1, no recursive low-confidence veto,
+a nonempty list, and a passing confidence flag on every flattened item.
+The SQL maps malformed sections to a failing item, and omitted sections and
+empty arrays contribute none. The proof assumes the JSON traversal and
+numeric comparison supply those flags. It does not validate extraction
+quality or SQL execution.
+
+Run `lean -DwarningAsError=true tools/lean/CanonExport.lean`.
+The PostgreSQL selector
+`production_account_exports_are_complete_scoped_deterministic_and_secret_free`
+in `cargo test --locked -p integration-tests --test account_export`
+exercises JSON types, decimal boundaries, section shapes, and unchanged
+export data.
