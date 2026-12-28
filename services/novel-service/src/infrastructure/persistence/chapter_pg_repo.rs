@@ -243,6 +243,9 @@ fn lore_search_terms(query: &str) -> Vec<String> {
         if !terms.contains(&normalized) {
             terms.push(normalized);
         }
+        if terms.len() == MAX_TERMS {
+            break;
+        }
 
         if !cleaned.is_ascii() {
             let chars: Vec<char> = cleaned.chars().collect();
@@ -255,9 +258,6 @@ fn lore_search_terms(query: &str) -> Vec<String> {
                     return terms;
                 }
             }
-        }
-        if terms.len() == MAX_TERMS {
-            break;
         }
     }
 

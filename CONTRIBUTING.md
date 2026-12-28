@@ -450,6 +450,11 @@ SQL NULL and absent choice keys are separate cases from JSON null. This finite
 domain establishes the tested stored shapes. Arbitrary JSON semantics and
 concurrent migration safety need separate evidence.
 
+Run `cargo test --locked -p novel-service --lib lore_search_keeps_the_first_32_distinct_candidates`
+to compare lore terms with the ordered candidate stream. The generated inputs
+include a 1,000-character query. The [lore term model](tools/lean/LoreWriter.md#query-term-limit)
+covers the 32-term bound and the old overflow.
+
 The lore backfill test exercises all eight survivor sets of three stored
 windows on that disposable PostgreSQL instance. It checks row identity,
 content, and tuple markers per chapter before and after replay. See
