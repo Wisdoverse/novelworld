@@ -2528,30 +2528,103 @@ mod ownership_tests {
 
     #[tokio::test]
     async fn import_unavailable_errors_keep_safe_codes_and_retry_headers() {
-        for (error, code, message, retry_after) in [
+        let coded =
+            |code, message| serde_json::json!({"error": {"code": code, "message": message}});
+        let internal = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": "Internal server error"}),
+            None,
+        );
+        for (make_error, upload, retry_recognizes) in [
             (
-                ImportCapacityUnavailable.into(),
-                "import_capacity_busy",
-                "Novel import capacity is busy; retry the request",
-                "1",
+                (|| ImportAcceptanceUnavailable.into()) as fn() -> anyhow::Error,
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    coded(
+                        "upload_capacity_busy",
+                        "Upload acceptance is busy; retry later",
+                    ),
+                    None,
+                ),
+                false,
             ),
             (
-                SourceFileStorageUnavailable(anyhow::anyhow!("private storage detail")).into(),
-                "source_storage_unavailable",
-                "Source file storage is unavailable; retry the upload",
-                "5",
+                || ImportCapacityUnavailable.into(),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    coded(
+                        "import_capacity_busy",
+                        "Novel import capacity is busy; retry the request",
+                    ),
+                    Some("1"),
+                ),
+                true,
+            ),
+            (
+                || SourceFileStorageUnavailable(anyhow::anyhow!("private storage detail")).into(),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    coded(
+                        "source_storage_unavailable",
+                        "Source file storage is unavailable; retry the upload",
+                    ),
+                    Some("5"),
+                ),
+                false,
+            ),
+            (
+                || ImportBudgetExceeded.into(),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    serde_json::json!({"error": "Novel exceeds the supported processing budget"}),
+                    None,
+                ),
+                true,
+            ),
+            (
+                || anyhow::anyhow!("private unknown failure"),
+                internal.clone(),
+                false,
             ),
         ] {
-            let response = import_error_response(error);
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response.headers()["Retry-After"], retry_after);
-            let body = axum::body::to_bytes(response.into_body(), 1_024)
-                .await
-                .unwrap();
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-                serde_json::json!({"error": {"code": code, "message": message}})
-            );
+            for nested in [false, true] {
+                for retry in [false, true] {
+                    let mut error = make_error();
+                    if nested {
+                        error = error
+                            .context("private inner context")
+                            .context("private outer context");
+                    }
+                    let case = format!("{error:?}, retry={retry}, nested={nested}");
+                    let (status, json, retry_after) = if retry && !retry_recognizes {
+                        &internal
+                    } else {
+                        &upload
+                    };
+                    let response = if retry {
+                        retry_error_response(error, Uuid::nil())
+                    } else {
+                        import_error_response(error)
+                    };
+                    assert_eq!(response.status(), *status, "{case}");
+                    assert_eq!(
+                        response
+                            .headers()
+                            .get("Retry-After")
+                            .map(|value| value.to_str().unwrap()),
+                        *retry_after,
+                        "{case}"
+                    );
+                    let body = axum::body::to_bytes(response.into_body(), 1_024)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                        *json,
+                        "{case}"
+                    );
+                }
+            }
         }
     }
 
