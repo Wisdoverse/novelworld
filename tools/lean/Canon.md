@@ -88,6 +88,46 @@ use their code-point ranges independently of the letter classification.
 The witnesses exercise equality on both thresholds. The model covers the
 arithmetic on classified inputs and assumes counts fit Rust's integer range.
 
+The model proves permutation invariance and disjoint Han and Kana ranges.
+The following four prefixes distinguish all six possible local classes.
+The columns record whether the model skips translation after appending
+one scalar. The test for injectivity ranges over all three Boolean fields
+and excludes only simultaneous Han and Kana.
+
+| Alphabetic | Han | Kana | Empty | A | 中中 | 14 Han, 7 ASCII letters |
+| --- | --- | --- | --- | --- | --- | --- |
+| No | No | No | No | No | Yes | Yes |
+| No | No | Yes | No | No | No | Yes |
+| No | Yes | No | No | Yes | Yes | Yes |
+| Yes | No | No | No | No | Yes | No |
+| Yes | No | Yes | No | No | No | No |
+| Yes | Yes | No | Yes | No | Yes | Yes |
+
+At the last prefix, 14 Han among 21 letters exactly meets the Han
+threshold. One extra alphabetic scalar can break that threshold.
+One Kana still satisfies the Kana threshold at 21 letters, but the
+two-Han prefix does not admit a Kana. The empty and ASCII prefixes
+distinguish the two Han classes. The Lean proof uses unbounded counts.
+The runtime's bounded strings keep counts and their products in range.
+
+At source pin `974fe5914a2478a370a7d912cf42926cbf60941c`, replaying the
+[Novel classifier](https://github.com/Wisdoverse/novelworld/blob/974fe5914a2478a370a7d912cf42926cbf60941c/services/novel-service/src/application/handlers/mod.rs#L893-L909)
+and [reader classifier](https://github.com/Wisdoverse/novelworld/blob/974fe5914a2478a370a7d912cf42926cbf60941c/frontend/src/features/chapter-translation/model/useChapterTranslation.ts#L19-L37)
+over every Unicode scalar gave identical four-probe tables. Rust 1.95.0
+reported Unicode 17.0.0, and Node 24.24.0 reported Unicode 17.0.
+Excluding surrogates, each table has 1,112,064 bytes and SHA-256
+`e788710efb0d51d83056477405c2138c49ef174667ad79c85689c9eb6abf25a7`.
+Bits 3 through 0 of each byte store the four probe results in order.
+Bits 7 through 4 are zero. The Rust handler selector below separately
+checks 2,709 count triples, exact source and ready bytes, and repeat
+behavior with local doubles.
+
+For a proof control, remove the empty prefix in a scratch copy.
+Alphabetic Han and the class counted by none of the three flags then
+collide. Relaxing the Kana inequality also fails the boundary witness.
+Issue [#945](https://github.com/Wisdoverse/novelworld/issues/945) records
+the runnable scalar comparison and observed toolchain versions.
+
 ## Executable source checks
 
 ```bash

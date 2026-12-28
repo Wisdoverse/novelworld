@@ -1216,9 +1216,32 @@ mod translation_tests {
 
     #[tokio::test]
     async fn translation_counts_alphabetic_roman_numerals_at_the_han_boundary() {
-        for (source, expected, calls) in [("中Ⅰ", "译：中Ⅰ", 1), ("中中Ⅰ", "中中Ⅰ", 0)]
-        {
-            let chapter_repo = Arc::new(FixedChapterRepository::new(source.to_owned()));
+        let triples = (1usize..=42).flat_map(|letters| {
+            (0..=2.min(letters))
+                .flat_map(move |kana| (0..=letters - kana).map(move |han| (letters, kana, han)))
+        });
+        let mut count = 0;
+        let generated = triples.map(|(letters, kana, han)| {
+            count += 1;
+            let source = "中".repeat(han) + &"あ".repeat(kana) + &"Ⅰ".repeat(letters - han - kana);
+            let skip = han > 0 && han >= (2 * letters).div_ceil(3) && kana <= (letters - 1) / 20;
+            let expected = if skip {
+                source.clone()
+            } else {
+                format!("译：{source}")
+            };
+            (source, expected, usize::from(!skip))
+        });
+        let controls = [
+            ("中Ⅰ", "译：中Ⅰ", 1),
+            ("中中Ⅰ", "中中Ⅰ", 0),
+            ("中中Ⅰ2026。！", "中中Ⅰ2026。！", 0),
+            ("𠀀𠀁Ⅰ", "𠀀𠀁Ⅰ", 0),
+            ("123。", "译：123。", 1),
+        ]
+        .map(|(source, expected, calls)| (source.to_owned(), expected.to_owned(), calls));
+        for (source, expected, calls) in generated.chain(controls) {
+            let chapter_repo = Arc::new(FixedChapterRepository::new(source.clone()));
             let translation_repo = Arc::new(MemoryTranslationRepository::default());
             let translator = Arc::new(EchoTranslator {
                 calls: AtomicUsize::new(0),
@@ -1231,14 +1254,16 @@ mod translation_tests {
                 permits: Arc::new(Semaphore::new(1)),
             };
 
-            assert_eq!(
-                handler
-                    .translate(Uuid::nil(), Uuid::nil(), 1, source)
-                    .await
-                    .unwrap(),
-                expected,
-                "{source}"
-            );
+            for _ in 0..2 {
+                assert_eq!(
+                    handler
+                        .translate(Uuid::nil(), Uuid::nil(), 1, &source)
+                        .await
+                        .unwrap(),
+                    expected,
+                    "{source}"
+                );
+            }
             assert_eq!(translator.calls.load(Ordering::Relaxed), calls, "{source}");
             let source_hash = Sha256::digest(source.as_bytes());
             let ready = translation_repo
@@ -1251,7 +1276,7 @@ mod translation_tests {
                 .unwrap();
             assert_eq!(
                 ready.as_deref(),
-                (calls == 1).then_some(expected),
+                (calls == 1).then_some(expected.as_str()),
                 "{source}"
             );
             assert_eq!(
@@ -1260,6 +1285,7 @@ mod translation_tests {
                 "{source}"
             );
         }
+        assert_eq!(count, 2_709);
     }
 
     #[tokio::test]
