@@ -80,7 +80,7 @@ billing, proxy retries or work continuing after cancellation. Control request
 cancellation and the separate five-second control timeout are represented by
 missing evidence.
 
-The [shared allowance and grant sequence matrix from #821](../../crates/llm-client/src/diagnostic_transport_tests.rs#L985-L1153)
+The [shared allowance and grant sequence matrix from #821](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/crates/llm-client/src/diagnostic_transport_tests.rs#L1008-L1151)
 exercises the physical count, fresh grants and settlement order. Run
 `cargo test --locked -p llm-client --lib diagnostic_transport_tests::chat_grant_sequence_across_retries_and_json_fallback -- --exact`.
 At the source sync revision, its cases are in
@@ -88,7 +88,7 @@ At the source sync revision, its cases are in
 `retry_and_json_fallback_require_fresh_reservations`. The control suite
 also checks the named acknowledgement failures. Run
 `cargo test --locked -p llm-client --lib diagnostic_transport_tests`.
-The [retry deadline test](../../crates/llm-client/src/tests.rs#L802) runs
+The [retry deadline test](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/crates/llm-client/src/tests.rs#L802-L913) runs
 the shared loop's timeout case. Run
 `cargo test --locked -p llm-client --lib tests::retry_delay_cannot_outlive_the_total_deadline -- --exact`.
 A schedule with three status retries, one complete empty JSON result and
@@ -105,7 +105,7 @@ usage before suppression. Malformed JSON or choices, rejected finish reasons
 and invalid usage are terminal parse failures. Usage on the stopping choice
 alone does not close the stream. `[DONE]` closes it, and upstream exhaustion
 before `[DONE]` is incomplete. See the [OpenAI-compatible parsers](../../crates/llm-client/src/providers/openai.rs#L494-L582)
-and their [SSE decoder](../../crates/llm-client/src/providers/sse.rs#L120-L207).
+and their [SSE decoder](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/crates/llm-client/src/providers/sse.rs#L24-L218).
 
 One usage-bearing terminal frame with valid usage, preceded by valid
 nonreporting frames and followed by `[DONE]`, yields exactly one report
@@ -119,14 +119,14 @@ response model changes, delta text and early consumer drops remain covered by
 runtime tests. The fold assumes successful framing and validation of fields
 outside its usage and terminal projection.
 
-The [all-byte-split SSE test](../../crates/llm-client/src/tests.rs#L1531) checks
-the framing assumption. The [integrated stream usage test from #827](../../crates/llm-client/src/tests.rs#L1608)
+The [all-byte-split SSE test](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/crates/llm-client/src/tests.rs#L1531-L1560) checks
+the framing assumption. The [integrated stream usage test from #827](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/crates/llm-client/src/tests.rs#L1644-L1742)
 checks both parser paths at every byte cut. Run
 `cargo test --locked -p llm-client --lib tests::sse_decoder` and
 `cargo test --locked -p llm-client --lib tests::cumulative_stream_usage_is_invariant_at_every_byte_split -- --exact`.
 At the source sync revision, the matching usage case is
 `stepfun_stream_reports_only_terminal_cumulative_usage`.
-The [invalid stream evidence and settlement tests](../../crates/llm-client/src/diagnostic_transport_tests.rs#L1175-L1281)
+The [invalid stream evidence and settlement tests](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/crates/llm-client/src/diagnostic_transport_tests.rs#L1175-L1279)
 cover duplicate usage, parse errors, completion and consumer drop. Run
 `cargo test --locked -p llm-client --lib diagnostic_transport_tests::stream_requires_settlement_before_finished_and_never_refunds_a_drop -- --exact`.
 
