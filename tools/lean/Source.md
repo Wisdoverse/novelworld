@@ -108,3 +108,8 @@ credit. The Lean witnesses use the same empty, partial, absent, and unaligned
 cases.
 [Validator and existing Rust cases](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/tools/h1-eval/src/main.rs#L2915-L3087).
 [Character cardinality test](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/tools/h1-eval/src/main.rs#L4325-L4381).
+
+## Document text normalization
+
+[Document text normalization](./TextNormalization.md) describes the
+newline, NUL, and blank-line laws and the document adapter tests.
