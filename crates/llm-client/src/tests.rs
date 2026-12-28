@@ -1560,6 +1560,42 @@ fn sse_decoder_is_invariant_at_every_byte_split() {
 }
 
 #[test]
+fn sse_decoder_keeps_frame_limits_and_terminal_error_boundary() {
+    futures::executor::block_on(async {
+        let payload_limit = sse::MAX_FRAME_BYTES - b"data:\r\r".len();
+        for extra in [0, 1] {
+            let transcript = format!(
+                "data:first\r\rdata:{}\r\rdata:[DONE]\r\r",
+                "x".repeat(payload_limit + extra),
+            );
+            let items = decode(vec![transcript.into_bytes()], test_parser).await;
+            if extra == 0 {
+                assert!(matches!(
+                    items.as_slice(),
+                    [Ok(ChatStreamEvent::Delta(first)), Ok(ChatStreamEvent::Delta(payload)),
+                        Ok(ChatStreamEvent::Finished)]
+                        if first == "first" && payload.len() == payload_limit
+                ));
+            } else {
+                assert!(matches!(items.as_slice(), [Err(error)]
+                    if error.to_string() == format!("SSE frame exceeds {} bytes", sse::MAX_FRAME_BYTES)));
+            }
+        }
+
+        let terminal = b"data:[DONE]\n\n";
+        let malformed = b"\xff\n";
+        let separate = decode(vec![terminal.to_vec(), malformed.to_vec()], test_parser).await;
+        assert!(matches!(
+            separate.as_slice(),
+            [Ok(ChatStreamEvent::Finished)]
+        ));
+        let combined = decode(vec![[terminal.as_slice(), malformed].concat()], test_parser).await;
+        assert!(matches!(combined.as_slice(), [Err(error)]
+            if error.to_string() == "invalid UTF-8 in SSE stream"));
+    });
+}
+
+#[test]
 fn sse_decoder_fails_closed_on_invalid_utf8_oversize_and_missing_terminal() {
     futures::executor::block_on(async {
         let invalid_utf8 =

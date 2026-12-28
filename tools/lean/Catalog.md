@@ -1,0 +1,130 @@
+# Chapter evidence reuse and private matching
+
+The #892 decision models extend #708. They use the Lean 4.37.1 standard
+library with the #872 runner. From the repository root, run:
+
+```sh
+for proof in tools/lean/Catalog*.lean; do
+  lean -j1 -DwarningAsError=true "$proof" || exit
+done
+```
+
+The source baseline is
+[`87f923c632fc6edcf8d01f99ff52762e820b03cc`](https://github.com/Wisdoverse/novelworld/tree/87f923c632fc6edcf8d01f99ff52762e820b03cc).
+Compare the linked source and regression tests with this revision when
+changing a modeled decision. Update the proof and its regression witness
+together. Revert the models and this guide together.
+
+## Canon chunk recovery
+
+[Novel checks the exact checkpoint key and source](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/infrastructure/persistence/canon_story_model_pg_repo.rs#L96-L122).
+[Extraction uses one parse and character validation path for both inputs](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/application/handlers/mod.rs#L2806-L2940).
+`CatalogCheckpoint` models a single chunk after admission and a successful
+lookup. A candidate represents parsed evidence after repair. The parser's
+other shape and evidence checks are summarized in `shapeValid`. Canonical
+character keys must be distinct. Event reference tokens stand for resolved
+owners, with unknown or ambiguous references omitted and repeats removed.
+The same input and character set yield the same validation for both paths. A current, accepted
+checkpoint bypasses generation. Invalid evidence can be replaced only after
+a fresh accepted response. Save represents reaching the save request.
+Serialization, fenced persistence and errors from the repository have
+separate runtime checks.
+
+A rejected response spends one of three application calls. The fourth reply
+remains unread after three rejections. A transport error terminates even
+when fuel and responses remain. The model tracks application calls. Physical
+transport retry and import-wide dispatch accounting occur in other layers.
+
+```sh
+cargo test --locked -p novel-service --lib canon_chunk_
+cargo test --locked -p integration-tests --test repository_contracts canon_current_checkpoint_recovery_replaces_invalid_evidence_and_resumes
+cargo test --locked -p integration-tests --test repository_contracts canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints
+```
+
+The unit prefix selects
+`canon_chunk_accepts_verbatim_response_within_three_dispatches`,
+`canon_chunk_stops_after_three_rejections` and
+`canon_chunk_stops_on_provider_failure`.
+
+## Character keys and prompt positions
+
+[The merge index and scan](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/domain/services/character_extractor.rs#L628-L753)
+use keys formed by splitting on Rust Unicode whitespace, joining with one
+ASCII space and lowercasing.
+[Canon uses these keys for character references](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/domain/services/canon_story_extractor.rs#L761-L805)
+and [prompt alias deduplication](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/domain/services/canon_story_extractor.rs#L309-L334).
+`CatalogAliases` uses equality-preserving codes for keys. For example,
+`"Fresh  Key"` and `" fresh key "` have the same key. Canonical mappings
+win before aliases. Repeating an alias for one owner preserves uniqueness.
+Conflicting owners make that alias ambiguous under all subsequent additions
+to the same index. Relationship resolution on a truncated cast can rebuild
+the candidate set, which can remove an owner. Prompt deduplication applies
+within each character row, seeded with that character's canonical key.
+Equivalent names can still supply different lexical source spellings.
+[Profile merging](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/domain/services/character_extractor.rs#L832-L872)
+fills empty optional fields and preserves populated fields. Role ranking and
+first appearance have their own rules. The indexed lookup proof is tracked
+separately by #873.
+
+```sh
+cargo test --locked -p novel-service --lib repeated_alias_identities_fit_the_canon_prompt
+cargo test --locked -p novel-service --lib large_cast_keeps_profile_evidence_and_resolves_only_retained_relationships
+cargo test --locked -p novel-service --lib normalized_relationship_endpoints_prefer_canonical_names_and_unique_aliases
+```
+
+## Book clues
+
+[BookClues](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/domain/services/series_matching.rs#L9-L77)
+considers locations and factions. `nameAllowed` bundles the raw name size
+and control checks and the trimmed nonempty check. Both projections need a
+literal, case-sensitive occurrence of the raw name inside a persisted
+citation excerpt. The chapter-one list requires every citation to be from
+chapter one. Codes preserve ordering and equality of the trimmed stored
+names. The model sorts unique accepted keys and takes the lowest six. This
+is the result specification for the source's incremental greatest-key
+eviction. Private matching keeps all accepted names through 256 and returns
+no private list on overflow.
+
+[The repository chooses one latest row per book](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/infrastructure/persistence/canon_story_model_pg_repo.rs#L231-L254)
+before [decoding it](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/infrastructure/persistence/canon_story_model_pg_repo.rs#L530-L543).
+The model assumes observations for one book with distinct versions. A
+missing row produces default clues. An existing model with no eligible
+names produces an empty private list. A malformed winning row errors even
+when an older valid row exists. The examples distinguish these outcomes and
+use a seventh unique key arriving late enough to displace an earlier one.
+
+```sh
+cargo test --locked -p novel-service --lib whole_book_names_stay_private_and_require_the_name_in_a_source_excerpt
+```
+
+## Lore backfill
+
+[Migration 0007](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/infra/postgres/migrations/0007_chapter_lore_search.sql#L23-L39)
+gates on absence of any chunk. `CatalogLore` models a chapter's source as
+a list of PostgreSQL characters and assumes the source and rows are fixed
+between replays except for the modeled inserts. Starts are one-based, with
+stride 1,050 and a maximum length of 1,200 characters. Adjacent full
+windows overlap by 150. The last slice ends within the source, and empty
+or space-only slices are discarded by the default `btrim`. Any existing
+chunk preserves all rows, including stale or partial sets. Structural
+idempotence concerns index and content for a single chapter. PostgreSQL
+constraints, locks, row identities and concurrent writers require the real
+migration test.
+
+```sh
+cargo test --locked -p integration-tests --test legacy_migration lore_migration_backfills_only_chapters_without_chunks
+```
+
+## Proof controls
+
+| Fault in a disposable model copy | Check that rejects it |
+| --- | --- |
+| Allow a fourth validation call | The rejected checkpoint with three failed replies and a good unread fourth reply |
+| Allow a new alias claim to clear ambiguity | `conflict_survives_insertions` |
+| Accept a later-chapter or unattested name in chapter one | The mixed-evidence example |
+| Fall back to an older row when the latest is malformed | The three row-outcome example |
+| Replace chapters that have any existing chunk | `any_row_blocks_repair` |
+
+These proofs cover the stated local decision models. They do not establish
+live provider behavior, SQL execution, privacy of an entire request path,
+or deployment behavior.

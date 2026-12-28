@@ -1,0 +1,267 @@
+import Init
+
+namespace WorldTurn
+
+structure Request where
+  fingerprint : Nat
+  turn : Nat
+  source : Nat
+  deriving DecidableEq, Repr
+
+structure Claim where
+  key : Nat
+  request : Request
+  attempt : Nat
+  deriving DecidableEq, Repr
+
+structure Entry where
+  claim : Claim
+  witnessed : Bool
+  deriving DecidableEq, Repr
+
+inductive Slot where
+  | idle
+  | live (claim : Claim)
+  | expired (claim : Claim)
+  | projection (entry : Entry) (acknowledged : Bool)
+  deriving DecidableEq, Repr
+
+structure KeyRecord where
+  request : Request
+  attempt : Nat
+  superseded : Bool := false
+
+structure State where
+  source : Nat := 1
+  clock : Nat := 0
+  journal : List Entry := []
+  grants : Nat := 0
+  slot : Slot := .idle
+  keys : Nat → Option KeyRecord := fun _ => none
+  facts : List Nat := []
+
+def initial : State := {}
+
+def entryFor (s : State) (key : Nat) : Option Entry :=
+  s.journal.find? (fun entry => entry.claim.key == key)
+
+def setKey (keys : Nat → Option KeyRecord) (key : Nat) (record : KeyRecord) :
+    Nat → Option KeyRecord :=
+  fun other => if other = key then some record else keys other
+
+def grant (s : State) (key : Nat) (request : Request) : State :=
+  let attempt := ((s.keys key).map KeyRecord.attempt).getD 0 + 1
+  let keys := match s.slot with
+    | .expired old =>
+        if old.key = key then s.keys
+        else setKey s.keys old.key ⟨old.request, old.attempt, true⟩
+    | _ => s.keys
+  { s with slot := .live ⟨key, request, attempt⟩, grants := s.grants + 1,
+           keys := setKey keys key ⟨request, attempt, false⟩ }
+
+inductive BeginResult where
+  | conflict | stale | busy | granted
+  | replay (entry : Entry)
+  deriving DecidableEq, Repr
+
+def beginTurn (s : State) (key : Nat) (request : Request) : State × BeginResult :=
+  match entryFor s key with
+  | some entry => if request = entry.claim.request then (s, .replay entry) else (s, .conflict)
+  | none =>
+      if ((s.keys key).map (fun row => row.request != request || row.superseded)).getD false then
+        (s, .conflict)
+      else if request.turn ≠ s.clock ∨ request.source ≠ s.source then (s, .stale)
+      else match s.slot with
+        | .live _ | .projection _ _ => (s, .busy)
+        | .idle | .expired _ => (grant s key request, .granted)
+
+inductive Action where
+  | begin (key : Nat) (request : Request)
+  | expire
+  | renew (key token : Nat)
+  | fail (key token : Nat)
+  | complete (key token : Nat) (witnessed : Bool)
+  | writeFact (key : Nat) (visible : Bool)
+  | acknowledgeFact (key : Nat)
+  | finishSaved (key : Nat)
+  | finishSkipped (key : Nat) (visible : Bool)
+  | admitSource (next : Nat)
+  deriving Repr
+
+def step (s : State) : Action → State
+  | .begin key request => (beginTurn s key request).1
+  | .expire => match s.slot with
+      | .live c => { s with slot := .expired c }
+      | _ => s
+  | .renew key token => match s.slot with
+      | .expired c =>
+          if key = c.key ∧ token = c.attempt then { s with slot := .live c } else s
+      | _ => s
+  | .fail key token => match s.slot with
+      | .live c | .expired c =>
+          if key = c.key ∧ token = c.attempt then { s with slot := .idle } else s
+      | _ => s
+  | .complete key token witnessed => match s.slot with
+      | .live c =>
+          if key = c.key ∧ token = c.attempt ∧ c.request.turn = s.clock ∧
+              c.request.source = s.source then
+            let entry : Entry := ⟨c, witnessed⟩
+            { s with clock := s.clock + 1, journal := entry :: s.journal,
+                     slot := .projection entry false }
+          else s
+      | _ => s
+  | .writeFact key visible => match s.slot with
+      | .projection entry _ =>
+          if key = entry.claim.key ∧ entry.witnessed = true ∧ visible = true ∧ key ∉ s.facts then
+            { s with facts := key :: s.facts }
+          else s
+      | _ => s
+  | .acknowledgeFact key => match s.slot with
+      | .projection entry _ =>
+          if key = entry.claim.key ∧ key ∈ s.facts then
+            { s with slot := .projection entry true }
+          else s
+      | _ => s
+  | .finishSaved key => match s.slot with
+      | .projection entry true => if key = entry.claim.key then { s with slot := .idle } else s
+      | _ => s
+  | .finishSkipped key visible => match s.slot with
+      | .projection entry _ =>
+          if key = entry.claim.key ∧ (entry.witnessed = false ∨ visible = false) then
+            { s with slot := .idle }
+          else s
+      | _ => s
+  | .admitSource next =>
+      if s.slot = .idle ∧ next = s.source + 1 then { s with source := next } else s
+
+def run (s : State) (actions : List Action) : State :=
+  actions.foldl step s
+
+def consistent (s : State) : Prop :=
+  s.clock = s.journal.length ∧ s.facts.Nodup
+
+theorem begin_preserves (h : consistent s) : consistent (beginTurn s key req).1 := by
+  unfold beginTurn
+  split
+  · split <;> exact h
+  · split
+    · exact h
+    · split
+      · exact h
+      · split <;> simpa [consistent, grant] using h
+
+theorem step_consistent (h : consistent s) :
+    consistent (step s action) := by
+  cases action with
+  | begin => exact begin_preserves h
+  | expire => cases slotEq : s.slot <;> simpa [step, slotEq, consistent] using h
+  | renew | fail | acknowledgeFact | finishSaved | finishSkipped | admitSource =>
+      simp only [step]
+      repeat' first | split
+      all_goals simpa [consistent] using h
+  | complete =>
+      simp only [step]
+      split
+      · split
+        · simpa [consistent, Nat.succ_eq_add_one] using h
+        · exact h
+      · exact h
+  | writeFact =>
+      simp only [step]
+      split
+      · split
+        · rename_i guard
+          exact ⟨h.1, List.nodup_cons.mpr ⟨guard.2.2.2, h.2⟩⟩
+        · exact h
+      · exact h
+
+theorem trace_consistent (actions : List Action) : consistent (run initial actions) := by
+  have preserve (s : State) (h : consistent s) : consistent (run s actions) := by
+    induction actions generalizing s with
+    | nil => exact h
+    | cons action rest ih => exact ih _ (step_consistent (action := action) h)
+  exact preserve initial (by simp [consistent, initial])
+
+theorem outstanding_blocks_source (occupied : s.slot ≠ .idle) :
+    step s (.admitSource next) = s := by
+  simp [step, occupied]
+
+theorem stale_completion_cannot_write (live : s.slot = .live claim)
+    (stale : key ≠ claim.key ∨ token ≠ claim.attempt) :
+    step s (.complete key token witnessed) = s := by
+  rcases stale with stale | stale <;> simp [step, live, stale]
+
+theorem expired_completion_cannot_write (expired : s.slot = .expired claim) :
+    step s (.complete key token witnessed) = s := by
+  simp [step, expired]
+
+theorem exact_replay_cannot_write (stored : entryFor s key = some entry)
+    (exactRequest : request = entry.claim.request) :
+    beginTurn s key request = (s, .replay entry) := by
+  simp [beginTurn, stored, exactRequest]
+
+theorem fact_retry_cannot_duplicate (pending : s.slot = .projection entry acknowledged)
+    (existsFact : key ∈ s.facts) : step s (.writeFact key visible) = s := by
+  simp [step, pending, existsFact]
+
+theorem finishSaved_requires_ack (pending : s.slot = .projection entry false) :
+    step s (.finishSaved key) = s := by
+  simp [step, pending]
+
+theorem absent_fact_cannot_acknowledge_or_save
+    (pending : s.slot = .projection entry false) (absent : key ∉ s.facts) :
+    run s [.acknowledgeFact key, .finishSaved key] = s := by
+  simp [run, step, pending, absent]
+
+theorem pending_projection_recovers_after_lost_ack
+    (pending : s.slot = .projection entry false) (committed : entry.claim.key ∈ s.facts) :
+    run s [.writeFact entry.claim.key true, .acknowledgeFact entry.claim.key,
+      .finishSaved entry.claim.key] = { s with slot := .idle } := by
+  simp [run, step, pending, committed]
+
+def firstRequest : Request := ⟨8, 0, 1⟩
+
+def completed : State := run initial
+  [.begin 5 firstRequest, .expire, .begin 5 firstRequest,
+   .complete 5 1 true, .complete 5 2 true]
+
+example : (completed.clock, completed.journal.length, completed.grants) = (1, 1, 2) := by decide
+
+example : (run completed [.admitSource 2]).source = 1 := by decide
+
+example : (run completed [.acknowledgeFact 5, .finishSaved 5, .admitSource 2]).source = 1 := by decide
+
+def afterFactRecovery : State := run completed
+  [.writeFact 5 true, .writeFact 5 true, .acknowledgeFact 5, .finishSaved 5, .admitSource 2]
+
+example : (afterFactRecovery.source, afterFactRecovery.facts, afterFactRecovery.grants) = (2, [5], 2) := by decide
+
+example : (beginTurn afterFactRecovery 5 firstRequest).2 =
+    .replay ⟨⟨5, firstRequest, 2⟩, true⟩ := by decide
+
+example : (run completed [.writeFact 5 true, .finishSkipped 5 false]).facts = [5] := by decide
+
+def rotateOne : List α → List α
+  | [] => []
+  | first :: rest => rest ++ [first]
+
+def rotate (n : Nat) (queue : List α) : List α :=
+  match n with
+  | 0 => queue
+  | n + 1 => rotate n (rotateOne queue)
+
+theorem rotate_selected_prefix (beforeItems rest : List α) :
+    rotate beforeItems.length (beforeItems ++ rest) = rest ++ beforeItems := by
+  induction beforeItems generalizing rest with
+  | nil => simp [rotate]
+  | cons first tail ih =>
+      simpa [rotate, rotateOne, List.append_assoc] using ih (rest ++ [first])
+
+theorem scanner_reaches (beforeItems suffix : List α) (target : α) :
+    (rotate beforeItems.length (beforeItems ++ target :: suffix)).head? = some target := by
+  rw [rotate_selected_prefix]
+  rfl
+
+example : (rotate 2 [3, 5, 7]).head? = some 7 := by decide
+
+end WorldTurn

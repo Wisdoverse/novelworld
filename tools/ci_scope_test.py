@@ -13,7 +13,7 @@ try:
     import ci_scope as scope
 except ModuleNotFoundError:
     import tools.ci_scope as scope
-ALL = set(scope.SCOPES)
+ALL = {"backend", "frontend", "desktop", "integration", "runtime", "launchers", "lean"}
 JOBS = (
     "changes", "unix-launcher", "windows-launcher", "desktop-contract",
     "backend", "frontend", "frontend-a11y-browser", "integration", "runtime",
@@ -45,6 +45,11 @@ def test_scopes():
         (["frontend/src/app.tsx"], {"frontend", "desktop", "runtime"}),
         (["infra/postgres/migrations/0001.sql"], {"backend", "integration", "desktop", "runtime"}),
         (["tools/model-check/WorldTurn.tla", "tools/model-check/check.py"], {"backend"}),
+        (["tools/lean/Import.lean"], {"lean"}),
+        ([".agents/skills/novelworld-invariants/SKILL.md"], {"lean"}),
+        ([".agents/skills/neighbor/SKILL.md"], ALL),
+        (["tools/lean/Import.lean", "services/a.rs", "frontend/src/app.tsx"],
+         {"lean", "backend", "integration", "runtime", "frontend", "desktop"}),
         (["start.ps1"], {"launchers"}),
         (["unknown/new-file.txt"], ALL),
         ([".github/workflows/ci.yml"], ALL),
@@ -87,24 +92,30 @@ def test_pr_push_rename_and_history():
     with repo() as (root, git), chdir(root):
         (root / "services").mkdir()
         (root / "services" / "legacy.rs").write_text("legacy\n")
+        (root / "tools" / "lean").mkdir(parents=True)
+        (root / "tools" / "lean" / "Old.lean").write_text("proof\n")
         (root / "infra" / "postgres").mkdir(parents=True)
         (root / "infra" / "postgres" / "old.sql").write_text("old\n")
         before = commit(git, "base")
         (root / "frontend" / "src").mkdir(parents=True)
         (root / "services" / "legacy.rs").rename(root / "frontend" / "src" / "moved.ts")
+        (root / "tools" / "lean" / "Old.lean").rename(root / "frontend" / "src" / "moved-proof.ts")
         (root / "infra" / "postgres" / "old.sql").unlink()
         after = commit(git, "rename and delete")
-        paths = scope.changed_paths(
-            {"before": before, "after": after, "ref": "refs/heads/main"}, "push"
-        )
-        assert set(paths or []) == {
-            "services/legacy.rs", "frontend/src/moved.ts", "infra/postgres/old.sql"
+        event = {"before": before, "after": after, "ref": "refs/heads/main"}
+        assert set(scope.changed_paths(event, "push") or []) == {
+            "services/legacy.rs", "frontend/src/moved.ts", "infra/postgres/old.sql",
+            "tools/lean/Old.lean", "frontend/src/moved-proof.ts",
         }
+        assert output_for(event, "push") == outputs(
+            {"lean", "backend", "frontend", "desktop", "integration", "runtime"}
+        )
     with repo() as (root, git), chdir(root):
         (root / "README.md").write_text("initial\n")
         after = commit(git, "initial")
         missing = {"pull_request": {"base": {"sha": "f" * 40}, "head": {"sha": after}}}
         assert scope.changed_paths(missing, "pull_request") is None
+        assert output_for(missing, "pull_request") == outputs(ALL)
         assert scope.changed_paths(
             {"before": "0" * 40, "after": after, "ref": "refs/heads/main"}, "push"
         ) is None
@@ -114,7 +125,7 @@ def test_pr_push_rename_and_history():
     ):
         assert scope.changed_paths(event, event_name) is None
 
-def output_for(event, event_name, paths, full):
+def output_for(event, event_name, full="false"):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         event_path, output_path = root / "event.json", root / "output"
@@ -123,9 +134,7 @@ def output_for(event, event_name, paths, full):
             "GITHUB_EVENT_PATH": str(event_path), "GITHUB_EVENT_NAME": event_name,
             "GITHUB_OUTPUT": str(output_path), "CI_FULL": full,
         }
-        with patch.dict(os.environ, env, clear=False), patch.object(
-            scope, "changed_paths", return_value=paths
-        ):
+        with patch.dict(os.environ, env, clear=False):
             with redirect_stdout(io.StringIO()):
                 scope.main()
         return dict(line.split("=", 1) for line in output_path.read_text().splitlines())
@@ -140,13 +149,48 @@ def gate(results):
     return subprocess.run([sys.executable, "-c", gate_script()], env=env,
                           capture_output=True, text=True)
 
+def outputs(selected):
+    return {name: str(name in selected).lower() for name in ALL}
+
+def test_lean_policy_outputs():
+    with repo() as (root, git), chdir(root):
+        (root / "README.md").write_text("base\n")
+        base = commit(git, "base")
+        (root / "README.md").write_text("docs\n")
+        docs = commit(git, "docs")
+        push = {"before": base, "after": docs, "ref": "refs/heads/main"}
+        pr = {"pull_request": {"base": {"sha": base}, "head": {"sha": docs}}}
+        assert output_for(pr, "pull_request") == outputs(set())
+        assert output_for(push, "push", "true") == outputs(ALL)
+        assert output_for(pr, "pull_request", "true") == outputs(ALL)
+
+        (root / "tools" / "lean").mkdir(parents=True)
+        proof = root / "tools" / "lean" / "Import.lean"
+        proof.write_text("proof\n")
+        lean = commit(git, "proof")
+        pr = {"pull_request": {"base": {"sha": docs}, "head": {"sha": lean}}}
+        assert output_for(pr, "pull_request") == outputs({"lean"})
+
+        proof.write_text("updated proof\n")
+        for path in ("services/a.rs", "frontend/src/app.tsx"):
+            (root / path).parent.mkdir(parents=True)
+            (root / path).write_text("source\n")
+        mixed = commit(git, "mixed frontend, backend and proof")
+        push = {"before": lean, "after": mixed, "ref": "refs/heads/main"}
+        assert output_for(push, "push") == outputs(
+            {"lean", "backend", "integration", "runtime", "frontend", "desktop"}
+        )
+
+        neighbor = root / ".agents" / "skills" / "neighbor" / "SKILL.md"
+        neighbor.parent.mkdir(parents=True)
+        neighbor.write_text("unknown skill\n")
+        unknown = commit(git, "unknown skill")
+        push = {"before": mixed, "after": unknown, "ref": "refs/heads/main"}
+        assert output_for(push, "push") == outputs(ALL)
+
+    assert output_for({}, "workflow_dispatch") == outputs(ALL)
+
 def test_outputs_and_gate():
-    assert output_for({"pull_request": {}}, "pull_request", ["README.md"], "false") == {
-        name: "false" for name in scope.SCOPES
-    }
-    assert output_for({"pull_request": {}}, "pull_request", ["README.md"], "true") == {
-        name: "true" for name in scope.SCOPES
-    }
     for name in JOBS:
         for result in ("failure", "cancelled"):
             statuses = {job: {"result": "success"} for job in JOBS}
@@ -161,5 +205,6 @@ def test_outputs_and_gate():
 if __name__ == "__main__":
     test_scopes()
     test_pr_push_rename_and_history()
+    test_lean_policy_outputs()
     test_outputs_and_gate()
     print("ci_scope self-check: OK")
