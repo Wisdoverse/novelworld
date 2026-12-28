@@ -491,6 +491,22 @@ Eight replay and conflicting-key checks passed with zero additional dispatch.
 A rewind during held generation prevented commit.
 [Measurement issue](https://github.com/Wisdoverse/novelworld/issues/758).
 
+A separate local release comparison on migrated PostgreSQL used 12 pairs
+with fresh fixtures per arm. At 262,144 bytes, the saved-progress route
+scored 360 requests per arm. Pooled p95 fell from 8.393798 to 6.239384 ms
+(25.67%), below the 30% threshold. At 4,194,304 bytes, saved-progress p95 fell
+from 38.735667 to 5.646622 ms. The runtime change was rejected.
+[Local measurement #1020](https://github.com/Wisdoverse/novelworld/issues/1020).
+
+The local whole-turn run used four pairs with 200 scored requests per arm
+per pair. Candidate batch 11, slot 7 in the first pair made eight progress
+reads, invalidating the comparison. Each of three separate proxy runs on
+the unmodified baseline used one unheld control and one held schedule.
+The control made seven progress reads at return and after drain. The held
+schedule overlapped foreground work with projection recovery and made eight
+reads at return and nine after drain. Each schedule made one generation call
+and committed one turn.
+
 ## Single-node-v1 SLO and capacity contract
 
 This contract decides whether NovelWorld's current single-node production
