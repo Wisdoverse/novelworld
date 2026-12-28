@@ -273,6 +273,10 @@ Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
 
+The Canon stop tests also check unread replies, remaining budget, and unpublished state.
+Run `cargo test --locked -p novel-service --lib character_summary_` to check summary fallback.
+The summary tests check exact prompts, the last truncation, and remaining budget.
+
 Run the relationship validation matrix with
 `cargo test --locked -p novel-service relationship_validation_covers_complete_and_chunk_responses`.
 It checks endpoint resolution, descriptions, chapter citations, and a cross-chunk merge.
