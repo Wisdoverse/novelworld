@@ -14,6 +14,8 @@ The files use Lean's `Init` library. Compare the source links with the pin when
 a covered Rust function changes. Update a proof after checking the new
 decision and rerunning its positive and negative witnesses.
 
+[Chapter repair line numbering and split coverage](RepairLines.md) have a separate source pin.
+
 ## Ordered source spans
 
 `SourceSpan.lean` proves that choosing the earliest eligible hit at each
@@ -23,6 +25,9 @@ preserves the earliest hit when a previous hit still meets a raised bound.
 The endpoints of greedy suffixes cannot decrease as their starting bound
 increases. The strict forward scan chooses a minimum byte span and keeps the
 earliest tie. The sum of the literal byte lengths is a lower bound.
+
+The [event group proof](EventGroups.md) covers the earlier boundary that
+decides which global indexes may enter the same chunk-local composition.
 
 The model assumes sorted, complete hit offsets from the source search and
 positive literal byte lengths. The next valid first hit may overlap the

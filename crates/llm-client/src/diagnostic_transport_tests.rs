@@ -510,24 +510,41 @@ async fn control_provider_and_settlement_deadlines_are_typed_and_never_retry() {
 #[tokio::test]
 async fn positional_reserve_acknowledgements_never_dispatch() {
     let provider = reserve_test_provider().await;
-    for (object, fields) in [
-        ("", &["binding", "attempt_id", "ordinal", "reservation"][..]),
-        (
-            "/binding",
-            &["contract", "profile", "profile_sha256", "budget_id"][..],
-        ),
-        (
-            "/reservation",
-            &["attempts", "tokens", "cost_micro_cny"][..],
-        ),
-    ] {
+    for mask in 1..8 {
         let control = control_with_reserve_reply(move |mut grant| {
-            let target = grant.pointer_mut(object).unwrap();
-            *target = Value::Array(fields.iter().map(|field| target[*field].clone()).collect());
+            // Convert child objects before the root to keep all selected changes.
+            for (bit, object, fields) in [
+                (
+                    2,
+                    "/binding",
+                    &["contract", "profile", "profile_sha256", "budget_id"][..],
+                ),
+                (
+                    4,
+                    "/reservation",
+                    &["attempts", "tokens", "cost_micro_cny"][..],
+                ),
+                (
+                    1,
+                    "",
+                    &["binding", "attempt_id", "ordinal", "reservation"][..],
+                ),
+            ] {
+                if mask & bit != 0 {
+                    let target = grant.pointer_mut(object).unwrap();
+                    *target =
+                        Value::Array(fields.iter().map(|field| target[*field].clone()).collect());
+                }
+            }
             serde_json::to_vec(&grant).unwrap()
         })
         .await;
-        assert_unknown_reserve_ack(&control, &provider, &format!("positional grant{object}")).await;
+        assert_unknown_reserve_ack(
+            &control,
+            &provider,
+            &format!("positional grant mask {mask:03b}"),
+        )
+        .await;
     }
 }
 

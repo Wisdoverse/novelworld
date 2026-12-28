@@ -1246,9 +1246,65 @@ mod tests {
         assert!(plan.len() > 24);
         assert!(plan.first().unwrap().render().contains("Chapter 1:"));
         assert!(plan.last().unwrap().render().contains("Chapter 30:"));
-        assert!(plan
-            .iter()
-            .all(|chunk| chunk.render().len() <= SCAN_CHUNK_BYTES));
+        for chapters in std::iter::once(chapters).chain([7, 19, 97].map(|first| {
+            [0, 1, 12, 103]
+                .into_iter()
+                .enumerate()
+                .map(|(index, offset)| {
+                    let body = ["aé界🙂", "🙂", "界a", "é🙂界"][index];
+                    chapter(
+                        first + offset,
+                        &format!(
+                            "start-{index} {} end-{index}",
+                            body.repeat(9_000 + index * 613)
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })) {
+            let plan = build_scan_plan(&chapters);
+            assert_eq!(count_scan_chunks(&chapters), plan.len());
+            for chunk in &plan {
+                let rendered = chunk.render();
+                assert!(rendered.len() <= 24_000);
+                let mut rendered_parts = rendered.split("\n\n");
+                for part in &chunk.parts {
+                    let (label, body) = rendered_parts.next().unwrap().split_once('\n').unwrap();
+                    assert_eq!(label, format!("Chapter {}:", part.chapter_number));
+                    assert_eq!(body, part.content);
+                }
+                assert!(rendered_parts.next().is_none());
+            }
+            let mut parts = plan.iter().flat_map(|chunk| &chunk.parts).peekable();
+            for chapter in chapters {
+                let mut covered = 0;
+                while parts
+                    .peek()
+                    .is_some_and(|part| part.chapter_number == chapter.chapter_number)
+                {
+                    let part = parts.next().unwrap();
+                    let start = if covered == 0 {
+                        0
+                    } else {
+                        let window = covered - 256;
+                        (window..=covered)
+                            .find(|offset| chapter.content.is_char_boundary(*offset))
+                            .unwrap()
+                    };
+                    let end = start + part.content.len();
+                    assert!(end > covered);
+                    assert_eq!(chapter.content.get(start..end), Some(part.content.as_str()));
+                    covered = end;
+                }
+                assert_eq!(
+                    covered,
+                    chapter.content.len(),
+                    "chapter {}",
+                    chapter.chapter_number
+                );
+            }
+            assert!(parts.next().is_none());
+        }
     }
 
     #[test]
@@ -1307,15 +1363,20 @@ mod tests {
         use serde_json::json;
 
         for (first, later) in [
-            ("Élodie", "élodie"),
-            ("Élodie", "ÉLODIE"),
-            ("Mary  Jane", "Mary Jane"),
-            ("林　月", "林 月"),
-            ("Ada", "ada"),
+            ["Élodie", "élodie", "ÉLODIE"],
+            ["Ada", "ada", "ADA"],
+            ["Mary  Jane", "Mary Jane", "Mary　Jane"],
+            ["林　月", "林 月", "林  月"],
         ]
         .into_iter()
-        .flat_map(|(first, later)| [(first, later), (later, first)])
-        {
+        .flat_map(|spellings| {
+            spellings.into_iter().flat_map(move |first| {
+                spellings
+                    .into_iter()
+                    .filter(move |later| *later != first)
+                    .map(move |later| (first, later))
+            })
+        }) {
             let chunks = vec![
                 ChunkExtractionResult {
                     characters: vec![
@@ -1403,7 +1464,21 @@ mod tests {
                 [(first, Some(1)), ("Bob", Some(2))]
             );
             assert_eq!(merged.characters[0].role, "protagonist");
+            let literal_variant = !first.is_ascii() || !first.eq_ignore_ascii_case(later);
+            let aliases: &[&str] = if literal_variant {
+                &["The  Captain", later]
+            } else {
+                &["The  Captain"]
+            };
+            assert_eq!(merged.characters[0].aliases, aliases);
             assert_eq!(facts.events[0].characters, [first, "Bob"]);
+            assert_eq!(facts.relationships.len(), 1);
+            assert_eq!(facts.relationships[0].from_character, first);
+            assert_eq!(facts.relationships[0].to_character, "Bob");
+            assert_eq!(
+                facts.relationships[0].description,
+                "They returned together."
+            );
             let model = assemble_model(novel_id, 1, &[(chunk, facts)], &characters).unwrap();
             assert_eq!(
                 model.content.events[0].character_ids,
@@ -1422,7 +1497,21 @@ mod tests {
                 [(characters[0].id, characters[1].id)]
             );
 
-            if !first.is_ascii() || !first.eq_ignore_ascii_case(later) {
+            let relation = &model.content.relationships[0];
+            assert_eq!(relation.kind, "ally");
+            assert_eq!(relation.description, "They returned together.");
+            assert_eq!(relation.evidence.provenance[0].chapter_number, 2);
+            assert_eq!(relation.evidence.provenance[0].excerpt, chapters[1].content);
+
+            let known = HashSet::from([first, later]);
+            assert!(chapters[0].content.contains(first));
+            assert!(chapters[1].content.contains(later));
+            assert!(text_contains_name(&chapters[1].content, later, &known));
+            assert_eq!(
+                text_contains_name(&chapters[1].content, first, &known),
+                !literal_variant
+            );
+            if literal_variant {
                 // The later spelling is source evidence for import, but cannot
                 // prove the display name for a partial reader response.
                 let later_only = &chapters[1..];
@@ -1575,10 +1664,20 @@ mod tests {
 
     #[test]
     fn large_cast_keeps_profile_evidence_and_resolves_only_retained_relationships() {
-        let mut characters = (0..52)
+        for fillers in 46..=53 {
+            check_retained_cast(fillers, false);
+            check_retained_cast(fillers, true);
+        }
+    }
+
+    fn check_retained_cast(fillers: usize, split: bool) {
+        let mut characters = (0..fillers)
             .map(|number| character(&format!("Filler {number:02}"), &[], "supporting"))
             .collect::<Vec<_>>();
-        characters.extend([
+        if split {
+            characters.reverse();
+        }
+        let mut profiles = [
             ExtractedCharacter {
                 description: " Profile of Retained A ".into(),
                 ..character("Retained A", &["Shared", "Shared at cap"], "protagonist")
@@ -1591,7 +1690,12 @@ mod tests {
             character("fresh key", &["Late alias"], "supporting"),
             character("late  alias", &[], "supporting"),
             character("Shared", &[], "protagonist"),
-        ]);
+        ];
+        if split {
+            profiles[3].description = "Later conflicting description".into();
+            profiles[3].personality = "Later conflicting personality".into();
+        }
+        characters.extend(profiles);
         let relationships = [
             ("Shared at cap", "Retained B", "only remaining owner"),
             ("Discarded", "Retained B", "discarded canonical name"),
@@ -1612,11 +1716,22 @@ mod tests {
             strength: 50,
             first_appearance_chapter: Some(4),
         });
-        let chunk = ChunkExtractionResult {
+        let mut chunks = Vec::new();
+        if split {
+            let profiles = characters.split_off(fillers);
+            chunks.push(ChunkExtractionResult {
+                characters,
+                relationships: vec![],
+            });
+            characters = profiles;
+        }
+        chunks.push(ChunkExtractionResult {
             characters,
             relationships: relationships.into(),
-        };
-        validate_chunk_extraction(&chunk).unwrap();
+        });
+        for chunk in &chunks {
+            validate_chunk_extraction(chunk).unwrap();
+        }
         let result = merge_extractions(
             ExtractionResult {
                 characters: vec![],
@@ -1624,13 +1739,14 @@ mod tests {
                 genre: " Fantasy ".into(),
                 relationships: vec![],
             },
-            vec![chunk],
+            chunks,
         );
         validate_extraction(&result).unwrap();
         let expected_names = ["Retained A", "Retained B", "Shared"]
             .into_iter()
             .map(str::to_owned)
-            .chain((0..47).map(|number| format!("Filler {number:02}")))
+            .chain((0..fillers.min(47)).map(|number| format!("Filler {number:02}")))
+            .chain((fillers == 46).then(|| "Discarded".to_owned()))
             .collect::<Vec<_>>();
         assert_eq!(
             result
@@ -1642,6 +1758,10 @@ mod tests {
         );
         let first = &result.characters[0];
         assert_eq!(first.description, "Profile of Retained A");
+        assert_eq!(first.personality, "personality");
+        assert_eq!(first.background, "background");
+        assert_eq!(first.speaking_style, "speaking style");
+        assert_eq!(first.appearance, "appearance");
         assert_eq!(
             first.aliases,
             [
@@ -1657,18 +1777,41 @@ mod tests {
         let second = &result.characters[1];
         assert_eq!(second.role, "protagonist");
         assert_eq!(second.aliases, ["Shared", "RETAINED　B"]);
-        let endpoints = result
-            .relationships
-            .iter()
-            .map(|link| (link.from_character.as_str(), link.to_character.as_str()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            endpoints,
-            [
-                ("Retained A", "Retained B"),
-                ("Retained B", "Retained A"),
-                ("Shared", "Retained B")
+        let mut expected = if fillers == 46 {
+            vec![
+                ("Discarded", "Retained B", "discarded canonical name"),
+                ("Discarded", "Retained B", "discarded alias"),
             ]
+        } else {
+            vec![("Retained A", "Retained B", "only remaining owner")]
+        };
+        expected.push(("Retained B", "Retained A", "canonical precedence"));
+        if fillers == 46 {
+            expected.push(("Retained A", "Retained B", "only remaining owner"));
+        }
+        expected.push((
+            "Shared",
+            "Retained B",
+            "ambiguous alias created a new profile",
+        ));
+        assert_eq!(
+            result
+                .relationships
+                .iter()
+                .map(|link| (
+                    link.from_character.as_str(),
+                    link.to_character.as_str(),
+                    link.description.as_str(),
+                    link.relationship_type.as_str(),
+                    link.strength,
+                    link.first_appearance_chapter,
+                ))
+                .collect::<Vec<_>>(),
+            expected
+                .into_iter()
+                .map(|(from, to, statement)| (from, to, statement, "ally", 50, Some(4)))
+                .collect::<Vec<_>>(),
+            "fillers={fillers}, split={split}",
         );
     }
 
@@ -2040,6 +2183,33 @@ mod tests {
                 "{} must remain eligible when it appears in source",
                 character.name
             );
+        }
+        for mask in 0..256 {
+            let sources = [2, 9].map(|number| {
+                let offset = if number == 2 { 0 } else { 4 };
+                let names = characters
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| mask & (1 << (offset + index)) != 0)
+                    .map(|(_, item)| item.name.as_str())
+                    .collect::<Vec<_>>();
+                chapter(number, &names.join(". "))
+            });
+            for (index, item) in characters.iter().enumerate() {
+                let expected = if mask & (1 << index) != 0 {
+                    Some(2)
+                } else if mask & (1 << (index + 4)) != 0 {
+                    Some(9)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    find_first_appearance(item, &characters, &sources),
+                    expected,
+                    "{} in placement {mask:08b}",
+                    item.name
+                );
+            }
         }
     }
 

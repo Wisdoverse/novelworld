@@ -99,6 +99,18 @@ export function useWorldSourceProgression({ novelId, userId, progress, routeChap
       && routeChapter >= pending.synchronizedChapter) remember(null);
   }, [pending, routeChapter, progress?.current_chapter, progress?.reader_identity_type, scope]);
 
+  const hasNewerWorld = (view: OpenWorldView, userId: string) => {
+    const cachedState = queryClient.getQueryData<OpenWorldView['world_state']>(narrativeKeys.worldState(novelId));
+    const updatedAt = Date.parse(view.world_state.updated_at);
+    if (cachedState?.user_id === userId && cachedState.novel_id === novelId
+      && Date.parse(cachedState.updated_at) > updatedAt) return true;
+    const cachedWorld = queryClient.getQueryData<OpenWorldView>(narrativeKeys.openWorld(novelId));
+    return isOpenWorldInScope(cachedWorld, userId, novelId)
+      && (cachedWorld.session.turn_number > view.session.turn_number
+        || effectiveWorldContext(cachedWorld.session).unlocked_through_chapter > effectiveWorldContext(view.session).unlocked_through_chapter
+        || Date.parse(cachedWorld.world_state.updated_at) > updatedAt);
+  };
+
   const publishSynchronization = (operation: PendingWorldSource, view: OpenWorldView, freshProgress: ReadingProgress, admittedChapter: number) => {
     const source = effectiveWorldContext(view.session).unlocked_through_chapter;
     const chapter = Math.max(source, admittedChapter, freshProgress.current_chapter);
@@ -196,14 +208,7 @@ export function useWorldSourceProgression({ novelId, userId, progress, routeChap
           queryClient.setQueryData(progressKey, fresh);
           return;
         }
-        const cachedWorldState = queryClient.getQueryData<OpenWorldView['world_state']>(worldStateKey);
-        if (cachedWorldState?.user_id === userId && cachedWorldState.novel_id === novelId
-          && Date.parse(cachedWorldState.updated_at) > Date.parse(view.world_state.updated_at)) return;
-        const cachedWorld = queryClient.getQueryData<OpenWorldView>(worldKey);
-        if (isOpenWorldInScope(cachedWorld, userId, novelId)
-          && (cachedWorld.session.turn_number > view.session.turn_number
-            || effectiveWorldContext(cachedWorld.session).unlocked_through_chapter > source
-            || Date.parse(cachedWorld.world_state.updated_at) > Date.parse(view.world_state.updated_at))) return;
+        if (hasNewerWorld(view, userId)) return;
         publishSynchronization(confirmed, view, fresh, receipt.source_chapter);
         setError(undefined);
       } catch {
@@ -284,14 +289,27 @@ export function useWorldSourceProgression({ novelId, userId, progress, routeChap
         remember({ ...confirmed, awaitingTurn: true });
         // The unresolved turn can belong to a closed tab. Keep this source key,
         // but recover the server's exact turn instead of waiting forever.
+        const isCurrent = () => mounted.current && currentScope.current === scope && reader.current.identity === 'self';
         try {
           const view = await fetchOpenWorld(novelId);
-          if (!mounted.current || currentScope.current !== scope) return;
-          queryClient.setQueryData(narrativeKeys.openWorld(novelId), view);
-          queryClient.setQueryData(narrativeKeys.worldState(novelId), view.world_state);
+          if (!isCurrent()) return;
+          const worldKey = narrativeKeys.openWorld(novelId);
+          const worldStateKey = narrativeKeys.worldState(novelId);
+          if (ownerId && isOpenWorldInScope(view, ownerId, novelId) && !hasNewerWorld(view, ownerId)) {
+            // Disabling a query leaves its in-flight read able to publish.
+            await Promise.all([worldKey, worldStateKey].map(queryKey =>
+              queryClient.cancelQueries({ queryKey, exact: true }),
+            ));
+            if (!isCurrent()) return;
+            if (!hasNewerWorld(view, ownerId)) {
+              queryClient.setQueryData(worldKey, view);
+              queryClient.setQueryData(worldStateKey, view.world_state);
+            }
+          }
         } catch {
           // A failed guarded read keeps both mutations locked; retry can refetch.
         }
+        if (!isCurrent()) return;
       }
       setError(code === 'reading_progress_changed' || code === 'reader_identity_unavailable'
         ? { key: "Your reading identity or progress changed. Automatic continuation paused. Restore the latest state." }

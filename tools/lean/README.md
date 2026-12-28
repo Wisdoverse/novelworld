@@ -53,6 +53,15 @@ fail at the competing claim assertion.
 cargo test --locked -p integration-tests --test repository_contracts import_claims_are_capped_and_terminate_with_budget_exhausted -- --exact
 ```
 
+The ceiling test runs all 16 combinations of expiry or explicit failure on
+the first two attempts and four final outcomes. Given the same expired last
+attempt, `final_expiry_order` distinguishes renewal before a claim and its
+separate exhaustion write from renewal after those writes. Renewing first
+leaves the token live. Exhaustion first makes the job fixed under every
+modeled action, as `exhaustion_terminal` proves. The concrete Lean witness
+renews an expired final token before the contender and preserves it.
+The test controls the ordering with SQL expiry and completed calls.
+
 The same suite's `durable_import_claim_is_recoverable_and_attempt_fenced`
 checks recovery with a superseded token. See [Import.tla](../model-check/Import.tla).
 
@@ -81,6 +90,18 @@ The model assumes a single reader and novel, explicit source coordinates,
 consistent choice projection, and atomic decisions under the shared
 world-state lock. It starts at the initial clock with no legacy rows. Its
 journal stores the newest entry first.
+
+The `scoped_run` law projects any routed action sequence to one reader and
+novel and preserves the order of its local decisions. It assumes distinct
+reader and novel pairs map to distinct keys and each step acts atomically on
+one local state. The journal and confirmation selection checks are separate
+repository tests at `84e2c7f2bc565c29fe09c27b281d01f4ca3094bb`. The law
+does not establish PostgreSQL isolation, scheduling or liveness.
+
+```sh
+cargo test --locked -p integration-tests --test repository_contracts world_turn_generated_journals_rebuild_each_reader_state
+cargo test --locked -p integration-tests --test repository_contracts world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims
+```
 
 [`project_journey_memory` and `reconcile_pending_memory_projections_once`](../../services/narrative-service/src/application/handlers/mod.rs)
 use the committed turn to recover pending memory. The fact write follows
