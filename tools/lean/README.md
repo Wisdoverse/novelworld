@@ -91,6 +91,21 @@ consistent choice projection, and atomic decisions under the shared
 world-state lock. It starts at the initial clock with no legacy rows. Its
 journal stores the newest entry first.
 
+The ordered writer proofs start with an idle chapter-two entry and a fresh
+turn key at an arbitrary clock. An absent source projects to chapter two in
+this fixture. It matches the original entry and becomes stale after extension
+to chapter three. This projection covers those two contexts. An explicit
+chapter-three claim at the current clock can acquire after admission. The
+database test holds the authority row until both writers queue, then checks
+both committed relations, the source marker, and the unchanged turn clock.
+The controlled orders leave application visibility and scheduling outside
+the model.
+
+```bash
+cargo test --locked -p integration-tests --test repository_contracts world_source_deterministic_database_queue_proves_both_admission_reservation_orders -- --exact
+```
+
+
 The `scoped_run` law projects any routed action sequence to one reader and
 novel and preserves the order of its local decisions. It assumes distinct
 reader and novel pairs map to distinct keys and each step acts atomically on

@@ -10546,90 +10546,198 @@ async fn source_wait_for_database_lock(observer: &PgPool, name: &str) {
     }).await.expect("first writer must actually be waiting on the held world authority");
 }
 
+async fn hold_source_race_authority(
+    pool: &PgPool,
+    user: Uuid,
+    novel: Uuid,
+) -> sqlx::Transaction<'_, sqlx::Postgres> {
+    let mut guard = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM world_states WHERE user_id=$1 AND novel_id=$2 FOR UPDATE")
+        .bind(user)
+        .bind(novel)
+        .execute(&mut *guard)
+        .await
+        .unwrap();
+    guard
+}
+
+async fn queue_source_race_writers(
+    pool: &PgPool,
+    first: &str,
+    second: &str,
+    release_second: &tokio::sync::Semaphore,
+) {
+    source_wait_for_database_lock(pool, first).await;
+    release_second.add_permits(1);
+    source_wait_for_database_lock(pool, second).await;
+}
+
 #[tokio::test]
 async fn world_source_deterministic_database_queue_proves_both_admission_reservation_orders() {
     use narrative_service::domain::entities::world_source::{WorldSourceCommand, WorldSourceError};
     let pool = connect_test_pool(4).await;
-    for source_first in [true, false] {
+    let source_expectations = [
+        (None, true, false),
+        (Some(1), false, false),
+        (Some(2), true, false),
+        (Some(3), false, true),
+        (Some(4), false, false),
+    ];
+    let histories = [true, false].into_iter().flat_map(|source_first| {
+        [0, 1].into_iter().flat_map(move |expected_turn| {
+            source_expectations.into_iter().map(
+                move |(expected_source, turn_first_grants, source_first_grants)| {
+                    let grants = if source_first {
+                        source_first_grants
+                    } else {
+                        turn_first_grants
+                    };
+                    (
+                        source_first,
+                        expected_turn,
+                        expected_source,
+                        expected_turn == 0 && grants,
+                    )
+                },
+            )
+        })
+    });
+    let (mut acquired, mut stale, mut admitted, mut busy, mut both) = (0, 0, 0, 0, 0);
+    for (source_first, expected_turn, expected_source, should_grant) in histories {
         let (user, novel, _) = seed_world_turn(&pool).await;
         let source_name = format!("nw467-source-{}", Uuid::new_v4());
         let turn_name = format!("nw467-turn-{}", Uuid::new_v4());
         let source_pool = source_race_pool(&source_name).await;
         let turn_pool = source_race_pool(&turn_name).await;
-        let mut guard = pool.begin().await.unwrap();
-        sqlx::query("SELECT 1 FROM world_states WHERE user_id=$1 AND novel_id=$2 FOR UPDATE")
-            .bind(user)
-            .bind(novel)
-            .execute(&mut *guard)
-            .await
-            .unwrap();
+        let guard = hold_source_race_authority(&pool, user, novel).await;
         let source_gate = Arc::new(tokio::sync::Semaphore::new(usize::from(source_first)));
         let turn_gate = Arc::new(tokio::sync::Semaphore::new(usize::from(!source_first)));
+        let operation_id = Uuid::new_v4();
+        let command = WorldSourceCommand {
+            expected_turn_number: 0,
+            expected_source_chapter: 2,
+            target_chapter: 3,
+        };
+        let request = command.clone();
         let gate = source_gate.clone();
         let source = tokio::spawn(async move {
             gate.acquire().await.unwrap().forget();
             PgWorldStateRepository::new(source_pool)
-                .extend_world_source(
-                    Uuid::new_v4(),
-                    user,
-                    novel,
-                    &WorldSourceCommand {
-                        expected_turn_number: 0,
-                        expected_source_chapter: 2,
-                        target_chapter: 3,
-                    },
-                    &source_delta_at(2),
-                )
+                .extend_world_source(operation_id, user, novel, &request, &source_delta_at(2))
                 .await
         });
+        let mut claim = world_turn_claim_at(user, novel, expected_turn);
+        claim.expected_source_chapter = expected_source;
+        let submitted = claim.clone();
         let gate = turn_gate.clone();
         let turn = tokio::spawn(async move {
             gate.acquire().await.unwrap().forget();
             PgWorldTurnRepository::new(turn_pool)
-                .begin_turn(&world_turn_claim(user, novel))
+                .begin_turn(&submitted)
                 .await
         });
-        source_wait_for_database_lock(
-            &pool,
-            if source_first {
-                &source_name
-            } else {
-                &turn_name
-            },
-        )
-        .await;
-        if source_first {
-            turn_gate.add_permits(1);
+        let (first, second, release_second) = if source_first {
+            (&source_name, &turn_name, &turn_gate)
         } else {
-            source_gate.add_permits(1);
-        }
-        source_wait_for_database_lock(
-            &pool,
-            if source_first {
-                &turn_name
-            } else {
-                &source_name
-            },
-        )
-        .await;
+            (&turn_name, &source_name, &source_gate)
+        };
+        queue_source_race_writers(&pool, first, second, release_second).await;
         guard.commit().await.unwrap();
         let (source, turn) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             (source.await.unwrap(), turn.await.unwrap().unwrap())
         })
         .await
         .expect("both exact database queue orders must finish");
-        if source_first {
-            source.unwrap();
-            assert!(matches!(turn, BeginWorldTurn::Stale));
-        } else {
-            assert!(matches!(
-                source.unwrap_err().downcast_ref::<WorldSourceError>(),
-                Some(WorldSourceError::Busy)
-            ));
-            assert!(matches!(turn, BeginWorldTurn::Acquired { .. }));
+        let should_admit = source_first || !should_grant;
+        let history = (source_first, expected_turn, expected_source);
+        match (should_grant, turn) {
+            (
+                true,
+                BeginWorldTurn::Acquired {
+                    claim: granted,
+                    attempt,
+                },
+            ) => {
+                assert_eq!((*granted, attempt), (claim.clone(), 1), "{history:?}");
+                acquired += 1;
+            }
+            (false, BeginWorldTurn::Stale) => stale += 1,
+            (_, wrong) => panic!("unexpected reservation {wrong:?} for {history:?}"),
         }
+        if should_admit {
+            let operation = source.unwrap();
+            assert_eq!(operation.operation_id, operation_id, "{history:?}");
+            assert_eq!((operation.user_id, operation.novel_id), (user, novel));
+            assert_eq!(operation.command, command);
+            admitted += 1;
+            both += usize::from(should_grant);
+        } else {
+            assert!(
+                matches!(
+                    source.unwrap_err().downcast_ref::<WorldSourceError>(),
+                    Some(WorldSourceError::Busy)
+                ),
+                "{history:?}"
+            );
+            busy += 1;
+        }
+
+        let operations: Vec<(Uuid, i64, i32, i32)> = sqlx::query_as(
+            "SELECT id, expected_turn_number, previous_source_chapter, source_chapter
+             FROM world_source_operations WHERE user_id=$1 AND novel_id=$2",
+        )
+        .bind(user)
+        .bind(novel)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            operations,
+            should_admit.then_some((operation_id, 0, 2, 3)).as_slice(),
+            "{history:?}",
+        );
+        let turns: Vec<(Uuid, i64, Option<i32>, String, i64)> = sqlx::query_as(
+            "SELECT id, expected_turn_number, expected_source_chapter, status, attempt
+             FROM world_turns WHERE user_id=$1 AND novel_id=$2",
+        )
+        .bind(user)
+        .bind(novel)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            turns,
+            should_grant
+                .then_some((
+                    claim.id,
+                    expected_turn,
+                    expected_source,
+                    "in_progress".into(),
+                    1
+                ))
+                .as_slice(),
+            "{history:?}",
+        );
+        let state = PgWorldStateRepository::new(pool.clone())
+            .get(user, novel)
+            .await
+            .unwrap()
+            .unwrap();
+        let session = state.open_world().unwrap().unwrap();
+        assert_eq!(
+            session.context().unlocked_through_chapter,
+            if should_admit { 3 } else { 2 },
+            "{history:?}"
+        );
+        assert_eq!(
+            session.source_context.is_some(),
+            should_admit,
+            "{history:?}"
+        );
+        assert_eq!(session.turn_number, 0, "{history:?}");
         delete_fixture_user(&pool, user).await;
     }
+    assert_eq!((acquired, stale, admitted, busy, both), (3, 17, 18, 2, 1));
 }
 
 #[tokio::test]
@@ -10651,13 +10759,7 @@ async fn world_source_complete_and_expired_reclaim_database_queue_has_no_reverse
         let complete_name = format!("nw467-complete-{}", Uuid::new_v4());
         let reclaim_pool = source_race_pool(&reclaim_name).await;
         let complete_pool = source_race_pool(&complete_name).await;
-        let mut guard = pool.begin().await.unwrap();
-        sqlx::query("SELECT 1 FROM world_states WHERE user_id=$1 AND novel_id=$2 FOR UPDATE")
-            .bind(user)
-            .bind(novel)
-            .execute(&mut *guard)
-            .await
-            .unwrap();
+        let guard = hold_source_race_authority(&pool, user, novel).await;
         let reclaim_gate = Arc::new(tokio::sync::Semaphore::new(usize::from(reclaim_first)));
         let complete_gate = Arc::new(tokio::sync::Semaphore::new(usize::from(!reclaim_first)));
         let gate = reclaim_gate.clone();
@@ -10675,29 +10777,12 @@ async fn world_source_complete_and_expired_reclaim_database_queue_has_no_reverse
                 .complete_turn(&claim, attempt, &world_turn_transition(), &context)
                 .await
         });
-        source_wait_for_database_lock(
-            &pool,
-            if reclaim_first {
-                &reclaim_name
-            } else {
-                &complete_name
-            },
-        )
-        .await;
-        if reclaim_first {
-            complete_gate.add_permits(1);
+        let (first, second, release_second) = if reclaim_first {
+            (&reclaim_name, &complete_name, &complete_gate)
         } else {
-            reclaim_gate.add_permits(1);
-        }
-        source_wait_for_database_lock(
-            &pool,
-            if reclaim_first {
-                &complete_name
-            } else {
-                &reclaim_name
-            },
-        )
-        .await;
+            (&complete_name, &reclaim_name, &reclaim_gate)
+        };
+        queue_source_race_writers(&pool, first, second, release_second).await;
         guard.commit().await.unwrap();
         let (reclaim, complete) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             (reclaim.await.unwrap().unwrap(), complete.await.unwrap())
