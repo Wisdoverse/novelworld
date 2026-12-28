@@ -20,6 +20,9 @@ keeps its existing content, regardless of new text or citations for its ID.
 [The domain append and source extension](../../services/narrative-service/src/domain/entities/world_source.rs#L88-L294)
 apply the same append to each catalog and validate on a local snapshot
 before writing state.
+[The `append` function at 70cc8d8d](https://github.com/Wisdoverse/novelworld/blob/70cc8d8d69a06e9c71f4251f381a1b38b0192ff5/services/narrative-service/src/domain/entities/world_source.rs#L95-L133)
+was checked against the existing append proof. The focused order test
+exercises all 24 permutations and checks rejection without mutation.
 
 A newly admitted event must follow the maximum sequence of visited events.
 The visited predicate uses an advancement timestamp or a status other
@@ -39,9 +42,10 @@ JSON representation remain outside the proof.
 
 ```bash
 cargo test --locked -p narrative-service --lib domain::entities::world_source::tests
+cargo test --locked -p narrative-service --lib source_admission_keeps_prior_locations_and_appends_new_locations_in_delta_order
 ```
 
-The [source admission suite](../../services/narrative-service/src/domain/entities/world_source.rs#L373-L682)
+The [source admission suite](../../services/narrative-service/src/domain/entities/world_source.rs#L373-L729)
 checks append order, changed citations for known IDs, and legacy chronology.
 
 ## Frozen D20 checks and movement

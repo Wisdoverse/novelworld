@@ -121,7 +121,6 @@ describe('ChatPanel history', () => {
 
   it('blocks a replacement message while the failed turn keeps its retry key', () => {
     useChatStore.setState({
-      activeTurnId: { [selfSession]: undefined },
       failedTurn: {
         [selfSession]: {
           turnId: 'failed-turn',
@@ -242,7 +241,6 @@ describe('ChatPanel history', () => {
     });
     useChatStore.setState({
       streamingText: { [selfSession]: 'Active stream text' },
-      isStreaming: { [selfSession]: true },
       activeTurn: { [selfSession]: {
         turnId: 'active', sessionKey: selfSession, characterId: character.id,
         payload: { novel_id: 'novel', message: 'Question', current_chapter: 1, expected_chapter: 1 },
@@ -281,8 +279,6 @@ describe('ChatPanel history', () => {
     };
     useChatStore.setState({
       activeTurn: { [selfSession]: turn },
-      activeTurnId: { [selfSession]: turn.turnId },
-      isStreaming: { [selfSession]: true },
       cancelStream: { [selfSession]: cancel },
     });
     useChatStore.getState().cancelMessage(selfSession);
@@ -425,9 +421,7 @@ describe('ChatPanel history', () => {
     const cancel = vi.fn();
     useChatStore.setState({
       streamingText: { [selfSession]: '第二章的未来内容' },
-      isStreaming: { [selfSession]: true },
       cancelStream: { [selfSession]: cancel },
-      activeTurnId: { [selfSession]: 'turn-2' },
       activeTurn: {
         [selfSession]: {
           turnId: 'turn-2',
@@ -469,7 +463,6 @@ describe('ChatPanel history', () => {
         character_id: character.id, chapter_context: 1, created_at: '2026-09-05T00:00:00Z',
       }] },
       streamingText: { [selfSession]: '未提交的流式回复' },
-      isStreaming: { [selfSession]: true },
       activeTurn: { [selfSession]: {
         turnId: 'pending-turn', sessionKey: selfSession, characterId: character.id,
         payload: { novel_id: 'novel', message: '未提交的问题', current_chapter: 1, expected_chapter: 1 },
@@ -487,9 +480,7 @@ describe('ChatPanel history', () => {
     const cancel = vi.fn();
     useChatStore.setState({
       streamingText: { [selfSession]: '另一部小说的内容' },
-      isStreaming: { [selfSession]: true },
       cancelStream: { [selfSession]: cancel },
-      activeTurnId: { [selfSession]: 'turn-old-novel' },
       activeTurn: {
         [selfSession]: {
           turnId: 'turn-old-novel',

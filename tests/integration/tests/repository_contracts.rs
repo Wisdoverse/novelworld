@@ -1893,6 +1893,14 @@ async fn insert_test_user(pool: &PgPool, label: &str) -> Uuid {
     user_id
 }
 
+async fn delete_fixture_user(pool: &PgPool, user_id: Uuid) {
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn chapter_translation_cache_is_durable_single_owner_fenced_and_cascades() {
     let pool = connect_test_pool(4).await;
@@ -2066,11 +2074,7 @@ async fn chapter_translation_cache_is_durable_single_owner_fenced_and_cascades()
         .unwrap(),
         0
     );
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -2173,11 +2177,7 @@ async fn narrative_node_first_writer_is_immutable_under_concurrent_and_repeated_
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 async fn poll_import_state(
@@ -2334,11 +2334,7 @@ async fn boundary_repair_budget_protects_durable_chapters_and_lore_chunks() {
             .await
             .unwrap();
     }
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 // Global claims must not consume another test's upload reservation.
@@ -3198,11 +3194,7 @@ async fn claimed_source_cleanup_fences_a_late_import_commit() {
         .complete(&object_key, &claimed[0].claim_token)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -3291,11 +3283,7 @@ async fn acceptance_failure_requeues_cleanup_after_a_late_put() {
         .complete(&object_key, &reclaimed[0].claim_token)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -3725,11 +3713,7 @@ async fn game_rule_versions_preserve_ready_rows_and_share_consumed_budget() {
     .await
     .unwrap();
     assert_eq!(consumed, 3);
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user).await;
 }
 
 #[tokio::test]
@@ -3821,11 +3805,7 @@ async fn concurrent_game_rule_versions_have_one_owner_and_never_refill_budget() 
     .await
     .unwrap();
     assert_eq!(consumed, 3);
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user).await;
 }
 
 struct ForbiddenGameRuleLlm(std::sync::atomic::AtomicUsize);
@@ -3891,11 +3871,7 @@ async fn missing_basic_mechanics_preflight_consumes_no_claim_or_provider_call() 
             assert_eq!(llm.0.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
     }
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user).await;
 }
 
 #[tokio::test]
@@ -4079,11 +4055,7 @@ async fn game_rule_generation_is_single_owner_fenced_bounded_and_immutable() {
     );
 
     for cleanup_user in [user_id, exhausted_user] {
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(cleanup_user)
-            .execute(&pool)
-            .await
-            .unwrap();
+        delete_fixture_user(&pool, cleanup_user).await;
     }
 }
 
@@ -4335,11 +4307,7 @@ async fn reading_progress_creation_and_identity_transition_are_atomic() {
         .await
         .is_err());
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -4422,11 +4390,7 @@ async fn permanent_candidate_buckets_bound_legacy_without_starving_uuid_v5() {
         11
     );
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -4844,11 +4808,7 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
         .unwrap();
     assert!(matches!(legacy_replay, BeginChatTurn::Conflict));
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -6625,11 +6585,7 @@ async fn production_repositories_match_fresh_schema() {
             "novelworld_durable_commit_acknowledgements_total{operation=\"world_turn\"} 1",
         ]
     );
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 // ─── H4: world-turn idempotency and race contracts on real PostgreSQL ───
@@ -6707,11 +6663,7 @@ async fn player_checkpoint_race_elects_exactly_one_timeline() {
         .unwrap();
     assert!([1, 2].contains(&stored.canonical_checkpoint_chapter));
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -6872,11 +6824,7 @@ async fn open_world_and_choice_race_linearizes_without_partial_commit() {
         0
     );
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -7129,11 +7077,7 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
         );
     }
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -7222,11 +7166,7 @@ async fn world_turn_complete_rechecks_durable_choice_projection() {
         ("failed".into(), Some("commit_error".into()))
     );
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 async fn seed_ready_novel(pool: &PgPool, email_prefix: &str, title: &str) -> (Uuid, Uuid) {
@@ -7701,11 +7641,7 @@ async fn player_creation_replay_preserves_evolved_attributes() {
     let after = repo.get_or_create(user_id, novel_id).await.unwrap();
     assert_eq!(after.state, before.state);
     assert_eq!(after.updated_at, before.updated_at);
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 /// Holds the `world_states` row lock on a connection outside the repository pool.
@@ -7789,11 +7725,7 @@ async fn player_creation_row_lock_wait_is_bounded_and_writes_nothing() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -7846,11 +7778,7 @@ async fn world_entry_row_lock_wait_is_bounded_and_writes_nothing() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 async fn seed_world_turn(pool: &PgPool) -> (Uuid, Uuid, WorldEntryContext) {
@@ -8076,11 +8004,7 @@ async fn chat_branch_commit_during_provider_generation_is_revision_fenced() {
         .unwrap();
     assert_stale_chat(&pool, turn_id, llm.as_ref(), chat).await;
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -8106,11 +8030,7 @@ async fn chat_world_turn_commit_during_provider_generation_is_revision_fenced() 
         .unwrap();
     assert_stale_chat(&pool, chat_turn_id, llm.as_ref(), chat).await;
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -8293,11 +8213,7 @@ async fn world_turn_concurrent_same_key_acquires_exactly_once() {
         1,
         "a key race must never insert two rows"
     );
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -8370,11 +8286,7 @@ async fn world_turn_completed_key_replays_and_cannot_commit_twice() {
         samples,
         ["novelworld_durable_commit_acknowledgements_total{operation=\"world_turn\"} 1"]
     );
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -8677,11 +8589,7 @@ async fn world_turn_pending_projection_keeps_the_unique_slot_across_commit() {
         "the waiting reservation must not create a second row"
     );
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -8738,11 +8646,7 @@ async fn world_turn_persists_and_exactly_replays_the_server_action_check() {
         serde_json::to_value(resolution).unwrap(),
     );
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 fn pending_world_turn_check() -> ActionCheck {
@@ -8862,11 +8766,7 @@ async fn world_turn_adjudication_cas_freezes_exact_resolution_before_commit_and_
         repo.journal(user_id, novel_id, 10).await.unwrap()[0].resolution,
         Some(frozen)
     );
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -8928,11 +8828,7 @@ async fn world_turn_adjudication_reclaim_fences_old_attempt_and_preserves_frozen
         }
         other => panic!("unexpected frozen reclaim: {other:?}"),
     }
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -8964,11 +8860,7 @@ async fn legacy_world_turn_replays_and_remains_in_the_journal() {
         journal[0].transition.rendered_narrative,
         transition.rendered_narrative
     );
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -8998,11 +8890,7 @@ async fn world_turn_renew_fences_stale_attempts() {
         "a stale attempt must not renew the lease"
     );
     assert!(repo.renew_turn(claim.id, attempt).await.unwrap());
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -9053,11 +8941,7 @@ async fn world_turn_expired_lease_is_reclaimed_or_superseded() {
             .unwrap();
     assert_eq!(status, "failed");
     assert_eq!(failure_code.as_deref(), Some("superseded"));
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -9100,11 +8984,7 @@ async fn world_turn_failed_key_reclaim_supersedes_expired_other_owner() {
     assert_eq!(active_status, "failed");
     assert_eq!(active_failure.as_deref(), Some("superseded"));
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -9153,11 +9033,7 @@ async fn world_turn_failed_key_reclaim_preserves_live_other_owner() {
         "a live owner and the failed key must not change"
     );
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user_id).await;
 }
 
 #[tokio::test]
@@ -9882,11 +9758,7 @@ async fn summary_worker_lost_ack_never_creates_a_second_logical_call() {
                 .all(|w| w.user_id != scope.0));
             assert!(summary.inputs.lock().unwrap().is_empty());
         }
-        sqlx::query("DELETE FROM users WHERE id=$1")
-            .bind(scope.0)
-            .execute(&pool)
-            .await
-            .unwrap();
+        delete_fixture_user(&pool, scope.0).await;
     }
 }
 
@@ -10086,11 +9958,7 @@ async fn summary_worker_preserves_eligibility_and_optional_cache_boundaries() {
             .await
             .unwrap();
     assert_eq!(count.0, 1);
-    sqlx::query("DELETE FROM users WHERE id=$1")
-        .bind(scope.0)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, scope.0).await;
 }
 
 #[tokio::test]
@@ -10169,11 +10037,7 @@ async fn summary_worker_invalid_sources_outputs_and_collision_are_terminal() {
                 _ => ("failed".into(), "output_invalid".into()),
             }
         );
-        sqlx::query("DELETE FROM users WHERE id=$1")
-            .bind(scope.0)
-            .execute(&pool)
-            .await
-            .unwrap();
+        delete_fixture_user(&pool, scope.0).await;
     }
 }
 
@@ -10203,11 +10067,7 @@ async fn private_series_rules_preserve_provenance_budget_and_erasure() {
             .unwrap();
         assert_eq!(count, 0, "account erasure must remove private series rows");
     }
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(other)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, other).await;
 }
 
 #[path = "../../../services/novel-service/tests/support/community_series_contract.rs"]
@@ -10242,11 +10102,7 @@ async fn community_series_consensus_preserves_consent_privacy_and_erasure() {
         .unwrap()
         .is_empty());
     for user in donors.into_iter().chain(std::iter::once(recipient)) {
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(user)
-            .execute(&pool)
-            .await
-            .unwrap();
+        delete_fixture_user(&pool, user).await;
     }
 }
 
@@ -10475,11 +10331,7 @@ async fn world_source_exact_replay_keeps_history_new_turn_uses_new_source_and_er
         .await
         .unwrap();
     assert_eq!(count, 0);
-    sqlx::query("DELETE FROM users WHERE id=$1")
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
+    delete_fixture_user(&pool, user).await;
 }
 
 #[tokio::test]
@@ -10570,11 +10422,7 @@ async fn world_source_completion_reclaim_and_supersession_share_world_first_lock
                     .unwrap();
             assert_eq!(failure.as_deref(), Some("superseded"));
         }
-        sqlx::query("DELETE FROM users WHERE id=$1")
-            .bind(user)
-            .execute(&pool)
-            .await
-            .unwrap();
+        delete_fixture_user(&pool, user).await;
     }
 }
 
@@ -10684,11 +10532,7 @@ async fn world_source_deterministic_database_queue_proves_both_admission_reserva
             ));
             assert!(matches!(turn, BeginWorldTurn::Acquired { .. }));
         }
-        sqlx::query("DELETE FROM users WHERE id=$1")
-            .bind(user)
-            .execute(&pool)
-            .await
-            .unwrap();
+        delete_fixture_user(&pool, user).await;
     }
 }
 
@@ -10777,11 +10621,7 @@ async fn world_source_complete_and_expired_reclaim_database_queue_has_no_reverse
                 || error.to_string().contains("turn.attempt =="),
             "{error:?}"
         );
-        sqlx::query("DELETE FROM users WHERE id=$1")
-            .bind(user)
-            .execute(&pool)
-            .await
-            .unwrap();
+        delete_fixture_user(&pool, user).await;
     }
 }
 
@@ -11051,11 +10891,7 @@ async fn canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints()
             ),
             None => assert!(stored.is_empty(), "case {position}"),
         }
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(user_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        delete_fixture_user(&pool, user_id).await;
     }
 }
 
@@ -11197,10 +11033,6 @@ async fn canon_current_checkpoint_recovery_replaces_invalid_evidence_and_resumes
         .await
         .unwrap();
         assert_eq!(remaining, 0, "{case}");
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(user_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        delete_fixture_user(&pool, user_id).await;
     }
 }
