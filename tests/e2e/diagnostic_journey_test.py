@@ -248,6 +248,105 @@ class DiagnosticJourneyTest(unittest.TestCase):
         self.assertEqual(public_journey.public_report(), baseline_public)
         self.assertNotIn("response_model_logs", json.dumps(public_journey.public_report()))
 
+    def test_response_model_collection_requires_ordered_prefixes(self):
+        for registered, include_embedding in ((False, False), (True, True)):
+            with self.subTest(registered=registered, embedding=include_embedding):
+                journey = self.journey()
+                if not registered:
+                    journey.diagnostic_registration = None
+                journey.four_layer = include_embedding
+                journey.embedding_config = {"provider": "openai", "model": "embedding-model"}
+                model = journey.expected_model
+                service = "narrative-service"
+                other = "agent-service"
+
+                def marker(**change):
+                    return json.dumps({"fields": {
+                        "message": "LLM response model observed", "provider": "deepseek",
+                        "configured_model": model, "response_model": model,
+                        "operation": "narrative_transition", "mode": "sync",
+                    } | change})
+
+                def snapshot(name, *lines, history=None, best_effort=False):
+                    history = history or {service: ("a" * 64, lines)}
+                    expected = {}
+                    for owner, (identifier, records) in history.items():
+                        container = f"{journey.prefix}-{owner}"
+                        expected[("docker", "inspect", "--format", "{{.Id}}", container)] = identifier
+                        expected[("docker", "logs", container)] = "\n".join(records)
+
+                    def evidence(command):
+                        return expected.pop(tuple(command))
+
+                    with mock.patch.object(journey, "evidence_command", side_effect=evidence):
+                        journey.collect_response_models(name, services=history, best_effort=best_effort)
+                    self.assertFalse(expected)
+
+                a, b = marker(), marker(mode="stream")
+                snapshot("prefix-base", a)
+                metric = self.directory / "prefix-success.prom"
+                metric.write_text(
+                    'novelworld_llm_requests_total{contract="llm-observability-v1",'
+                    f'service="{service}",provider="deepseek",model="{model}",'
+                    'operation="narrative_transition",mode="sync",status="success"} 1\n'
+                )
+                rewrite = marker(response_model="rewritten-model")
+                with self.assertRaisesRegex(RUNNER.QualificationFailure, "response_model_not_allowed"):
+                    RUNNER.verify_response_models(ROOT, [("snapshot", metric)],
+                                                  RUNNER.response_models_from_logs(rewrite, service, expected_model=model),
+                                                  [model], expected_model=model)
+                with self.assertRaisesRegex(RUNNER.QualificationFailure, "response_model_collection_failed"):
+                    snapshot("prefix-model-rewrite", rewrite)
+                self.assertEqual(journey.private_report["response_model_collection_errors"]["prefix-model-rewrite"],
+                                 [f"{service}:response_model_log_prefix_changed"])
+                self.assertEqual(RUNNER.verify_response_models(
+                    ROOT, [("snapshot", metric)], journey.response_model_observations, [model], expected_model=model
+                )["successful_calls"], 1)
+                if registered:
+                    self.assertEqual(
+                        (journey.output / f"diagnostic-log-prefix-model-rewrite-{service}.log").read_text(),
+                        rewrite,
+                    )
+
+                snapshot("prefix-unchanged", "arbitrary non-marker line", a)
+                snapshot("prefix-duplicate-and-extend", a, a, b)
+                original = list(journey.response_model_observations)
+                self.assertEqual([row["mode"] for row in original], ["sync", "sync", "stream"])
+                for name, records, error in (
+                    ("short", (rewrite,), "response_model_log_rewound"),
+                    ("reorder", (b, a, a), "response_model_log_prefix_changed"),
+                    ("rewrite-tail", (rewrite, a, b, b), "response_model_log_prefix_changed"),
+                    ("parse-first", (rewrite, a, marker(mode="invalid")), "response_model_marker_invalid"),
+                ):
+                    snapshot("prefix-" + name, *records, best_effort=True)
+                    self.assertEqual(journey.private_report["response_model_collection_errors"]["prefix-" + name],
+                                     [f"{service}:{error}"])
+                    self.assertEqual(journey.response_model_observations, original)
+                    self.assertEqual(journey.private_report["response_model_marker_counts"]["prefix-" + name], 0)
+
+                embedding = marker(operation="embedding", provider="openai",
+                                   configured_model="embedding-model", response_model="embedding-model")
+                snapshot("prefix-best-effort", history={
+                    service: ("a" * 64, (rewrite, a, b, b)),
+                    other: ("c" * 64, (embedding, a)),
+                }, best_effort=True)
+                self.assertEqual(journey.private_report["response_model_collection_errors"]["prefix-best-effort"],
+                                 [f"{service}:response_model_log_prefix_changed"])
+                self.assertEqual(journey.private_report["response_model_marker_counts"]["prefix-best-effort"],
+                                 2 if include_embedding else 1)
+                snapshot("prefix-recovered", a, a, b, b)
+                self.assertEqual(journey.response_model_observations[-1],
+                                 RUNNER.response_models_from_logs(b, service, expected_model=model)[0])
+                self.assertEqual(journey.private_report["response_model_marker_counts"]["prefix-recovered"], 1)
+
+                snapshot("prefix-reset-empty", history={service: ("b" * 64, ())})
+                snapshot("prefix-reset-next", history={service: ("b" * 64, (b,))})
+                snapshot("prefix-reset-unchanged", history={service: ("b" * 64, (b,))})
+                counts = journey.private_report["response_model_marker_counts"]
+                self.assertEqual([counts[name] for name in (
+                    "prefix-reset-empty", "prefix-reset-next", "prefix-reset-unchanged"
+                )], [0, 1, 0])
+
     def load(self, value=None, approved=None, *, root=ROOT):
         value = self.value if value is None else value
         encoded = CONTROL.canonical(value)
@@ -2161,7 +2260,7 @@ compose config --format json embedding
 
     def test_terminal_exact_payers_and_unresolved_drain_bound(self):
         for scenario in ("complete", "missing", "unresolved", "recreated", "image-drift", "metrics-drift",
-                         "parser-error", "interrupt", "response-log-error"):
+                         "parser-error", "interrupt", "response-log-error", "response-log-rewrite"):
             with self.subTest(scenario=scenario):
                 journey = self.journey()
                 journey.cleanup_required = True
@@ -2190,6 +2289,8 @@ compose config --format json embedding
                 if scenario in ("recreated", "image-drift"):
                     ids["agent-service"] = "d" * 64
                 if scenario == "response-log-error":
+                    journey.private_report["observability_finalized"] = True
+                    journey.report["journey"]["llm_budget_passed"] = True
                     journey.private_report["response_model_collection_errors"] = {
                         "base": ["user-service:response_model_log_capture_failed"]
                     }
@@ -2208,6 +2309,45 @@ compose config --format json embedding
                     return b""
 
                 aggregate = {"unresolved_attempts": int(scenario == "unresolved"), "sealed": True}
+                if scenario == "response-log-rewrite":
+                    service = "narrative-service"
+                    model = journey.expected_model
+                    status = self.directory / "terminal-response-model.prom"
+                    status.write_text(
+                        'novelworld_llm_requests_total{contract="llm-observability-v1",'
+                        f'service="{service}",provider="deepseek",model="{model}",'
+                        'operation="narrative_transition",mode="sync",status="success"} 1\n'
+                    )
+                    journey.metric_windows = {"current": ("current", status)}
+                    response_model = model
+
+                    def marker_capture(argv):
+                        owner = argv[-1].removeprefix(journey.prefix + "-")
+                        if argv[1] == "inspect":
+                            return ids[owner]
+                        if owner != service:
+                            return ""
+                        return json.dumps({"fields": {
+                            "message": "LLM response model observed", "provider": "deepseek",
+                            "configured_model": model, "response_model": response_model,
+                            "operation": "narrative_transition", "mode": "sync",
+                        }})
+
+                    journey.evidence_command = marker_capture
+                    metric_parser = RUNNER.load_metric_parser(ROOT)
+
+                    def observability(generation):
+                        with mock.patch.object(journey, "collect_metrics"), mock.patch.object(
+                            RUNNER, "summarize_metrics", return_value={"counter_totals": []}
+                        ), mock.patch.object(RUNNER, "load_metric_parser", return_value=metric_parser), \
+                                mock.patch.object(metric_parser, "verify_many", return_value={"passed": True}):
+                            RUNNER.Journey.finalize_observability(journey, generation)
+
+                    observability("candidate-final")
+                    self.assertTrue(journey.private_report["observability_finalized"])
+                    self.assertTrue(journey.report["journey"]["llm_budget_passed"])
+                    response_model = "rewritten-model"
+
                 # Jump over the 300-second drain without real sleeping. Later
                 # reads remain inside the independent 30-second stop deadline.
                 tick = iter([0, 301, 302, 303])
@@ -2220,6 +2360,13 @@ compose config --format json embedding
                 ), mock.patch.object(RUNNER.time, "monotonic", side_effect=lambda: next(tick, 304)):
                     journey.diagnostic_terminal()
                 self.assertEqual(journey.diagnostic_evidence_durable, scenario in ("complete", "recreated"))
+                if scenario == "response-log-rewrite":
+                    self.assertIn("response_model_collection_failed", journey.diagnostic_failures)
+                    self.assertTrue(journey.private_report["diagnostic_payers_stopped"])
+                    self.assertTrue(journey.private_report["diagnostic_metrics_reconciled"])
+                    self.assertTrue(journey.private_report["observability_finalized"])
+                    self.assertTrue(journey.report["journey"]["llm_budget_passed"])
+                    self.assertEqual(journey.report["provider"]["observed_response_models"], {model: 1})
                 if scenario == "response-log-error":
                     self.assertFalse(journey.diagnostic_evidence_durable)
                     self.assertTrue(journey.private_report["diagnostic_payers_stopped"])
