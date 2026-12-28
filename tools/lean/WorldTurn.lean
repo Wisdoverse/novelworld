@@ -296,4 +296,25 @@ theorem scanner_reaches (beforeItems suffix : List α) (target : α) :
 
 example : (rotate 2 [3, 5, 7]).head? = some 7 := by decide
 
+-- Keys encode distinct reader/novel pairs. Each action is one atomic local step.
+abbrev ReaderNovel := Nat × Nat
+
+def routedStep (states : ReaderNovel → State) (entry : ReaderNovel × Action)
+    (key : ReaderNovel) : State :=
+  if entry.1 = key then step (states key) entry.2 else states key
+
+theorem scoped_run (states : ReaderNovel → State) (actions : List (ReaderNovel × Action))
+    (key : ReaderNovel) :
+    (actions.foldl routedStep states) key =
+      run (states key) ((actions.filter (fun entry => entry.1 == key)).map Prod.snd) := by
+  induction actions generalizing states with
+  | nil => rfl
+  | cons entry rest ih =>
+    rw [List.foldl_cons, ih]
+    by_cases same : entry.1 = key <;> simp [same, routedStep, run]
+
+example :
+    let routed := ([((1, 2), Action.admitSource 2)] : List (ReaderNovel × Action))
+    ((routed.foldl routedStep (fun _ => initial)) (1, 1)).source = 1 := by decide
+
 end WorldTurn
