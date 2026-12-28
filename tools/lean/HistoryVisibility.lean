@@ -70,6 +70,33 @@ theorem chat_requires_committed_scoped_evidence
       ⟨pos, by omega, inTurn, turnBound, chapterEq, by omega⟩
     exact ⟨⟨⟨⟨⟨scopeEq, joined⟩, completed⟩, bounds⟩, identity⟩, access⟩
 
+def boundedHistorySQL (scope : Scope) (reader : Option Nat) (progress : Int)
+    (includeChapterChat : Bool) (message : Message) (turn : Turn) : Bool :=
+  match message.chapter, turn.persona with
+  | some chapter, some persona =>
+    decide (message.scope = scope ∧ message.turn = some turn.id) && turn.completed &&
+      decide (1 ≤ persona ∧ persona ≤ turn.chapter ∧
+        chapter = turn.chapter ∧ chapter ≤ progress) &&
+      sameReader reader turn.identity && (includeChapterChat || turn.plainInputMatches)
+  | _, _ => false
+
+theorem bounded_history_matches_original
+    (scope : Scope) (reader : Option Nat) (progress : Int) (includeChapterChat : Bool)
+    (message : Message) (turn : Turn) :
+    boundedHistorySQL scope reader progress includeChapterChat message turn =
+      chatSQL scope reader progress includeChapterChat message turn := by
+  apply Bool.eq_iff_iff.mpr
+  rw [chat_requires_committed_scoped_evidence]
+  cases hc : message.chapter <;> cases hp : turn.persona <;>
+    simp [boundedHistorySQL, hc, hp]
+  constructor
+  · rintro ⟨⟨⟨⟨⟨scopeEq, joined⟩, completed⟩, pos, inTurn, chapterEq, reached⟩,
+      identity⟩, access⟩
+    exact ⟨scopeEq, joined, completed, identity, access, chapterEq, pos, inTurn, by omega⟩
+  · rintro ⟨scopeEq, joined, completed, identity, access, chapterEq, pos, inTurn, reached⟩
+    exact ⟨⟨⟨⟨⟨scopeEq, joined⟩, completed⟩, pos, inTurn, chapterEq, by omega⟩,
+      identity⟩, access⟩
+
 theorem character_history_requires_exact_character (id : Nat) (stored : ReaderIdentity) :
     sameReader (some id) stored = true ↔ stored = ⟨.character, some id⟩ := by
   cases stored
@@ -260,6 +287,9 @@ example : chatSQL scope (some 7) 4 true message turn = true ∧
 
 example : chatSQL scope none 4 false message
     { turn with identity := ⟨.self, none⟩, plainInputMatches := true } = true := by decide
+
+example : boundedHistorySQL scope (some 7) 5 true message
+    { turn with persona := some 5 } = false := by decide
 
 private def untrusted : Memory := ⟨scope, .long, some 2, some 3, true, false⟩
 example : layerSQL scope .long 4 untrusted = true ∧ semanticSQL scope 4 untrusted = true ∧

@@ -2622,8 +2622,7 @@ async fn future_branch_request_is_rejected_before_provider_or_node_write() {
     assert!(fixture.nodes.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn continuation_generation_rechecks_progress_before_save_and_response() {
+fn with_consequential_first_chapter() -> (Arc<ToctouFixture>, UserChoiceRecord) {
     let fixture = Arc::new(ToctouFixture::at_chapter(true, 1));
     fixture.available_chapters.lock().unwrap().push(2);
     fixture.current_chapter.store(2, Ordering::SeqCst);
@@ -2639,8 +2638,7 @@ async fn continuation_generation_rechecks_progress_before_save_and_response() {
         location_changes: vec![],
         thread_changes: vec![],
     };
-    let created_at = Utc::now();
-    *fixture.choice.lock().unwrap() = Some(UserChoiceRecord {
+    let choice = UserChoiceRecord {
         id: Uuid::new_v4(),
         user_id: fixture.user_id,
         novel_id: fixture.novel_id,
@@ -2650,15 +2648,22 @@ async fn continuation_generation_rechecks_progress_before_save_and_response() {
         choice_text: node.choices[0].text.clone(),
         consequence: transition.rendered_narrative.clone(),
         transition,
-        created_at,
-    });
+        created_at: Utc::now(),
+    };
+    *fixture.choice.lock().unwrap() = Some(choice.clone());
+    (fixture, choice)
+}
+
+#[tokio::test]
+async fn continuation_generation_rechecks_progress_before_save_and_response() {
+    let (fixture, choice) = with_consequential_first_chapter();
     *fixture.player_chapter.lock().unwrap() = Some(PlayerChapter {
         user_id: fixture.user_id,
         novel_id: fixture.novel_id,
         chapter_number: 1,
-        content: format!("{ANCHOR}\n\n玩家在第一章作出了选择。"),
+        content: format!("{ANCHOR}\n\n{}", choice.consequence),
         origin: PlayerChapterOrigin::Choice,
-        created_at,
+        created_at: choice.created_at,
     });
     let handler = fixture.handler();
     let request = {
@@ -2670,7 +2675,8 @@ async fn continuation_generation_rechecks_progress_before_save_and_response() {
         })
     };
 
-    fixture.provider_entered.notified().await;
+    fixture.wait_for_provider().await;
+    assert!(fixture.provider_prompts.lock().unwrap()[0].contains(&choice.consequence));
     fixture.current_chapter.store(1, Ordering::SeqCst);
     fixture.provider_release.notify_one();
     let chapter = request.await.unwrap().unwrap();
@@ -5165,17 +5171,35 @@ async fn assert_projection_recovery_stops(worker: tokio::task::JoinHandle<()>) {
         .unwrap();
 }
 
+async fn assert_projection_recovery_stops_after_ticks(close: bool) {
+    for ticks in [1, 3, 4] {
+        let fixture = Arc::new(ToctouFixture::new(false));
+        let (stop, stopped) = watch::channel(false);
+        let worker = Arc::new(fixture.handler()).spawn_memory_projection_recovery(stopped);
+        for tick in 1..=ticks {
+            let delay = if tick == 1 { 1 } else { 30 };
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), tick);
+        }
+
+        let _sender = if close {
+            drop(stop);
+            None
+        } else {
+            stop.send(true).unwrap();
+            Some(stop)
+        };
+        assert_projection_recovery_stops(worker).await;
+        assert_eq!(
+            fixture.rotate_projection_calls.load(Ordering::SeqCst),
+            ticks
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn projection_recovery_stops_after_the_signal() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let (stop, stopped) = watch::channel(false);
-    let worker = Arc::new(fixture.handler()).spawn_memory_projection_recovery(stopped);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), 1);
-
-    stop.send(true).unwrap();
-    assert_projection_recovery_stops(worker).await;
-    assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), 1);
+    assert_projection_recovery_stops_after_ticks(false).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -5192,14 +5216,7 @@ async fn projection_recovery_with_a_signalled_receiver_starts_no_pass() {
 
 #[tokio::test(start_paused = true)]
 async fn projection_recovery_stops_when_the_sender_is_dropped() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let (stop, stopped) = watch::channel(false);
-    let worker = Arc::new(fixture.handler()).spawn_memory_projection_recovery(stopped);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    drop(stop);
-    assert_projection_recovery_stops(worker).await;
-    assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), 1);
+    assert_projection_recovery_stops_after_ticks(true).await;
 }
 
 #[tokio::test]
@@ -5271,95 +5288,133 @@ async fn source_progress_rewind_before_commit_changes_no_authority_and_makes_no_
 
 #[tokio::test]
 async fn extended_source_chapter_skips_automatic_continuation_but_replays_stored_chapters() {
-    let fixture = Arc::new(ToctouFixture::at_chapter(true, 1));
-    fixture.available_chapters.lock().unwrap().push(2);
-    let node = fixture.nodes.lock().unwrap()[0].clone();
-    let consequence = "玩家在第一章作出了选择。";
-    let choice = UserChoiceRecord {
-        id: Uuid::new_v4(),
-        user_id: fixture.user_id,
-        novel_id: fixture.novel_id,
-        node_id: node.id,
-        chapter_number: 1,
-        choice_index: 0,
-        choice_text: node.choices[0].text.clone(),
-        consequence: consequence.into(),
-        transition: NarrativeTransition {
-            schema_version: 1,
-            prompt_version: "narrative-transition-v1".into(),
-            canon_model_version: 1,
-            canonical_checkpoint_chapter: 1,
-            rendered_narrative: consequence.into(),
-            events: vec![],
-            relationship_changes: vec![],
-            location_changes: vec![],
-            thread_changes: vec![],
-        },
-        created_at: Utc::now(),
-    };
-    *fixture.choice.lock().unwrap() = Some(choice.clone());
-    let entry = fixture.entry_context(1, None);
-    {
-        let mut state = fixture.world_state.lock().unwrap();
-        state
-            .record_choice(node.id, 1, 0, &choice.choice_text, consequence)
+    for turn_number in 0..=1 {
+        let (fixture, choice) = with_consequential_first_chapter();
+        let entry = fixture.entry_context(1, None);
+        {
+            let mut state = fixture.world_state.lock().unwrap();
+            state
+                .record_choice(
+                    choice.node_id,
+                    1,
+                    0,
+                    &choice.choice_text,
+                    &choice.consequence,
+                )
+                .unwrap();
+            state.start_open_world(&entry).unwrap();
+            if turn_number == 1 {
+                let mut journal_entry = ToctouFixture::journal_entry(1);
+                journal_entry.transition.canonical_checkpoint_chapter = 1;
+                journal_entry.transition.events.push(TransitionEvent {
+                    summary: "玩家回到城门。".into(),
+                    actor_character_ids: vec![],
+                    location_id: None,
+                });
+                state
+                    .apply_world_turn(
+                        journal_entry.turn_id,
+                        &journal_entry.action,
+                        &journal_entry.transition,
+                        &entry,
+                    )
+                    .unwrap();
+                fixture.journal.lock().unwrap().push(journal_entry);
+            }
+        }
+        let journal = fixture.journal.lock().unwrap().clone();
+        let handler = fixture.handler();
+        let operation = handler
+            .advance_world_source(
+                Uuid::new_v4(),
+                fixture.user_id,
+                fixture.novel_id,
+                WorldSourceCommand {
+                    expected_turn_number: turn_number,
+                    expected_source_chapter: 1,
+                    target_chapter: 2,
+                },
+            )
+            .await
             .unwrap();
-        state.start_open_world(&entry).unwrap();
-    }
-    fixture.current_chapter.store(2, Ordering::SeqCst);
-    let handler = fixture.handler();
-    let operation = handler
-        .advance_world_source(
-            Uuid::new_v4(),
-            fixture.user_id,
-            fixture.novel_id,
-            WorldSourceCommand {
-                expected_turn_number: 0,
-                expected_source_chapter: 1,
-                target_chapter: 2,
-            },
-        )
-        .await
-        .unwrap();
-    let before = fixture.world_state.lock().unwrap().clone();
-    let chapter = handler
-        .get_effective_chapter(fixture.user_id, fixture.novel_id, 2)
-        .await
-        .unwrap();
-    assert!(!chapter.generated);
-    assert_eq!(chapter.content, ToctouFixture::chapter().content);
-    assert!(fixture.player_chapter.lock().unwrap().is_none());
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(*fixture.world_state.lock().unwrap(), before);
-    assert_eq!(before.open_world().unwrap().unwrap().entry_context, entry);
-    assert_eq!(fixture.source_operations.lock().unwrap().len(), 1);
-    assert_eq!(
-        fixture.source_operations.lock().unwrap()[0].operation_id,
-        operation.operation_id
-    );
-    assert_eq!(
-        fixture.choice.lock().unwrap().as_ref().unwrap().id,
-        choice.id
-    );
+        let snapshot = || {
+            (
+                fixture.world_state.lock().unwrap().clone(),
+                fixture.journal.lock().unwrap().clone(),
+                fixture.source_operations.lock().unwrap().clone(),
+                serde_json::to_value(&*fixture.choice.lock().unwrap()).unwrap(),
+            )
+        };
+        let before = snapshot();
+        let session = before.0.open_world().unwrap().unwrap();
+        assert_eq!(session.entry_context, entry);
+        assert_eq!(session.context().unlocked_through_chapter, 2);
+        assert_eq!(session.turn_number, turn_number);
+        assert_eq!(before.1, journal);
+        assert_eq!(before.2.len(), 1);
+        assert_eq!(before.2[0].operation_id, operation.operation_id);
+        assert_eq!(before.3["id"], choice.id.to_string());
 
-    let stored_content = "先前已保存的第二章分支内容。";
-    *fixture.player_chapter.lock().unwrap() = Some(PlayerChapter {
-        user_id: fixture.user_id,
-        novel_id: fixture.novel_id,
-        chapter_number: 2,
-        content: stored_content.into(),
-        origin: PlayerChapterOrigin::Continuation,
-        created_at: Utc::now(),
-    });
-    let replay = handler
-        .get_effective_chapter(fixture.user_id, fixture.novel_id, 2)
-        .await
-        .unwrap();
-    assert!(replay.generated);
-    assert_eq!(replay.content, stored_content);
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(*fixture.world_state.lock().unwrap(), before);
-    assert_eq!(fixture.source_operations.lock().unwrap().len(), 1);
+        let canonical = ToctouFixture::chapter().content;
+        for (stored_chapter, origin, content) in [
+            (2, None, ""),
+            (
+                2,
+                Some(PlayerChapterOrigin::Continuation),
+                "先前已保存的第二章分支内容。",
+            ),
+            (
+                2,
+                Some(PlayerChapterOrigin::Choice),
+                "第二章已保存的玩家选择。",
+            ),
+            (
+                1,
+                Some(PlayerChapterOrigin::Choice),
+                "第一章已保存的玩家选择。",
+            ),
+        ] {
+            let stored = origin.map(|origin| PlayerChapter {
+                user_id: fixture.user_id,
+                novel_id: fixture.novel_id,
+                chapter_number: stored_chapter,
+                content: content.into(),
+                origin,
+                created_at: Utc::now(),
+            });
+            let expected = if origin.is_some() && stored_chapter == 2 {
+                Some(content)
+            } else {
+                None
+            };
+            *fixture.player_chapter.lock().unwrap() = stored.clone();
+            for _ in 0..2 {
+                // A faulty continuation may finish so the provider count can reject it.
+                fixture.provider_release.notify_one();
+                let chapter = handler
+                    .get_effective_chapter(fixture.user_id, fixture.novel_id, 2)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    fixture.provider_calls.load(Ordering::SeqCst),
+                    0,
+                    "admitted reads must not dispatch continuation"
+                );
+                assert_eq!(chapter.chapter_number, 2);
+                assert_eq!(
+                    chapter.generated,
+                    expected.is_some(),
+                    "{origin:?} at chapter {stored_chapter}"
+                );
+                assert_eq!(chapter.content, expected.unwrap_or(&canonical));
+                assert_eq!(
+                    serde_json::to_value(&*fixture.player_chapter.lock().unwrap()).unwrap(),
+                    serde_json::to_value(&stored).unwrap(),
+                );
+                assert_eq!(snapshot(), before);
+            }
+        }
+    }
 }
 
 #[tokio::test]

@@ -42,6 +42,15 @@ with no reader character ID. A character reader needs that exact stored
 character ID and character identity type. Missing markers on historical rows
 are not current provenance.
 
+The [paginated query's original guards](https://github.com/Wisdoverse/novelworld/blob/96c680d0266740bd99494a847a29bf2a68f5f283/services/agent-service/src/infrastructure/persistence/pg_chat_repo.rs#L578-L642)
+are the input to `bounded_history_matches_original`. Paginated history
+now coalesces the inclusive persona-to-turn bound to false on a missing
+marker. Message-to-turn chapter equality and the message progress ceiling
+imply the former turn and persona progress bounds. A marker at chapter five
+for a chapter-four turn still fails at progress five. The proof compares
+visible rows for all reader and legacy-access inputs. The existing ordering
+model then applies to those same rows.
+
 The paginated read also checks that the legacy client sees only a turn with a
 matching plain input fingerprint. The model takes that SQL subquery's result
 as an input. `find_recent` and `count` apply the joined guard without that
@@ -110,6 +119,38 @@ projection check is isolated. The full choice shape would still reject the
 missing key. The migration preflights reject `IS NOT TRUE`. Objects and
 arrays are checked for kind here. Their contents can still fail domain
 validation.
+
+## Local chat attempt ownership
+
+This model follows the #961 browser change based on `30ee41d120b8f935d560b2c01e47ad21c703bcc8`.
+[HistoryChatAttempt.lean](./HistoryChatAttempt.lean) models the five state writes
+in [`startTurn`](../../frontend/src/features/character-chat/model/useChatStore.ts).
+A logical turn keeps its key and request body across retries under
+[SPEC §6.5](../../SPEC.md#65-streaming-response). Each accepted send and explicit
+retry installs a fresh object in the session's active slot. The model uses a
+distinct natural number for each object identity and assumes the store retains
+that reference until the attempt ends. Transport retries keep their captured
+attempt. Explicit UI cancellation still checks the expected logical ID. The
+model starts with one session's state. Transport parsing, view scope, and
+durable server writes have separate checks.
+
+`stale_history_is_inert` covers any finite sequence of callbacks from superseded
+attempts. `wrong_turn_completion_is_inert` covers acknowledgements with a
+mismatched logical key. In the old guard, a delayed delta from a cancelled
+attempt could pass the same-key comparison after an explicit retry and produce
+`old new`. The current state keeps `new`. A delayed transport retry also cannot
+clear text from the current attempt.
+
+The [store tests](../../frontend/src/features/character-chat/model/useChatStore.test.ts)
+keep the original retry and isolation selectors. They cover stale delta, retry,
+completion, and error callbacks after a cancellation or failure, with self and
+adopted identities and a parallel session. They also check late installation of
+a cancellation handle and the completion key. Run from `frontend`.
+
+```bash
+pnpm test src/features/character-chat/model/useChatStore.test.ts src/widgets/chat-panel/ui/ChatPanel.test.tsx
+pnpm test src/features/character-chat/model/useChatStore.test.ts -t 'ignores a cancelled attempt that delivers text after a same-key retry'
+```
 
 ## Executable source checks
 

@@ -570,6 +570,53 @@ mod tests {
             assert_eq!(session.canonical_events.len(), 2);
         }
 
+        let locations = [&known[0], &known[1], &new[0], &new[1]];
+        let mut permutations = 0;
+        for first in 0..4 {
+            for second in 0..4 {
+                for third in 0..4 {
+                    if first == second || first == third || second == third {
+                        continue;
+                    }
+                    let order = [first, second, third, 6 - first - second - third];
+                    source.locations = order.map(|index| locations[index].clone()).into();
+                    let mut candidate = state.clone();
+                    candidate
+                        .extend_world_source(&command(256), &source)
+                        .unwrap();
+                    let session = candidate.open_world().unwrap().unwrap();
+                    let mut expected = prior.context().locations.clone();
+                    expected.extend(
+                        order
+                            .into_iter()
+                            .filter(|&index| index >= 2)
+                            .map(|index| locations[index].definition.clone()),
+                    );
+                    assert_eq!(session.context().locations, expected, "{order:?}");
+                    assert_eq!(session.entry_context, prior.entry_context);
+                    assert_eq!(session.canonical_events[0], prior.canonical_events[0]);
+                    assert_eq!(session.canonical_events.len(), 2);
+
+                    for position in 0..4 {
+                        for invalid in [
+                            source.locations[(position + 1) % 4].clone(),
+                            location("late", "Late", vec![258]),
+                        ] {
+                            let mut malformed = source.clone();
+                            malformed.locations[position] = invalid;
+                            let mut candidate = state.clone();
+                            assert!(candidate
+                                .extend_world_source(&command(256), &malformed)
+                                .is_err());
+                            assert_eq!(candidate, state);
+                        }
+                    }
+                    permutations += 1;
+                }
+            }
+        }
+        assert_eq!(permutations, 24);
+
         let reject = |source: &WorldSourceDelta, reason| {
             let mut candidate = state.clone();
             let error = candidate

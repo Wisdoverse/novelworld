@@ -235,6 +235,11 @@ are skipped. Manual verification (`make verify`) and reusable release CI run
 the full suite. Docker image publication and portable builds retain their
 existing release/manual triggers.
 
+CI gives each triggered branch push its own concurrency group because the push
+selects checks from its before and after commits. A newer run for the same pull
+request still replaces the older run. Manual and release-tag runs are grouped by
+their event and ref.
+
 When CI selects Lean, the policy job runs `bash tools/lean/check.sh` after verifying
 the pinned Linux toolchain archive. Proof failures block the required aggregate
 check. The Lean result covers the proof models. Review that the models still
@@ -272,6 +277,10 @@ D20 rule generation. They check cadence, claim arguments, lease loss, and stoppi
 Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon_chunk`.
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
+
+The Canon stop tests also check unread replies, remaining budget, and unpublished state.
+Run `cargo test --locked -p novel-service --lib character_summary_` to check summary fallback.
+The summary tests check exact prompts, the last truncation, and remaining budget.
 
 Run the relationship validation matrix with
 `cargo test --locked -p novel-service relationship_validation_covers_complete_and_chunk_responses`.
@@ -368,6 +377,13 @@ It tests retries, timeout handling, restart deduplication and resolved notificat
 It removes only its project resources and makes no real receiver or provider call.
 It does not qualify operator receipt, paging or journey SLOs.
 
+The import ordering tests exercise the production batch, Canon, and character
+planners with bounded generated inputs. Use the existing commands in
+[Canon planning](tools/lean/Canon.md) and [character scan parts](tools/lean/Parts.md).
+Read those guides for the abstract batch and UTF-8 premises. The tests check
+local row and byte order, including intended character-scan overlap. Database
+packet sizes and provider outcomes require separate evidence.
+
 Run the bounded protocol models with Python 3, Java and curl:
 
 ```bash
@@ -414,6 +430,10 @@ stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
 
+In `repository_contracts`, use `delete_fixture_user` for terminal teardown
+of one fixture user. Keep deletions that exercise product behavior and any
+deletion followed by another operation explicit.
+
 Run retained-source replay checks with a loopback S3 fixture and the disposable
 PostgreSQL database below.
 
@@ -429,6 +449,13 @@ with one sample per JSON kind (null, boolean, number, string, array, object).
 SQL NULL and absent choice keys are separate cases from JSON null. This finite
 domain establishes the tested stored shapes. Arbitrary JSON semantics and
 concurrent migration safety need separate evidence.
+
+The lore backfill test exercises all eight survivor sets of three stored
+windows on that disposable PostgreSQL instance. It checks row identity,
+content, and tuple markers per chapter before and after replay. See
+[the lore backfill model](tools/lean/Catalog.md#lore-backfill) for the
+logical guard. The tuple checks cover this schedule and do not establish
+lock behavior under arbitrary interleavings.
 
 To run the Diagnostic budget properties, start and migrate the disposable
 PostgreSQL database shown in the integration test instructions below. Run the three test groups.
@@ -687,7 +714,10 @@ the home start button to exercise navigation. These checks cover route
 selection and initial mode in jsdom.
 
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
-changes. Run the PostgreSQL/Redis integration suite when changing persistence,
+changes. Wait for mounted toast and chat entry states before accessibility or
+geometry checks. Check transient notices through scan completion.
+
+Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:
 
 ```bash
