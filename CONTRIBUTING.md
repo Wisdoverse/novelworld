@@ -294,6 +294,13 @@ Run the branch retry property with
 It checks bounded response histories and reader authority before each retry.
 It uses local fixtures. PostgreSQL linearization and provider quality require separate evidence.
 
+Run `cargo test --locked -p narrative-service --lib world_turn_stops_at_first_rejection`
+and `cargo test --locked -p narrative-service --lib client_world_revision_is_the_claim`.
+The matrix checks which rejection wins when faults affect different stages.
+It checks exact claim failures and the journal, provider, commit, and memory boundaries.
+It uses in-memory repositories and a scripted provider. Database ordering
+and provider behavior require separate evidence.
+
 Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
 to check the SSE decoder and provider parsers at every byte split. This
 synthetic test checks cumulative token accounting and failure handling offline.
@@ -316,13 +323,25 @@ cargo test --locked -p agent-service --lib domain::services::memory_manager::tes
 ```
 
 Run the Agent chat lease tests for the heartbeat schedule and the blocked commit
-fence. They use Tokio's paused clock with the 30-second heartbeat interval and
-scripted chat and repository responses.
+fence. The paused Tokio clock uses the production 30-second heartbeat interval.
+The stream test combines zero through three granted renewals with a denial, a
+repository error, or a successful commit. It checks the provisional delta,
+exact renewal identity, terminal event and saved messages, then watches for
+late writes and renewals. The receiver-drop test separately checks that a
+healthy commit can finish without its receiver.
 
 ```bash
 cargo test --locked -p agent-service --lib nonstreaming_completion_keeps_its_lease_alive
 cargo test --locked -p agent-service --lib lease_loss_aborts_a_blocked_commit
+cargo test --locked -p agent-service --lib stream_waits_for_commit_and_survives_receiver_drop
 ```
+
+[TimingLease.lean](tools/lean/TimingLease.lean) models the corresponding
+`pending_operation_interrupted` and `terminal_trace` decisions. The test gate
+keeps completion pending when renewal fails. When both branches are ready,
+the biased guard can select completion first. The paused clock and repository
+double exercise these schedules without establishing real scheduling bounds,
+PostgreSQL commit visibility, or transport cancellation.
 
 Run the Agent chat revision histories with
 `cargo test --locked -p agent-service --lib chat_world_revision_histories`.
@@ -332,6 +351,11 @@ check the captured prompt, failed attempts, stream termination, and same-key ret
 They use a scripted model and a fixed sequence of context reads. Real
 PostgreSQL race coverage lives in the integration suite. Provider quality
 requires separate evidence.
+
+Run `cargo test --locked -p agent-service --lib chat_entry_rejection_histories`
+to exercise both chat entry paths against the same 12 rejection inputs.
+The matrix checks typed errors, claim timing and identity, failure disposition,
+and absence of model dispatch or message writes using scripted repositories.
 
 For monitoring configuration or notification changes, run:
 
@@ -347,6 +371,13 @@ It checks that the application fixture cannot reach the Alertmanager API.
 It tests retries, timeout handling, restart deduplication and resolved notifications.
 It removes only its project resources and makes no real receiver or provider call.
 It does not qualify operator receipt, paging or journey SLOs.
+
+The import ordering tests exercise the production batch, Canon, and character
+planners with bounded generated inputs. Use the existing commands in
+[Canon planning](tools/lean/Canon.md) and [character scan parts](tools/lean/Parts.md).
+Read those guides for the abstract batch and UTF-8 premises. The tests check
+local row and byte order, including intended character-scan overlap. Database
+packet sizes and provider outcomes require separate evidence.
 
 Run the bounded protocol models with Python 3, Java and curl:
 
@@ -393,6 +424,10 @@ projection attempts. A lost acknowledgement and a reader rewind can leave one
 stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
+
+In `repository_contracts`, use `delete_fixture_user` for terminal teardown
+of one fixture user. Keep deletions that exercise product behavior and any
+deletion followed by another operation explicit.
 
 Run retained-source replay checks with a loopback S3 fixture and the disposable
 PostgreSQL database below.

@@ -567,6 +567,30 @@ mod tests {
                 [1, 1, 1]
             );
         }
+        for (row_cap, arrays, headers) in [(128, CHAPTER_ARRAYS, 200), (512, CHUNK_ARRAYS, 80)] {
+            let exact = (1_usize << 20) - headers;
+            for oversize_first in [false, true] {
+                for adjustment in [-1, 0, 1] {
+                    let close = exact.checked_add_signed(adjustment).unwrap();
+                    let mut sizes = vec![1; row_cap + 1];
+                    sizes.extend([close - 1, exact + 1, 1, exact - 1]);
+                    let mut expected = vec![row_cap];
+                    if adjustment <= 0 {
+                        expected.push(2);
+                    } else {
+                        expected.extend([1, 1]);
+                    }
+                    expected.extend([1, 2]);
+                    if oversize_first {
+                        sizes.insert(0, exact + 1);
+                        expected.insert(0, 1);
+                    }
+                    let batches = batches(sizes.iter().copied().enumerate(), row_cap, arrays);
+                    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), expected);
+                    assert_eq!(batches.concat(), (0..sizes.len()).collect::<Vec<_>>());
+                }
+            }
+        }
         // A chapter with one byte more than the statement budget still goes alone.
         assert_eq!(
             batch_lengths(
