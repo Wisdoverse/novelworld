@@ -69,10 +69,11 @@ export async function settleChatPanel(chat: Locator): Promise<void> {
   })).toBe(true);
 }
 
-function isSettledToast(toast: Element): boolean {
+function isSettledToast({ toast, message }: { toast: Element; message: string }): boolean {
   const style = getComputedStyle(toast);
   return toast.isConnected
-    && toast.matches('[data-mounted="true"][data-front="true"][data-visible="true"][data-removed="false"]')
+    && toast.matches('[data-type="success"][data-mounted="true"][data-front="true"][data-visible="true"][data-removed="false"]')
+    && toast.querySelector('[data-title]')?.textContent === message
     && style.opacity === '1'
     && style.visibility === 'visible'
     && toast.getClientRects().length > 0;
@@ -82,11 +83,12 @@ export async function expectA11yWithSuccessToast(page: Page, message: string): P
   const toast = page.locator('[data-sonner-toast][data-type="success"]').filter({
     has: page.getByText(message, { exact: true }),
   });
-  const node = await toast.elementHandle();
-  await page.waitForFunction(isSettledToast, node, { timeout: 10_000 });
+  const node = await toast.elementHandle({ timeout: 10_000 });
+  const notice = { toast: node, message };
+  await page.waitForFunction(isSettledToast, notice, { timeout: 10_000 });
   await expectNoA11yViolations(page);
   // Check the original node once so a replacement or expired toast cannot pass.
-  expect(await node.evaluate(isSettledToast), 'Success toast remained visible through the scan').toBe(true);
+  expect(await page.evaluate(isSettledToast, notice), 'Success toast remained visible through the scan').toBe(true);
 }
 
 export async function expectNoA11yViolations(page: Page): Promise<void> {
