@@ -103,3 +103,34 @@ cargo test --locked -p novel-service --lib chinese_source_returns_unchanged_with
 The proofs do not establish platform UTF-8 classification, PostgreSQL
 bind encoding or transaction behavior, database completeness, or recognition
 quality.
+
+## Quotation repair
+
+[QuoteRepair.lean](./QuoteRepair.lean) follows `parse_chunk`,
+`validate_chunk`, and `repair_nonliteral` in the
+[Canon extractor](../../services/novel-service/src/domain/services/canon_story_extractor.rs).
+Issue #954 owns the parser performance experiment.
+The extractor's SHA-256 through the line before its test module is
+`f2b9d464b004863157703dea5ba17e489b003f42e3cb9f8256e0ce0a15cc85bb`.
+`reuse_projection` applies to any two consecutive lists of queries over
+one source. It gives the same ordered results as applying the same matcher
+with a fresh projection for each query. `first_error_after_repair` gives
+the same earliest error for eager repair and repair at validation time,
+when each check depends only on its own repaired field and the order stays
+the same. `original_span` proves that a contiguous range of source scalars
+determines an in-bounds interval that returns the original bytes. The model
+assumes Rust's UTF-8 decoder supplies the original bytes for each scalar.
+`normalized_prefix_index` identifies the same hit at the byte boundary in
+the normalized string and at the scalar index in its entries. The decoder
+must recover the kept scalars from that byte prefix. The witness with
+`界` shows why a three-byte prefix advances only one entry. The
+`normalization_loses_original_bytes` witness retains the comma between two
+matched characters in the source span.
+
+Run `lean -DwarningAsError=true tools/lean/QuoteRepair.lean`. The
+`evidence_repair_agrees_with_bounded_oracle` and
+`chunk_parser_repairs_all_evidence_fields_against_oracle` tests check actual
+matching, including first-hit and partial tie order, mixed-width UTF-8,
+and the parsed reply. `chunk_parser_preserves_first_rejection_with_multiple_faults`
+checks validation order when multiple checks would fail. The proof abstracts
+over the decoder, search algorithm, and parser checks.
