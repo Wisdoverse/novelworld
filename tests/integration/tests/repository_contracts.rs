@@ -446,14 +446,7 @@ fn transition(chapter: i32, rendered_narrative: impl Into<String>) -> NarrativeT
 #[tokio::test]
 async fn accepted_import_already_has_durable_chapters_and_claim() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("accepted-import-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "accepted-import").await;
 
     let handler = blocking_import_handler(&pool, None);
     let novel_id = handler
@@ -688,14 +681,7 @@ async fn shared_novel_has_private_shelves_progress_and_worlds() {
 #[tokio::test]
 async fn startup_recovery_claims_a_pending_import() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("startup-recovery-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "startup-recovery").await;
     let novel = Novel::create(user_id, "Startup recovery".into(), None);
     let chapter = Chapter::new(
         novel.id,
@@ -1447,14 +1433,7 @@ async fn durable_import_claim_is_recoverable_and_attempt_fenced() {
             .unwrap_or(0)
     };
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("durable-import-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "durable-import").await;
 
     let novel = Novel::create(user_id, "Durable import".into(), None);
     let chapters = vec![Chapter::new(
@@ -1682,15 +1661,8 @@ async fn seed_gapped_novel(
     novel_status: &str,
     job: Option<(&str, &str)>,
 ) -> (Uuid, Uuid) {
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(pool, "gapped-import").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("gapped-import-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, world_summary, genre, total_chapters, status) \
          VALUES ($1, $2, 'Gapped legacy novel', 'world', 'genre', 2, $3::novel_status)",
@@ -2899,14 +2871,7 @@ async fn complete_import_rejects_gapped_chapters_with_matching_count() {
 #[tokio::test]
 async fn import_character_snapshot_is_atomic_and_attempt_fenced() {
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("character-snapshot-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "character-snapshot").await;
 
     let novel = Novel::create(user_id, "Character snapshot".into(), None);
     let chapters = vec![Chapter::new(
@@ -3043,14 +3008,7 @@ async fn import_character_snapshot_is_atomic_and_attempt_fenced() {
 async fn source_file_cleanup_waits_for_shared_novel_deletion() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("source-file-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "source-file").await;
 
     let mut novel = Novel::create(user_id, "Stored source".into(), None);
     let object_key = format!("source-files/{user_id}/{}", novel.id);
@@ -3146,14 +3104,7 @@ async fn source_file_cleanup_waits_for_shared_novel_deletion() {
 async fn claimed_source_cleanup_fences_a_late_import_commit() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("source-race-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "source-race").await;
 
     let mut novel = Novel::create(user_id, "Cleanup race".into(), None);
     let object_key = format!("source-files/{user_id}/{}", novel.id);
@@ -3289,15 +3240,8 @@ async fn acceptance_failure_requeues_cleanup_after_a_late_put() {
 #[tokio::test]
 async fn canon_story_models_are_versioned_and_immutable() {
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "canon-contract").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("canon-contract-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 1, 'ready')",
@@ -4087,20 +4031,12 @@ async fn wait_for_blocked_query(pool: &PgPool, needle: &str) {
 #[tokio::test]
 async fn reading_progress_creation_and_identity_transition_are_atomic() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "progress-contract").await;
     let novel_id = Uuid::new_v4();
     let future_character_id = Uuid::new_v4();
     let visible_character_id = Uuid::new_v4();
     let unknown_character_id = Uuid::new_v4();
     let invalid_character_id = Uuid::new_v4();
-
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("progress-contract-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, deviation_mode) VALUES ($1, $2, $3, 5, 'creative')",
     )
@@ -4313,16 +4249,9 @@ async fn reading_progress_creation_and_identity_transition_are_atomic() {
 #[tokio::test]
 async fn permanent_candidate_buckets_bound_legacy_without_starving_uuid_v5() {
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "memory-buckets").await;
     let novel_id = Uuid::new_v4();
     let character_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("memory-buckets-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)")
         .bind(novel_id)
         .bind(user_id)
@@ -4396,18 +4325,11 @@ async fn permanent_candidate_buckets_bound_legacy_without_starving_uuid_v5() {
 #[tokio::test]
 async fn chat_history_is_scoped_by_the_committed_reader_identity() {
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "identity-history").await;
     let novel_id = Uuid::new_v4();
     let conversation_character_id = Uuid::new_v4();
     let reader_a = Uuid::new_v4();
     let reader_b = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("identity-history-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)")
         .bind(novel_id)
         .bind(user_id)
@@ -4829,18 +4751,10 @@ async fn production_repositories_match_fresh_schema() {
     let pool = connect_test_pool(4).await;
     assert!(PgReadinessProbe::new(pool.clone()).is_ready().await);
 
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "repository-contract").await;
     let novel_id = Uuid::new_v4();
     let chapter_id = Uuid::new_v4();
     let character_id = Uuid::new_v4();
-
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("repository-contract-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)")
         .bind(novel_id)
         .bind(user_id)
@@ -6596,15 +6510,8 @@ async fn production_repositories_match_fresh_schema() {
 #[tokio::test]
 async fn player_checkpoint_race_elects_exactly_one_timeline() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "player-race").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("player-race-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 2, 'ready')",
@@ -6669,15 +6576,8 @@ async fn player_checkpoint_race_elects_exactly_one_timeline() {
 #[tokio::test]
 async fn open_world_and_choice_race_linearizes_without_partial_commit() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "choice-world-race").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("choice-world-race-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 1, 'ready')",
@@ -6830,15 +6730,8 @@ async fn open_world_and_choice_race_linearizes_without_partial_commit() {
 #[tokio::test]
 async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "legacy-orphan-choice").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("legacy-orphan-choice-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 7, 'ready')",
@@ -7170,15 +7063,8 @@ async fn world_turn_complete_rechecks_durable_choice_projection() {
 }
 
 async fn seed_ready_novel(pool: &PgPool, email_prefix: &str, title: &str) -> (Uuid, Uuid) {
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(pool, email_prefix).await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("{email_prefix}-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 1, 'ready')",

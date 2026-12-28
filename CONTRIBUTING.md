@@ -425,7 +425,8 @@ stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
 
-In `repository_contracts`, use `delete_fixture_user` for terminal teardown
+In `repository_contracts`, use `insert_test_user` for standard user setup.
+Use `delete_fixture_user` for terminal teardown
 of one fixture user. Keep deletions that exercise product behavior and any
 deletion followed by another operation explicit.
 
