@@ -123,6 +123,9 @@ Record new evidence in the owning issue. Preserve the original commit and its
 parent. Name the predicate and its witness. Record the evidence class, bounds,
 and a counterexample or negative control. Keep mixed items open until each
 predicate has evidence.
+See [issue #1000](https://github.com/Wisdoverse/novelworld/issues/1000) for
+50 additional historical records from #767, spanning features, policy, and
+repairs. The records do not claim universal coverage.
 
 During the current private rapid-iteration phase,
 [human acceptance is not required](./docs/QUALIFICATION_POLICY.md#rapid-iteration-acceptance).
