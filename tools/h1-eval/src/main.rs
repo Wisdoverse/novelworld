@@ -3845,28 +3845,108 @@ mod tests {
     #[test]
     fn partial_event_mapping_is_valid_but_earns_no_complete_recall() {
         let (case, contract) = fixture_contract();
-        let mut value = valid_judge_value(&contract, false);
-        for (verdict, coverage) in [("match", 100), ("partial", 66)] {
-            value["event_verdicts"][0]["verdict"] = serde_json::json!(verdict);
-            let verdicts = parse_judge_verdicts(&value.to_string(), &contract).unwrap();
-            let report = live_report(
-                &case,
-                &case.recorded.extraction,
-                &case.recorded.canon,
-                4,
-                &verdicts,
-                JudgeTrace::default(),
-            )
-            .unwrap();
-            assert_eq!(report.coverage["events"], coverage);
-            assert_eq!(report.passed, verdict == "match");
+        let extraction = &case.recorded.extraction;
+        let canon = &case.recorded.canon;
+        assert_eq!(contract.expected_events, 3);
+        assert_eq!(contract.extracted_event_sequences.len(), 3);
+        let expected_sequences = [0, 1, 2].map(|i| case.expected.events[i].sequence);
+        let extracted_sequences = [0, 1, 2].map(|i| canon.content.events[i].sequence);
+        let pairs = [(0, 1), (0, 2), (1, 2)];
+        let actual = extraction.characters.len()
+            + extraction.relationships.len()
+            + canon.content.events.len()
+            + canon.content.world_rules.len();
+        let pristine = valid_judge_value(&contract, false);
+        let payload = semantic_judge_payload(&case, extraction, canon).unwrap();
+        let system = judge_request(&payload).unwrap().messages.remove(0).content;
+        let report_for = |verdicts: &JudgeVerdicts| {
+            live_report(&case, extraction, canon, 4, verdicts, JudgeTrace::default()).unwrap()
+        };
+        let mut accepted = 0;
+        let mut rejected = 0;
+        for encoding in 0..343 {
+            // Zero is absent; the first three mappings are complete and the last three partial.
+            let choices = [encoding / 49, (encoding / 7) % 7, encoding % 7];
+            let tokens = choices.map(|choice| (choice > 0).then(|| (choice - 1) % 3));
+            let complete = choices
+                .iter()
+                .filter(|&&choice| (1..=3).contains(&choice))
+                .count();
+            let mapped = tokens.iter().flatten().count();
+            let reuse = pairs
+                .iter()
+                .any(|&(i, j)| tokens[i].is_some() && tokens[i] == tokens[j]);
+            let mut value = pristine.clone();
+            for (i, token) in tokens.into_iter().enumerate() {
+                value["event_verdicts"][i]["verdict"] = serde_json::json!(match choices[i] {
+                    0 => "absent",
+                    1..=3 => "match",
+                    _ => "partial",
+                });
+                value["event_verdicts"][i]["matched_extracted_token"] =
+                    serde_json::json!(token.map(|index| fact_token("extracted-event", index)));
+            }
+            let mut probe = payload.clone();
+            probe["source"] = serde_json::json!(format!(
+                "{}\n{}",
+                payload["source"].as_str().unwrap(),
+                value["event_verdicts"]
+            ));
+            assert!(judge_request(&probe).unwrap().messages[0].content == system);
+            let result = parse_judge_verdicts(&value.to_string(), &contract);
+            if reuse {
+                assert_eq!(
+                    result.unwrap_err(),
+                    JudgeContractFailureKind::ExactToken,
+                    "{choices:?}"
+                );
+                rejected += 1;
+                continue;
+            }
+            accepted += 1;
+            let inversions = pairs
+                .iter()
+                .filter(|&&(i, j)| match (tokens[i], tokens[j]) {
+                    (Some(a), Some(b)) => {
+                        let expected = expected_sequences[i].cmp(&expected_sequences[j]);
+                        let actual = extracted_sequences[a].cmp(&extracted_sequences[b]);
+                        expected != actual && !expected.is_eq() && !actual.is_eq()
+                    }
+                    _ => false,
+                })
+                .count();
+            let report = report_for(&result.unwrap());
+            assert_eq!(report.fact_counts["events"].expected, 3);
+            assert_eq!(report.fact_counts["events"].extracted, 3);
             assert_eq!(
-                report.fact_counts["events"].matched_extracted,
-                contract.extracted_event_sequences.len()
+                report.fact_counts["events"].matched_expected, complete,
+                "{choices:?}"
             );
-            assert_eq!(report.precision_percent, 100);
-            assert_eq!(report.hallucination_percent, 0);
+            assert_eq!(
+                report.fact_counts["events"].matched_extracted, mapped,
+                "{choices:?}"
+            );
+            assert_eq!(usize::from(report.coverage["events"]), complete * 100 / 3);
+            assert_eq!(report.chronology_violations, inversions, "{choices:?}");
+            assert_eq!(
+                usize::from(report.precision_percent),
+                (actual - 3 + mapped) * 100 / actual
+            );
+            assert_eq!(
+                usize::from(report.hallucination_percent),
+                ((3 - mapped) * 100).div_ceil(actual)
+            );
+            assert_eq!(report.passed, complete == 3 && inversions == 0);
+
+            value["event_verdicts"].as_array_mut().unwrap().reverse();
+            let reordered = parse_judge_verdicts(&value.to_string(), &contract).unwrap();
+            assert_eq!(
+                serde_json::to_value(report_for(&reordered)).unwrap(),
+                serde_json::to_value(report).unwrap(),
+                "{choices:?}"
+            );
         }
+        assert_eq!((accepted, rejected), (139, 204));
     }
 
     #[test]

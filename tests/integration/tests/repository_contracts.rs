@@ -2665,14 +2665,37 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
         .unwrap()
     };
 
+    let expire = async |id| {
+        assert_eq!(
+            sqlx::query("UPDATE novel_import_jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE novel_id = $1")
+                .bind(id).execute(&pool).await.unwrap().rows_affected(),
+            1
+        );
+    };
     #[derive(Debug)]
     enum Ending {
         Complete,
         Expire,
         Fail,
+        RenewAfterExpiry,
     }
-    for ending in [Ending::Complete, Ending::Expire, Ending::Fail] {
-        let novel = Novel::create(user_id, format!("Budget ceiling: {ending:?}"), None);
+    assert_eq!(MAX_IMPORT_ATTEMPTS, 3);
+    let histories = (0..4).flat_map(|expired_prefix| {
+        [
+            Ending::Complete,
+            Ending::Expire,
+            Ending::Fail,
+            Ending::RenewAfterExpiry,
+        ]
+        .into_iter()
+        .map(move |ending| (expired_prefix, ending))
+    });
+    for (expired_prefix, ending) in histories {
+        let novel = Novel::create(
+            user_id,
+            format!("Budget ceiling: {expired_prefix} {ending:?}"),
+            None,
+        );
         let id = novel.id;
         let chapter = Chapter::new(
             id,
@@ -2685,10 +2708,14 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
         for expected_attempt in 1..MAX_IMPORT_ATTEMPTS {
             let claim = repo.claim_import(id, user_id).await.unwrap().unwrap();
             assert_eq!(claim.attempt, expected_attempt);
-            assert!(repo
-                .fail_import(id, claim.attempt, "seeded_failure", "seeded")
-                .await
-                .unwrap());
+            if expired_prefix & (1 << (expected_attempt - 1)) != 0 {
+                expire(id).await;
+            } else {
+                assert!(repo
+                    .fail_import(id, claim.attempt, "seeded_failure", "seeded")
+                    .await
+                    .unwrap());
+            }
         }
         let final_claim = repo.claim_import(id, user_id).await.unwrap().unwrap();
         assert_eq!(final_claim.attempt, MAX_IMPORT_ATTEMPTS);
@@ -2704,15 +2731,50 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
             live,
             "a missed claim must preserve the live final lease and novel"
         );
-        assert!(!contender
-            .renew_import(id, final_claim.attempt - 1)
-            .await
-            .unwrap());
+        for stale in 1..final_claim.attempt {
+            assert!(!contender.renew_import(id, stale).await.unwrap());
+            assert_eq!(
+                read_state(id).await,
+                live,
+                "stale renewal for attempt {stale}"
+            );
+            assert!(!contender
+                .fail_import(id, stale, "stale_failure", "stale")
+                .await
+                .unwrap());
+            assert_eq!(
+                read_state(id).await,
+                live,
+                "stale failure for attempt {stale}"
+            );
+        }
         assert!(repo.renew_import(id, final_claim.attempt).await.unwrap());
         assert!(read_state(id).await.lease_expires_at.unwrap() >= live_lease);
 
+        if matches!(ending, Ending::RenewAfterExpiry) {
+            expire(id).await;
+            let expired = read_state(id).await;
+            assert!(repo.renew_import(id, final_claim.attempt).await.unwrap());
+            let renewed = read_state(id).await;
+            assert!(renewed.lease_expires_at > expired.lease_expires_at);
+            assert!(renewed.lease_expires_at >= Some(live_lease));
+            assert_eq!(
+                renewed,
+                ImportState {
+                    lease_expires_at: renewed.lease_expires_at,
+                    job_updated_at: renewed.job_updated_at,
+                    ..expired
+                }
+            );
+            assert!(contender.claim_import(id, user_id).await.unwrap().is_none());
+            assert_eq!(
+                read_state(id).await,
+                renewed,
+                "renewed lease survives claim"
+            );
+        }
         match ending {
-            Ending::Complete => {
+            Ending::Complete | Ending::RenewAfterExpiry => {
                 let characters = CharacterPgRepository::new(pool.clone());
                 let character =
                     Character::new(id, "Final-attempt hero".into(), CharacterRole::Protagonist);
@@ -2746,8 +2808,7 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
                 continue;
             }
             Ending::Expire => {
-                sqlx::query("UPDATE novel_import_jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE novel_id = $1")
-                    .bind(id).execute(&pool).await.unwrap();
+                expire(id).await;
                 assert!(repo
                     .recoverable_imports(100)
                     .await
@@ -2779,6 +2840,12 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
             terminal.parse_error.as_deref(),
             Some(IMPORT_BUDGET_EXHAUSTED_MESSAGE)
         );
+        assert!(!repo.renew_import(id, final_claim.attempt).await.unwrap());
+        assert_eq!(
+            read_state(id).await,
+            terminal,
+            "exhaustion fences the final token"
+        );
         assert!(!repo
             .recoverable_imports(100)
             .await
@@ -2795,6 +2862,7 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
                 .to_string(),
             IMPORT_BUDGET_EXHAUSTED_MESSAGE
         );
+        assert_eq!(read_state(id).await, terminal);
     }
 }
 
@@ -8050,27 +8118,34 @@ async fn world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims() {
         .bind(claim.id)
         .fetch_one(&pool)
     };
+    let wrong_turn = Uuid::new_v4();
+    let confirm = || async {
+        let mut exact = None;
+        for mask in 0..8 {
+            let result = repo
+                .confirm_turn(
+                    [user_id, other_user_id][mask & 1],
+                    [novel_id, other_novel_id][(mask >> 1) & 1],
+                    [claim.id, wrong_turn][(mask >> 2) & 1],
+                )
+                .await
+                .unwrap();
+            if mask == 0 {
+                exact = Some(result.expect("exact scope must see the turn"));
+            } else {
+                assert!(
+                    result.is_none(),
+                    "scope mismatch {mask:03b} returned a turn"
+                );
+            }
+        }
+        exact.unwrap()
+    };
     let before = snapshot().await.unwrap();
-    let confirmation = repo
-        .confirm_turn(user_id, novel_id, claim.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let confirmation = confirm().await;
     assert_eq!(confirmation.status, WorldTurnStatus::InProgress);
     assert_eq!(confirmation.memory_projection_status, None);
     assert_eq!(confirmation.source_chapter_high_water, Some(2));
-    for (owner, novel, turn) in [
-        (other_user_id, novel_id, claim.id),
-        (user_id, other_novel_id, claim.id),
-        (other_user_id, other_novel_id, claim.id),
-        (user_id, novel_id, Uuid::new_v4()),
-    ] {
-        assert!(repo
-            .confirm_turn(owner, novel, turn)
-            .await
-            .unwrap()
-            .is_none());
-    }
     assert_eq!(snapshot().await.unwrap(), before);
 
     assert!(repo
@@ -8079,11 +8154,7 @@ async fn world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims() {
         .unwrap());
     let failed = snapshot().await.unwrap();
     for _ in 0..2 {
-        let confirmation = repo
-            .confirm_turn(user_id, novel_id, claim.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let confirmation = confirm().await;
         assert_eq!(confirmation.status, WorldTurnStatus::Failed);
         assert_eq!(confirmation.memory_projection_status, None);
         assert_eq!(
@@ -8094,14 +8165,7 @@ async fn world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims() {
     assert_eq!(snapshot().await.unwrap(), failed);
     assert_eq!(world_turn_acquire(&repo, &claim).await, attempt + 1);
     let reclaimed = snapshot().await.unwrap();
-    assert_eq!(
-        repo.confirm_turn(user_id, novel_id, claim.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        WorldTurnStatus::InProgress
-    );
+    assert_eq!(confirm().await.status, WorldTurnStatus::InProgress);
     assert_eq!(snapshot().await.unwrap(), reclaimed);
 
     sqlx::query("DELETE FROM users WHERE id = ANY($1)")
@@ -9039,8 +9103,23 @@ async fn world_turn_failed_key_reclaim_preserves_live_other_owner() {
 #[tokio::test]
 async fn world_turn_generated_journals_rebuild_each_reader_state() {
     let pool = connect_test_pool(4).await;
-    let (owner, novel) = seed_ready_novel(&pool, "world-turn", "World turn contract").await;
-    let reader = insert_test_user(&pool, "world-turn-reader").await;
+    let mut count = 0;
+    for mask in 0_u8..128 {
+        if mask.count_ones() == 3 {
+            check_reader_journal_order(
+                &pool,
+                std::array::from_fn(|step| usize::from((mask >> step) & 1)),
+            )
+            .await;
+            count += 1;
+        }
+    }
+    assert_eq!(count, 35);
+}
+
+async fn check_reader_journal_order(pool: &sqlx::PgPool, order: [usize; 7]) {
+    let (owner, novel) = seed_ready_novel(pool, "world-turn", "World turn contract").await;
+    let reader = insert_test_user(pool, "world-turn-reader").await;
     let catalog = NovelPgRepository::new(pool.clone());
     for user in [owner, reader] {
         catalog
@@ -9063,7 +9142,7 @@ async fn world_turn_generated_journals_rebuild_each_reader_state() {
     let mut histories: [Vec<(WorldTurnClaim, WorldTurnResult)>; 2] = [Vec::new(), Vec::new()];
 
     // Interleave distinct clocks and leave the other reader's projection pending.
-    for index in [0, 1, 1, 0, 1, 0, 0] {
+    for index in order {
         let user = users[index];
         let turn = histories[index].len();
         let other = 1 - index;
@@ -9239,6 +9318,23 @@ async fn world_turn_generated_journals_rebuild_each_reader_state() {
     for (index, mut rebuilt) in checkpoints.into_iter().enumerate() {
         let journal = repo.journal(users[index], novel, 100).await.unwrap();
         assert_eq!(journal.len(), histories[index].len());
+        for limit in 1..histories[index].len() {
+            assert_eq!(
+                repo.journal(users[index], novel, limit)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|entry| (entry.turn_number, entry.turn_id))
+                    .collect::<Vec<_>>(),
+                histories[index]
+                    .iter()
+                    .enumerate()
+                    .skip(histories[index].len() - limit)
+                    .map(|(offset, (request, _))| (offset as i64 + 1, request.id))
+                    .collect::<Vec<_>>(),
+                "reader {index}, limit {limit}, order {order:?}",
+            );
+        }
         for (offset, (entry, (request, completed))) in
             journal.iter().zip(&histories[index]).enumerate()
         {
@@ -9296,7 +9392,7 @@ async fn world_turn_generated_journals_rebuild_each_reader_state() {
     sqlx::query("DELETE FROM users WHERE id = $1 OR id = $2")
         .bind(reader)
         .bind(owner)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
 }
@@ -10450,90 +10546,198 @@ async fn source_wait_for_database_lock(observer: &PgPool, name: &str) {
     }).await.expect("first writer must actually be waiting on the held world authority");
 }
 
+async fn hold_source_race_authority(
+    pool: &PgPool,
+    user: Uuid,
+    novel: Uuid,
+) -> sqlx::Transaction<'_, sqlx::Postgres> {
+    let mut guard = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM world_states WHERE user_id=$1 AND novel_id=$2 FOR UPDATE")
+        .bind(user)
+        .bind(novel)
+        .execute(&mut *guard)
+        .await
+        .unwrap();
+    guard
+}
+
+async fn queue_source_race_writers(
+    pool: &PgPool,
+    first: &str,
+    second: &str,
+    release_second: &tokio::sync::Semaphore,
+) {
+    source_wait_for_database_lock(pool, first).await;
+    release_second.add_permits(1);
+    source_wait_for_database_lock(pool, second).await;
+}
+
 #[tokio::test]
 async fn world_source_deterministic_database_queue_proves_both_admission_reservation_orders() {
     use narrative_service::domain::entities::world_source::{WorldSourceCommand, WorldSourceError};
     let pool = connect_test_pool(4).await;
-    for source_first in [true, false] {
+    let source_expectations = [
+        (None, true, false),
+        (Some(1), false, false),
+        (Some(2), true, false),
+        (Some(3), false, true),
+        (Some(4), false, false),
+    ];
+    let histories = [true, false].into_iter().flat_map(|source_first| {
+        [0, 1].into_iter().flat_map(move |expected_turn| {
+            source_expectations.into_iter().map(
+                move |(expected_source, turn_first_grants, source_first_grants)| {
+                    let grants = if source_first {
+                        source_first_grants
+                    } else {
+                        turn_first_grants
+                    };
+                    (
+                        source_first,
+                        expected_turn,
+                        expected_source,
+                        expected_turn == 0 && grants,
+                    )
+                },
+            )
+        })
+    });
+    let (mut acquired, mut stale, mut admitted, mut busy, mut both) = (0, 0, 0, 0, 0);
+    for (source_first, expected_turn, expected_source, should_grant) in histories {
         let (user, novel, _) = seed_world_turn(&pool).await;
         let source_name = format!("nw467-source-{}", Uuid::new_v4());
         let turn_name = format!("nw467-turn-{}", Uuid::new_v4());
         let source_pool = source_race_pool(&source_name).await;
         let turn_pool = source_race_pool(&turn_name).await;
-        let mut guard = pool.begin().await.unwrap();
-        sqlx::query("SELECT 1 FROM world_states WHERE user_id=$1 AND novel_id=$2 FOR UPDATE")
-            .bind(user)
-            .bind(novel)
-            .execute(&mut *guard)
-            .await
-            .unwrap();
+        let guard = hold_source_race_authority(&pool, user, novel).await;
         let source_gate = Arc::new(tokio::sync::Semaphore::new(usize::from(source_first)));
         let turn_gate = Arc::new(tokio::sync::Semaphore::new(usize::from(!source_first)));
+        let operation_id = Uuid::new_v4();
+        let command = WorldSourceCommand {
+            expected_turn_number: 0,
+            expected_source_chapter: 2,
+            target_chapter: 3,
+        };
+        let request = command.clone();
         let gate = source_gate.clone();
         let source = tokio::spawn(async move {
             gate.acquire().await.unwrap().forget();
             PgWorldStateRepository::new(source_pool)
-                .extend_world_source(
-                    Uuid::new_v4(),
-                    user,
-                    novel,
-                    &WorldSourceCommand {
-                        expected_turn_number: 0,
-                        expected_source_chapter: 2,
-                        target_chapter: 3,
-                    },
-                    &source_delta_at(2),
-                )
+                .extend_world_source(operation_id, user, novel, &request, &source_delta_at(2))
                 .await
         });
+        let mut claim = world_turn_claim_at(user, novel, expected_turn);
+        claim.expected_source_chapter = expected_source;
+        let submitted = claim.clone();
         let gate = turn_gate.clone();
         let turn = tokio::spawn(async move {
             gate.acquire().await.unwrap().forget();
             PgWorldTurnRepository::new(turn_pool)
-                .begin_turn(&world_turn_claim(user, novel))
+                .begin_turn(&submitted)
                 .await
         });
-        source_wait_for_database_lock(
-            &pool,
-            if source_first {
-                &source_name
-            } else {
-                &turn_name
-            },
-        )
-        .await;
-        if source_first {
-            turn_gate.add_permits(1);
+        let (first, second, release_second) = if source_first {
+            (&source_name, &turn_name, &turn_gate)
         } else {
-            source_gate.add_permits(1);
-        }
-        source_wait_for_database_lock(
-            &pool,
-            if source_first {
-                &turn_name
-            } else {
-                &source_name
-            },
-        )
-        .await;
+            (&turn_name, &source_name, &source_gate)
+        };
+        queue_source_race_writers(&pool, first, second, release_second).await;
         guard.commit().await.unwrap();
         let (source, turn) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             (source.await.unwrap(), turn.await.unwrap().unwrap())
         })
         .await
         .expect("both exact database queue orders must finish");
-        if source_first {
-            source.unwrap();
-            assert!(matches!(turn, BeginWorldTurn::Stale));
-        } else {
-            assert!(matches!(
-                source.unwrap_err().downcast_ref::<WorldSourceError>(),
-                Some(WorldSourceError::Busy)
-            ));
-            assert!(matches!(turn, BeginWorldTurn::Acquired { .. }));
+        let should_admit = source_first || !should_grant;
+        let history = (source_first, expected_turn, expected_source);
+        match (should_grant, turn) {
+            (
+                true,
+                BeginWorldTurn::Acquired {
+                    claim: granted,
+                    attempt,
+                },
+            ) => {
+                assert_eq!((*granted, attempt), (claim.clone(), 1), "{history:?}");
+                acquired += 1;
+            }
+            (false, BeginWorldTurn::Stale) => stale += 1,
+            (_, wrong) => panic!("unexpected reservation {wrong:?} for {history:?}"),
         }
+        if should_admit {
+            let operation = source.unwrap();
+            assert_eq!(operation.operation_id, operation_id, "{history:?}");
+            assert_eq!((operation.user_id, operation.novel_id), (user, novel));
+            assert_eq!(operation.command, command);
+            admitted += 1;
+            both += usize::from(should_grant);
+        } else {
+            assert!(
+                matches!(
+                    source.unwrap_err().downcast_ref::<WorldSourceError>(),
+                    Some(WorldSourceError::Busy)
+                ),
+                "{history:?}"
+            );
+            busy += 1;
+        }
+
+        let operations: Vec<(Uuid, i64, i32, i32)> = sqlx::query_as(
+            "SELECT id, expected_turn_number, previous_source_chapter, source_chapter
+             FROM world_source_operations WHERE user_id=$1 AND novel_id=$2",
+        )
+        .bind(user)
+        .bind(novel)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            operations,
+            should_admit.then_some((operation_id, 0, 2, 3)).as_slice(),
+            "{history:?}",
+        );
+        let turns: Vec<(Uuid, i64, Option<i32>, String, i64)> = sqlx::query_as(
+            "SELECT id, expected_turn_number, expected_source_chapter, status, attempt
+             FROM world_turns WHERE user_id=$1 AND novel_id=$2",
+        )
+        .bind(user)
+        .bind(novel)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            turns,
+            should_grant
+                .then_some((
+                    claim.id,
+                    expected_turn,
+                    expected_source,
+                    "in_progress".into(),
+                    1
+                ))
+                .as_slice(),
+            "{history:?}",
+        );
+        let state = PgWorldStateRepository::new(pool.clone())
+            .get(user, novel)
+            .await
+            .unwrap()
+            .unwrap();
+        let session = state.open_world().unwrap().unwrap();
+        assert_eq!(
+            session.context().unlocked_through_chapter,
+            if should_admit { 3 } else { 2 },
+            "{history:?}"
+        );
+        assert_eq!(
+            session.source_context.is_some(),
+            should_admit,
+            "{history:?}"
+        );
+        assert_eq!(session.turn_number, 0, "{history:?}");
         delete_fixture_user(&pool, user).await;
     }
+    assert_eq!((acquired, stale, admitted, busy, both), (3, 17, 18, 2, 1));
 }
 
 #[tokio::test]
@@ -10555,13 +10759,7 @@ async fn world_source_complete_and_expired_reclaim_database_queue_has_no_reverse
         let complete_name = format!("nw467-complete-{}", Uuid::new_v4());
         let reclaim_pool = source_race_pool(&reclaim_name).await;
         let complete_pool = source_race_pool(&complete_name).await;
-        let mut guard = pool.begin().await.unwrap();
-        sqlx::query("SELECT 1 FROM world_states WHERE user_id=$1 AND novel_id=$2 FOR UPDATE")
-            .bind(user)
-            .bind(novel)
-            .execute(&mut *guard)
-            .await
-            .unwrap();
+        let guard = hold_source_race_authority(&pool, user, novel).await;
         let reclaim_gate = Arc::new(tokio::sync::Semaphore::new(usize::from(reclaim_first)));
         let complete_gate = Arc::new(tokio::sync::Semaphore::new(usize::from(!reclaim_first)));
         let gate = reclaim_gate.clone();
@@ -10579,29 +10777,12 @@ async fn world_source_complete_and_expired_reclaim_database_queue_has_no_reverse
                 .complete_turn(&claim, attempt, &world_turn_transition(), &context)
                 .await
         });
-        source_wait_for_database_lock(
-            &pool,
-            if reclaim_first {
-                &reclaim_name
-            } else {
-                &complete_name
-            },
-        )
-        .await;
-        if reclaim_first {
-            complete_gate.add_permits(1);
+        let (first, second, release_second) = if reclaim_first {
+            (&reclaim_name, &complete_name, &complete_gate)
         } else {
-            reclaim_gate.add_permits(1);
-        }
-        source_wait_for_database_lock(
-            &pool,
-            if reclaim_first {
-                &complete_name
-            } else {
-                &reclaim_name
-            },
-        )
-        .await;
+            (&complete_name, &reclaim_name, &reclaim_gate)
+        };
+        queue_source_race_writers(&pool, first, second, release_second).await;
         guard.commit().await.unwrap();
         let (reclaim, complete) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             (reclaim.await.unwrap().unwrap(), complete.await.unwrap())

@@ -5165,17 +5165,35 @@ async fn assert_projection_recovery_stops(worker: tokio::task::JoinHandle<()>) {
         .unwrap();
 }
 
+async fn assert_projection_recovery_stops_after_ticks(close: bool) {
+    for ticks in [1, 3, 4] {
+        let fixture = Arc::new(ToctouFixture::new(false));
+        let (stop, stopped) = watch::channel(false);
+        let worker = Arc::new(fixture.handler()).spawn_memory_projection_recovery(stopped);
+        for tick in 1..=ticks {
+            let delay = if tick == 1 { 1 } else { 30 };
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), tick);
+        }
+
+        let _sender = if close {
+            drop(stop);
+            None
+        } else {
+            stop.send(true).unwrap();
+            Some(stop)
+        };
+        assert_projection_recovery_stops(worker).await;
+        assert_eq!(
+            fixture.rotate_projection_calls.load(Ordering::SeqCst),
+            ticks
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn projection_recovery_stops_after_the_signal() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let (stop, stopped) = watch::channel(false);
-    let worker = Arc::new(fixture.handler()).spawn_memory_projection_recovery(stopped);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), 1);
-
-    stop.send(true).unwrap();
-    assert_projection_recovery_stops(worker).await;
-    assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), 1);
+    assert_projection_recovery_stops_after_ticks(false).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -5192,14 +5210,7 @@ async fn projection_recovery_with_a_signalled_receiver_starts_no_pass() {
 
 #[tokio::test(start_paused = true)]
 async fn projection_recovery_stops_when_the_sender_is_dropped() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let (stop, stopped) = watch::channel(false);
-    let worker = Arc::new(fixture.handler()).spawn_memory_projection_recovery(stopped);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    drop(stop);
-    assert_projection_recovery_stops(worker).await;
-    assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), 1);
+    assert_projection_recovery_stops_after_ticks(true).await;
 }
 
 #[tokio::test]

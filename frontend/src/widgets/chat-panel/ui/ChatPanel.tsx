@@ -91,7 +91,6 @@ export function ChatPanel({
   const sessionKey = chatSessionKey(character.id, readerIdentityScope);
   const sessionMessages = useChatStore(state => state.messages[sessionKey]) ?? EMPTY_MESSAGES;
   const rawStreamText = useChatStore(state => state.streamingText[sessionKey]) || '';
-  const isCharacterStreaming = useChatStore(state => state.isStreaming[sessionKey]) || false;
   const activeTurn = useChatStore(state => state.activeTurn[sessionKey]);
   const failedTurn = useChatStore(state => state.failedTurn[sessionKey]);
   const activeTurnIdRef = useRef(activeTurn?.turnId);
@@ -122,7 +121,7 @@ export function ChatPanel({
   const historyContextChanged = chatViewNeedsRefresh(getApiErrorCode(history.error));
   const hasContextConflict = Boolean(failedContextTurnId || historyContextChanged);
   const contextBlocked = hasContextConflict || contextRecovery !== null;
-  const isCurrentlyStreaming = isCharacterStreaming && activeTurnMatchesView && canReadHistory && !contextBlocked;
+  const isCurrentlyStreaming = activeTurnMatchesView && canReadHistory && !contextBlocked;
   const currentStreamText = isCurrentlyStreaming ? rawStreamText : '';
   const hasUnresolvedTurn = activeTurn !== undefined || failedTurn !== undefined;
   const charMessages = characterMatchesNovel && canReadHistory && !contextBlocked

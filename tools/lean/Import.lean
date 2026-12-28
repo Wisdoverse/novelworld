@@ -126,6 +126,24 @@ theorem publication_terminal (done : s.job = .completed) :
   | cons action rest ih =>
     simpa [run, completed_step_fixed (cap := cap) (action := action) done] using ih
 
+theorem exhausted_step_fixed (done : s.job = .exhausted) : step cap s action = s := by
+  cases action <;> simp [step, claimable, owns, done]
+
+theorem exhaustion_terminal (done : s.job = .exhausted) :
+    run cap s actions = s := by
+  induction actions with
+  | nil => rfl
+  | cons action rest ih =>
+    simpa [run, exhausted_step_fixed (cap := cap) (action := action) done] using ih
+
+theorem final_expiry_order (expired : s.job = .expired) (atCap : s.attempt = cap) :
+    run cap s [.renew s.attempt, .claim, .exhaust] = { s with job := .live } ∧
+    run cap s [.claim, .exhaust, .renew s.attempt] = { s with job := .exhausted } := by
+  simp [run, step, claimable, owns, expired, atCap]
+
+example : run 3 ⟨.expired, .chapters, 3, false⟩ [.renew 3, .claim, .exhaust] =
+    ⟨.live, .chapters, 3, false⟩ := by decide
+
 theorem renewed_before_takeover (expired : s.job = .expired) :
     (step cap s (.renew s.attempt)).job = .live := by
   simp [step, owns, expired]
