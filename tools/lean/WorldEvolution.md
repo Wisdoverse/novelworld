@@ -62,7 +62,7 @@ the complete stored check and rejects substituting one for the other.
 Settlement can produce template fallback from pending and always retains
 a resolved adjudication. See
 [`ActionCheck`, settlement and resolution](../../services/narrative-service/src/domain/entities/game_rules.rs#L378-L576)
-and [the completion equality check](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L495-L570).
+and [the completion equality check](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L476-L551).
 
 The [transition parser](../../services/narrative-service/src/domain/entities/world_session.rs#L523-L619)
 clears every proposed player effect and canonical override after a failed
@@ -106,13 +106,13 @@ A supplied chapter must equal the effective chapter in either schema.
 Replay of the full completed trace from a checkpoint produces the same
 projected world as the original serial run. The fold uses each stored
 transition and retains its exact frozen check record, with no new generation
-or roll. The repository's [journal query](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L687-L715)
+or roll. The repository's [journal query](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L668-L696)
 returns the latest bounded page of completed turns in ascending order.
 Replay needs the full segment after its checkpoint. The model covers one
 source segment, and source admission requires a new checkpoint or the
 exact corresponding admission event. In arbitrary interleavings, a
 reader observes only the operations scoped to that user and novel.
-[A status read](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L186-L237)
+[A status read](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L167-L218)
 looks up the scoped key, returns only status, relevant projection state and
 the source high-water, and leaves both world and status stores unchanged.
 The API checks ownership and saved progress before the read and rechecks
