@@ -102,6 +102,29 @@ cargo test --locked -p llm-client --lib embedding_honors_retry_after_and_records
 cargo test --locked -p llm-client --lib retry_delay_cannot_outlive_the_total_deadline
 ```
 
+## H4 projection recovery
+
+The 90-second deadline starts at the monotonic sample from the start of
+the first successful Agent readiness probe. The recovery poll requires
+a `saved` result observed at or before that deadline. It rounds the
+accepted elapsed time only when producing the millisecond report.
+[Qualification policy at the source baseline](https://github.com/Wisdoverse/novelworld/blob/aa3d525c66b7280a3cabac73b5a98397bf32abca/docs/QUALIFICATION_POLICY.md#L768).
+
+`projectionObservation_accepts_iff` characterizes the inclusive decision
+for arbitrary integer microsecond samples and any report conversion. The witness rejects an
+observation at 90.0004 seconds even though it rounds to 90,000 ms. The
+model abstracts finite monotonic samples and excludes Python floating
+point and tie-rounding behavior. The direct Python regression exercises
+adjacent floating-point values and the polling sequence. The separate
+orchestration exercise on #1006 checks observation before replay.
+A late read gives no evidence about when the database transition itself
+occurred.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 tests/e2e/diagnostic_journey_test.py DiagnosticJourneyTest.test_projection_recovery_observes_unrounded_deadline
+lean -DwarningAsError=true tools/lean/TimingRetry.lean
+```
+
 ## Proof controls
 
 | Fault in a disposable model copy | Check that rejects it |
