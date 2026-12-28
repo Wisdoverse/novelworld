@@ -1,0 +1,65 @@
+import Init
+
+namespace WorldBusyRecovery
+
+structure Revision where
+  turn : Nat
+  source : Nat
+  timestamp : Nat
+  recoverable : Bool
+  deriving DecidableEq
+
+def newer (cached incoming : Revision) : Bool :=
+  decide (incoming.turn < cached.turn ∨ incoming.source < cached.source ∨
+    incoming.timestamp < cached.timestamp)
+
+structure Cache where
+  view : Revision
+  bootstrapMayPublish : Bool
+  deriving DecidableEq
+
+def finishBootstrap (cache : Cache) (old : Revision) : Cache :=
+  if cache.bootstrapMayPublish then ⟨old, false⟩ else cache
+
+def recoverBusy (cache : Cache) (reply : Option Revision) (inScope : Bool) : Cache :=
+  match reply with
+  | none => cache
+  | some incoming =>
+      if inScope && !newer cache.view incoming then ⟨incoming, false⟩ else cache
+
+theorem cancelled_bootstrap_cannot_overwrite (cache : Cache) (old confirmed : Revision)
+    (eligible : newer cache.view confirmed = false) :
+    finishBootstrap (recoverBusy cache (some confirmed) true) old = ⟨confirmed, false⟩ := by
+  simp [recoverBusy, finishBootstrap, eligible]
+
+theorem early_bootstrap_can_be_replaced (cache : Cache) (old confirmed : Revision)
+    (pending : cache.bootstrapMayPublish = true) (eligible : newer old confirmed = false) :
+    recoverBusy (finishBootstrap cache old) (some confirmed) true = ⟨confirmed, false⟩ := by
+  simp [recoverBusy, finishBootstrap, pending, eligible]
+
+theorem newer_cache_is_preserved (cache : Cache) (confirmed : Revision)
+    (advanced : newer cache.view confirmed = true) :
+    recoverBusy cache (some confirmed) true = cache := by
+  simp [recoverBusy, advanced]
+
+theorem failed_refresh_does_not_cancel (cache : Cache) (old : Revision) :
+    finishBootstrap (recoverBusy cache none true) old = finishBootstrap cache old := rfl
+
+def permitsAdmission (locked terminal : Bool) (turnSource : Option Nat)
+    (entrySource currentSource : Nat) : Bool :=
+  !locked && terminal && decide (turnSource.getD entrySource = currentSource)
+
+theorem old_turn_cannot_admit_after_expansion (turnSource : Option Nat)
+    (entrySource currentSource : Nat) (advanced : turnSource.getD entrySource < currentSource) :
+    permitsAdmission false true turnSource entrySource currentSource = false := by
+  simp [permitsAdmission, Nat.ne_of_lt advanced]
+
+example : permitsAdmission false true none 1 2 = false ∧
+    permitsAdmission false true (some 2) 1 2 = true := by decide
+
+private def startup : Cache := ⟨⟨19, 1, 0, false⟩, true⟩
+example :
+    let confirmed := recoverBusy startup (some ⟨19, 1, 0, true⟩) true
+    (finishBootstrap confirmed startup.view).view.recoverable = true := by decide
+
+end WorldBusyRecovery
