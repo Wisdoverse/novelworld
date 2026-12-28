@@ -66,8 +66,8 @@ async fn missing_control_url_child() {
     assert_eq!(provider.count(), 0);
 }
 
-struct LocalHttp {
-    origin: String,
+pub(super) struct LocalHttp {
+    pub(super) origin: String,
     requests: Arc<Mutex<Vec<Value>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -87,6 +87,14 @@ impl LocalHttp {
 
     async fn start_with_delay(
         delay: Duration,
+        reply: impl Fn(&str, &Value) -> Option<(u16, &'static str, Vec<u8>)> + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_with_delay_and_retry_after(delay, 0, reply).await
+    }
+
+    pub(super) async fn start_with_delay_and_retry_after(
+        delay: Duration,
+        retry_after: u64,
         reply: impl Fn(&str, &Value) -> Option<(u16, &'static str, Vec<u8>)> + Send + Sync + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -154,7 +162,7 @@ impl LocalHttp {
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
-                    let headers = format!("HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: 0\r\n\r\n", body.len());
+                    let headers = format!("HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: {retry_after}\r\n\r\n", body.len());
                     let _ = socket.write_all(headers.as_bytes()).await;
                     let _ = socket.write_all(&body).await;
                 }
@@ -168,7 +176,7 @@ impl LocalHttp {
         }
     }
 
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
 }

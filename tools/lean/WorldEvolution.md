@@ -1,0 +1,219 @@
+# World evolution and reader handoff
+
+The models follow NovelWorld source at `e689a5bc15bee0dc1c3d754ab72c00f590328901`.
+Run `bash tools/lean/check.sh` from the repository root with the pinned Lean
+toolchain. The files are standalone and import the bundled `Init` module.
+[The source progression ADR](../../docs/adr/0013-same-world-source-progression.md)
+and [the advanced rules ADR](../../docs/adr/0010-versioned-basic-game-rules.md)
+own the surrounding contracts.
+
+## Source catalog and chronology
+
+[WorldEvolutionSource.lean](WorldEvolutionSource.lean) preserves every old
+definition in its original order, then appends exactly the definitions with
+new IDs in incoming order. Candidate lists and resulting catalogs are each
+limited to 256 items. Each new definition needs nonempty, strictly increasing citations in the allowed
+range, with a maximum of 256 citations. An event or goal also needs its
+intrinsic citations included in that complete authority. Duplicate IDs
+are rejected even if the same ID was already admitted. An older definition
+keeps its existing content, regardless of new text or citations for its ID.
+[The domain append and source extension](../../services/narrative-service/src/domain/entities/world_source.rs#L88-L294)
+apply the same append to each catalog and validate on a local snapshot
+before writing state.
+
+A newly admitted event must follow the maximum sequence of visited events.
+The visited predicate uses an advancement timestamp or a status other
+than Scheduled. An Occurred event at sequence 7 whose legacy timestamp
+is absent still rejects a new event at sequence 6. Sorting preserves the
+order of existing events and places each new event after every visited
+one. The decision model preserves source revision, turn and catalog state
+when an update is rejected, including when chronology fails after a valid
+catalog append. Each successful admission advances the source by one.
+
+The model assumes decoded values, stable identities, ordered and validated
+previous events, representable Rust integers, and valid context fields
+outside the modeled catalog and event projection. Ordinary catalog fields
+use the same generic append law. The composed state shows one such list plus
+events. The transaction, source authority read, blocked pending slot, and
+JSON representation remain outside the proof.
+
+```bash
+cargo test --locked -p narrative-service --lib domain::entities::world_source::tests
+```
+
+The [source admission suite](../../services/narrative-service/src/domain/entities/world_source.rs#L373-L682)
+checks append order, changed citations for known IDs, and legacy chronology.
+
+## Frozen D20 checks and movement
+
+[WorldEvolutionCheck.lean](WorldEvolutionCheck.lean) uses integer Euclidean
+division by two for the score modifier. At an odd score below ten it rounds
+down. A dice total equal to the DC succeeds. A pending adjudication can
+settle once with the same binding, score, roll, total and template DC.
+Easy and hard decisions adjust the base and clamp the resulting DC.
+Impossible and automatic success ignore the dice total for their outcome.
+Template fallback keeps adjudication metadata. It has the same DC and
+success calculation as a check without adjudication, while replay compares
+the complete stored check and rejects substituting one for the other.
+Settlement can produce template fallback from pending and always retains
+a resolved adjudication. See
+[`ActionCheck`, settlement and resolution](../../services/narrative-service/src/domain/entities/game_rules.rs#L378-L576)
+and [the completion equality check](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L495-L570).
+
+The [transition parser](../../services/narrative-service/src/domain/entities/world_session.rs#L523-L619)
+clears every proposed player effect and canonical override after a failed
+check. A failed targeted action can commit an empty mutation with the
+existing player location. World time and independently admitted events
+can still advance. Successful Ally, Oppose and thread actions require
+the relevant target effect. A successful Travel admits only the requested
+valid destination. The same destination rule applies to narrative mode
+without a check. A non-Travel proposal loses its destination before
+validation, and a stored non-Travel destination is invalid on replay.
+[The transition validator](../../services/narrative-service/src/domain/entities/world_session.rs#L871-L1148)
+checks stored effects and bindings.
+
+The model starts after decoding and abstracts the template version,
+canon, attribute and series binding as an immutable identity. It assumes
+the named target and other transition fields have passed their independent
+validation. It projects the mutation fields and player location.
+Source-backed replacement events, random rolls and generated prose remain
+outside the model.
+
+```bash
+cargo test --locked -p narrative-service --lib domain::entities::game_rules::tests::resolves_a_bounded_d20_check -- --exact
+cargo test --locked -p narrative-service --lib domain::entities::game_rules::tests::adjudication_maps_only_bounded_code_owned_results_without_rerolling -- --exact
+cargo test --locked -p narrative-service --lib domain::entities::world_session::tests::failed_targeted_histories_ignore_proposals_and_replay_frozen_checks -- --exact
+cargo test --locked -p narrative-service --lib domain::entities::world_session::tests::only_successful_travel_commits_the_requested_destination -- --exact
+```
+
+## Reducer, journal and ordinary choices
+
+[WorldEvolutionReplay.lean](WorldEvolutionReplay.lean) follows the projected
+[world reducer](../../services/narrative-service/src/domain/entities/narrative_node.rs#L517-L748).
+An inventory removal may fail after removing an earlier item in its working
+copy. The rejected update preserves the entire recorded checkpoint and
+journal. Completing advances that reader's turn and world clock once.
+A failed dice check can be recorded as a successful reducer application
+with an already validated empty player mutation. The model accepts a
+transition only for the matching turn, effective source and frozen check.
+Legacy missing source is allowed only without an admitted source context.
+A supplied chapter must equal the effective chapter in either schema.
+
+Replay of the full completed trace from a checkpoint produces the same
+projected world as the original serial run. The fold uses each stored
+transition and retains its exact frozen check record, with no new generation
+or roll. The repository's [journal query](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L687-L715)
+returns the latest bounded page of completed turns in ascending order.
+Replay needs the full segment after its checkpoint. The model covers one
+source segment, and source admission requires a new checkpoint or the
+exact corresponding admission event. In arbitrary interleavings, a
+reader observes only the operations scoped to that user and novel.
+[A status read](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L186-L237)
+looks up the scoped key, returns only status, relevant projection state and
+the source high-water, and leaves both world and status stores unchanged.
+The API checks ownership and saved progress before the read and rechecks
+that progress against the returned high-water.
+[The status handler](../../services/narrative-service/src/application/handlers/mod.rs#L1408-L1436)
+owns those reads.
+
+The reducer assumes validated application transitions, a valid owned
+checkpoint, representable counters, and serialized successful writes
+under the existing transaction contract. Inventory, location, event payloads
+and clocks are modeled. JSON field validation, chronology outside the chosen
+source segment, concurrent locks and I/O results remain implementation evidence.
+
+`submit_choice` calls the model at most three times for one ordinary
+consequence. Only a parse or contract rejection in the bounded reply
+permits another logical call. Provider failures, oversized replies and
+an invalid final rendered consequence stop. The projected retry loop
+uses one fixed request context. Later authority checks at final commit
+are outside this loop. Exact replay of an already committed choice is
+outside the new generation loop.
+[The choice handler](../../services/narrative-service/src/application/handlers/mod.rs#L2747-L2953)
+and [its rejection-history test](../../services/narrative-service/src/toctou_tests.rs#L3164)
+exercise the distinction.
+
+```bash
+cargo test --locked -p narrative-service --lib domain::entities::world_session::tests::generated_turn_histories_preserve_atomicity_clocks_and_frozen_replay -- --exact
+cargo test --locked -p narrative-service --lib toctou_tests::ordinary_choice_retries_only_rejected_transitions -- --exact
+cargo test --locked -p integration-tests --test repository_contracts world_turn_confirmation_reads_projection_states_without_returning_content -- --exact
+cargo test --locked -p integration-tests --test repository_contracts world_turn_persists_and_exactly_replays_the_server_action_check -- --exact
+cargo test --locked -p integration-tests --test repository_contracts world_turn_adjudication_cas_freezes_exact_resolution_before_commit_and_replay -- --exact
+```
+
+The repository contracts use the disposable PostgreSQL setup in
+[CONTRIBUTING](../../CONTRIBUTING.md#backend).
+
+## Reader confirmation and admitted scene
+
+[WorldEvolutionHandoff.lean](WorldEvolutionHandoff.lean) separates the
+read-only confirmation effect from the original write path. The receipt
+must match the pending key, expected turn, previous source and target source.
+Only then may its hint be recorded. The next read must return the scoped
+player and world at or above the observed source and turn. Saved progress
+must have the same scope and a valid chapter. The effect then cancels the
+exact progress, world and world-state reads before replacing any cache.
+[The confirmation hook](../../frontend/src/features/world-source/model/useWorldSourceProgression.ts)
+and [the world scope check](../../frontend/src/entities/narrative/api.ts#L103-L111)
+own these predicates.
+
+After each receipt, world, progress and cancellation wait, the reader must
+still be mounted, self, un-aborted and on the same user, novel, route and
+operation key. The retry sleep observes the same currentness and fixed
+deadline. The model assumes retry classification already selected the
+delay. A replacement after cancellation cannot publish the old flight's
+view or navigate. A current rewind can publish the saved progress alone
+with the key retained. A newer cached progress, world revision, or source
+can block replacement. Successful confirmation navigates to the maximum
+of the admitted chapter, the effective world source and saved progress.
+
+`ReaderPage` selects an admitted scene only for a matching Player and
+world, a terminal latest turn, no unresolved turn or projection, and a
+route at the adjacent admitted source. The dashboard uses the new scene as
+the latest panel with the Player's recorded location. The existing turn
+remains the preceding narrative. This branch is separate from optional
+chapter-opening content and focus. See
+[the reader selection](../../frontend/src/pages/reader/ui/ReaderPage.tsx#L225-L274)
+and [the dashboard panels](../../frontend/src/widgets/world-dashboard/ui/WorldDashboard.tsx#L270-L302).
+
+The model assumes validated storage entries, an already started
+confirmation effect, safe decoded chapter and turn integers, and timestamps
+that preserve the source comparison order. Asynchronous handoffs are
+sampled at the same guards as the hook. The proof does not cover React
+scheduling, HTTP delivery or the original progress and admission writes.
+
+Run from `frontend`.
+
+```bash
+pnpm test src/features/world-source/model/useWorldSourceProgression.test.tsx
+pnpm exec playwright test e2e/world-source-progression.spec.ts -g 'admitted scene keeps the recorded location'
+```
+
+The [receipt schedule matrix](../../frontend/src/features/world-source/model/useWorldSourceProgression.test.tsx)
+crosses four waits with changes of route, identity, user, book and operation.
+The [browser scenarios](../../frontend/e2e/world-source-progression.spec.ts)
+also check the recorded location and preceding narrative without an opening.
+
+## Proof controls
+
+Check faults on disposable copies with the pinned Lean command. Run the
+concrete changed behavior separately from the original proof.
+
+| Changed model behavior | Original theorem |
+| --- | --- |
+| Accept duplicates of an already admitted identity | `duplicate_candidate_rejected` |
+| Treat only an event timestamp as evidence of a visit | `legacy_outcome_counts_as_visited` |
+| Change the source on a rejected extension | `rejected_delta_is_atomic` |
+| Fail a dice tie at the DC | `equality_at_dc_succeeds` |
+| Let settling pending erase adjudication metadata | `settlement_retains_resolved_adjudication` |
+| Replay template fallback as a check without adjudication | `fallback_cannot_replay_as_unadjudicated_template` |
+| Let successful Travel use a different model-proposed place | `successful_travel_uses_exact_destination` |
+| Write one reader's accepted completion to another reader | `histories_observe_only_their_own_scope` |
+| Retry a provider failure while generating a choice consequence | `choice_stops_on_terminal_outcome` |
+| Accept a receipt with wrong source coordinates | `wrong_receipt_stops_before_writing_hint` |
+| Skip the post-cancellation reader guard | `final_navigation_requires_current_progress` |
+
+Compare the linked owners against the sync revision when changing a
+modeled decision. The Lean results establish the stated projections.
+The existing source, repository and browser tests cover their concrete
+implementation boundaries.

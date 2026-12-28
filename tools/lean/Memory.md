@@ -1,0 +1,90 @@
+# Memory bounds proofs
+
+The source pin is `daa0addb43b6a7677f75e20d748ee8d187e41def`. Run the following
+commands from the repository root with Lean 4.37.1.
+
+```bash
+for proof in MemoryBudget MemorySummary MemoryProvenance; do
+  lean -j1 -DwarningAsError=true "tools/lean/$proof.lean" || exit
+done
+```
+
+All files import `Init` only. Compare the linked functions with the pin before
+updating the proofs. Keep the executable Rust regressions when changing the
+modeled decisions.
+
+## Encoded budget and layer counts
+
+`MemoryBudget.lean` models the selected candidate prefix in reverse order.
+Each recursive step removes its last value or halves a lone positive scalar
+count. The sum of the raw scalar counts and the number of entries decreases.
+The encoded scalar count includes brackets, quotes, and separators. Each
+value supplies the encoded scalar count of every raw prefix, including any
+increased cost from JSON escaping. The bound assumes representable lengths,
+successful string serialization, and a budget of at least two for `[]`.
+The proof does not depend on a particular escape cost.
+[Bounded encoder](../../services/agent-service/src/domain/services/memory_manager.rs#L51).
+
+The retained origin layers form a prefix of the ordered, already filtered
+candidate layers. Halving changes the content length and preserves its origin
+layer. Counting Long in the prefix of the retained length is therefore exact.
+An unescaped 3,996-scalar Permanent value encodes to 4,000 scalars. Adding one
+Long value with one scalar would cost 4,004, so the final Long count is zero.
+An additional witness checks escaped quote, backslash, and newline costs.
+[Semantic count and output](../../services/agent-service/src/domain/services/memory_manager.rs#L550).
+[JSON bound and retained-count cases](../../services/agent-service/src/domain/services/memory_manager.rs#L1413)
+[including the 4,000 and 4,004 witnesses](../../services/agent-service/src/domain/services/memory_manager.rs#L1842).
+
+## Summary window input
+
+`MemorySummary.lean` checks the copied and borrowed input over arbitrary
+chronological chat lines. Each scalar supplies its UTF-8 bytes. Taking a
+prefix of scalars and encoding it agrees with slicing the original bytes at
+the full byte length minus the remaining bytes. The cut advances when another
+scalar has positive byte width. The same scalar quota reaches both forms.
+
+The selector spends the formatted role header and one separator only when
+another line is present. If that charge reaches the remaining budget, it stops
+before the line, even when the content is empty. A line with empty content is
+retained when its header fits strictly. Reversing the selected newest-first
+prefix emits the corresponding chronological suffix. Encoding the joined retained scalars yields the final bytes. Those
+scalars fit the budget and count each inserted separator once. The proof assumes valid UTF-8 and representable counts. It leaves string
+decoding, Rust's iterator implementation, and source-window validity to the
+production code.
+[Borrowed input and source validation](../../services/agent-service/src/domain/services/memory_manager.rs#L412).
+[Unicode and boundary oracle](../../services/agent-service/src/domain/services/memory_manager.rs#L1310).
+
+The positive cases include a four-byte scalar with quota one and an empty
+retained line. Counting consumed scalars as bytes cuts the wrong endpoint.
+Allowing exact overhead admits an older header with no remaining content
+quota. Omitting the separator can make the final joined representation too
+long.
+
+## Persona provenance
+
+`MemoryProvenance.lean` states the shared requirement for chat and derived
+memory. The stored chapter and source high-water must both be present.
+The order is `1 ≤ source ≤ chapter ≤ current`. Derived memory also requires
+the Mid or Long layer. A rewind cannot admit a row that was denied at the
+later chapter. A row can become denied when its stored chapter is beyond
+the rewind even if the source marker still fits.
+
+The caller supplies current progress, reader identity, repository scope, and
+whether unscoped memory is allowed. Permanent memory and committed world facts
+have separate gates. The proof checks the local filter and assumes its
+markers describe the supplied row. It does not prove that the repository,
+cache, or authorization path supplies correct data.
+[Shared conditions](../../services/agent-service/src/domain/services/memory_manager.rs#L32).
+[Mid and semantic callers](../../services/agent-service/src/domain/services/memory_manager.rs#L505).
+[Recent chat caller](../../services/agent-service/src/domain/services/memory_manager.rs#L620).
+[Unmarked and out-of-scope regression](../../services/agent-service/src/domain/services/memory_manager.rs#L2281).
+
+## Existing executable checks
+
+Run the corresponding Agent tests when changing the Rust implementation.
+
+```bash
+cargo test --locked -p agent-service --lib selected_long_count
+cargo test --locked -p agent-service --lib summary_input_preserves_exact_unicode_budget
+cargo test --locked -p agent-service --lib prompt_rechecks_derived_memory_provenance_after_the_adapter
+```

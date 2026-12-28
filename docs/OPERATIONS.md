@@ -1017,6 +1017,12 @@ import/attachment followed by supported shelf removal.
 
 ### Advanced D20 entry reports unavailable
 
+The [Novel client test](../services/narrative-service/src/infrastructure/http/novel_client.rs)
+checks status, code, and retry hints over loopback HTTP. The
+[Narrative response test](../services/narrative-service/src/interface/http/mod.rs)
+checks exact public responses. Live service, provider, browser, and upgrade
+behavior requires separate evidence.
+
 Inspect the typed response before treating this as a service outage.
 `422 game_rules_unavailable_at_progress` for v1 means the immutable template
 references chapters the reader has not unlocked. V2 citations are provenance,
