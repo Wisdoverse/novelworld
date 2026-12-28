@@ -106,6 +106,38 @@ theorem unique_names_attestation (chapterOne : Bool) (entities : List Entity) (k
 
 def chapterOneNames (entities : List Entity) : List Nat := (uniqueNames true entities).take 6
 
+theorem take_insert_take (limit key : Nat) (keys : List Nat) :
+    (insert key (keys.take limit)).take limit = (insert key keys).take limit := by
+  induction limit generalizing keys with
+  | zero => simp
+  | succ limit ih =>
+    cases keys with
+    | nil => simp
+    | cons head tail =>
+      by_cases same : key = head
+      · simp [insert, same, List.take_take]
+      · by_cases before : key < head
+        · cases limit <;> simp [insert, same, before, List.take_take]
+        · simp [insert, same, before, ih]
+
+def boundedNames (limit : Nat) (chapterOne : Bool) : List Entity → List Nat
+  | [] => []
+  | entity :: rest =>
+    let keys := boundedNames limit chapterOne rest
+    if attested chapterOne entity then (insert entity.key keys).take limit else keys
+
+theorem bounded_names_eq_take (limit : Nat) (chapterOne : Bool) (entities : List Entity) :
+    boundedNames limit chapterOne entities = (uniqueNames chapterOne entities).take limit := by
+  induction entities with
+  | nil => simp [boundedNames, uniqueNames]
+  | cons entity rest ih =>
+    by_cases accepted : attested chapterOne entity = true
+    · simp [boundedNames, uniqueNames, accepted, ih, take_insert_take]
+    · simp [boundedNames, uniqueNames, accepted, ih]
+
+example : boundedNames 6 true ([7, 6, 5, 5, 4, 3, 2, 1].map (fun key =>
+    ⟨key, ['a'], true, [⟨1, ['a']⟩]⟩)) = [1, 2, 3, 4, 5, 6] := by decide
+
 def privateNames (entities : List Entity) : Option (List Nat) :=
   let names := uniqueNames false entities
   if names.length ≤ 256 then some names else none

@@ -17,7 +17,9 @@ use llm_client::{
 };
 use novel_service::domain::{
     entities::{
-        canon_story_model::CanonStoryModel, chapter::chapters_are_importable, character::Character,
+        canon_story_model::CanonStoryModel,
+        chapter::{chapters_are_importable, Chapter},
+        character::Character,
     },
     services::{
         canon_story_extractor,
@@ -1842,7 +1844,7 @@ fn character_chapter_in_range(character: &ExtractedCharacter, chapter_count: usi
 
 /// A relationship is provenance-proven only when it cites an in-range chapter
 /// that is not earlier than both endpoints' first appearances (endpoint
-/// chapters are source-verified in live mode via find_first_appearance and
+/// chapters are source-verified in live mode via first_appearances and
 /// curated in recorded fixtures). This grounds the citation in the source
 /// instead of trusting the provider's self-report. If either endpoint does
 /// not resolve to a known character (name or alias), the citation cannot be
@@ -2255,6 +2257,33 @@ fn request_failure(
     }
 }
 
+fn verified_extracted_characters(
+    novel_id: Uuid,
+    novel_title: &str,
+    extraction: &mut ExtractionResult,
+    chapters: &[Chapter],
+) -> Vec<Character> {
+    let appearances = character_extractor::first_appearances(&extraction.characters, chapters);
+    extraction
+        .characters
+        .iter_mut()
+        .zip(appearances)
+        .filter_map(|(extracted, appearance)| {
+            let appearance = appearance?;
+            let mut character = Character::from_extraction(
+                novel_id,
+                extracted,
+                &extraction.world_summary,
+                novel_title,
+            )?;
+            character.first_appearance_chapter = Some(appearance);
+            // Relationship provenance must use the source-verified chapter.
+            extracted.first_appearance_chapter = Some(appearance);
+            Some(character)
+        })
+        .collect()
+}
+
 async fn run_live(
     case: &PositiveCase,
     config: &RunConfig,
@@ -2395,34 +2424,8 @@ async fn run_live(
         trace: JudgeTrace::default(),
     })?;
 
-    let mut characters = Vec::new();
-    // Iterate by index so the source-verified first appearances can be
-    // written back into the extraction; provenance_scores must compare
-    // relationship citations against verified chapters, not the provider's
-    // self-reported ones.
-    for index in 0..extraction.characters.len() {
-        let extracted = &extraction.characters[index];
-        let Some(first_appearance) = character_extractor::find_first_appearance(
-            extracted,
-            &extraction.characters,
-            &chapters,
-        ) else {
-            continue;
-        };
-        let Some(mut character) = Character::from_extraction(
-            case.novel_id,
-            extracted,
-            &extraction.world_summary,
-            &case.novel_title,
-        ) else {
-            continue;
-        };
-        character.first_appearance_chapter = Some(first_appearance);
-        characters.push(character);
-        // Write the SOURCE-VERIFIED chapter back into the extraction so the
-        // relationship endpoint constraint compares against verified facts.
-        extraction.characters[index].first_appearance_chapter = Some(first_appearance);
-    }
+    let characters =
+        verified_extracted_characters(case.novel_id, &case.novel_title, &mut extraction, &chapters);
     if characters.is_empty() {
         return Err(LiveFailure {
             code: "no_source_verified_character",
@@ -3292,6 +3295,43 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
+    #[test]
+    fn live_cast_lookup_writes_verified_chapters_back_by_position() {
+        let novel_id = Uuid::nil();
+        let mut extraction: ExtractionResult = serde_json::from_value(serde_json::json!({
+            "characters": [
+                {"name": "Alice", "role": "protagonist", "aliases": [], "first_appearance_chapter": 1},
+                {"name": "Missing", "role": "supporting", "aliases": [], "first_appearance_chapter": 2},
+                {"name": "林月", "role": "supporting", "aliases": [], "first_appearance_chapter": 2}
+            ],
+            "world_summary": "A test world",
+            "genre": "fantasy",
+            "relationships": []
+        }))
+        .unwrap();
+        let chapters = [
+            Chapter::new(novel_id, 1, None, "林月站在桥上。".into()),
+            Chapter::new(novel_id, 2, None, "ALICE arrived.".into()),
+        ];
+        let characters =
+            verified_extracted_characters(novel_id, "Test", &mut extraction, &chapters);
+        assert_eq!(
+            characters
+                .iter()
+                .map(|character| (character.name.as_str(), character.first_appearance_chapter))
+                .collect::<Vec<_>>(),
+            [("Alice", Some(2)), ("林月", Some(1))]
+        );
+        assert_eq!(
+            extraction
+                .characters
+                .iter()
+                .map(|character| character.first_appearance_chapter)
+                .collect::<Vec<_>>(),
+            [Some(2), Some(2), Some(1)]
+        );
+    }
+
     fn fixture_contract() -> (PositiveCase, JudgeContract) {
         let corpus = load_corpus().unwrap();
         let case = corpus.positive_cases[0].clone();
@@ -3845,28 +3885,108 @@ mod tests {
     #[test]
     fn partial_event_mapping_is_valid_but_earns_no_complete_recall() {
         let (case, contract) = fixture_contract();
-        let mut value = valid_judge_value(&contract, false);
-        for (verdict, coverage) in [("match", 100), ("partial", 66)] {
-            value["event_verdicts"][0]["verdict"] = serde_json::json!(verdict);
-            let verdicts = parse_judge_verdicts(&value.to_string(), &contract).unwrap();
-            let report = live_report(
-                &case,
-                &case.recorded.extraction,
-                &case.recorded.canon,
-                4,
-                &verdicts,
-                JudgeTrace::default(),
-            )
-            .unwrap();
-            assert_eq!(report.coverage["events"], coverage);
-            assert_eq!(report.passed, verdict == "match");
+        let extraction = &case.recorded.extraction;
+        let canon = &case.recorded.canon;
+        assert_eq!(contract.expected_events, 3);
+        assert_eq!(contract.extracted_event_sequences.len(), 3);
+        let expected_sequences = [0, 1, 2].map(|i| case.expected.events[i].sequence);
+        let extracted_sequences = [0, 1, 2].map(|i| canon.content.events[i].sequence);
+        let pairs = [(0, 1), (0, 2), (1, 2)];
+        let actual = extraction.characters.len()
+            + extraction.relationships.len()
+            + canon.content.events.len()
+            + canon.content.world_rules.len();
+        let pristine = valid_judge_value(&contract, false);
+        let payload = semantic_judge_payload(&case, extraction, canon).unwrap();
+        let system = judge_request(&payload).unwrap().messages.remove(0).content;
+        let report_for = |verdicts: &JudgeVerdicts| {
+            live_report(&case, extraction, canon, 4, verdicts, JudgeTrace::default()).unwrap()
+        };
+        let mut accepted = 0;
+        let mut rejected = 0;
+        for encoding in 0..343 {
+            // Zero is absent; the first three mappings are complete and the last three partial.
+            let choices = [encoding / 49, (encoding / 7) % 7, encoding % 7];
+            let tokens = choices.map(|choice| (choice > 0).then(|| (choice - 1) % 3));
+            let complete = choices
+                .iter()
+                .filter(|&&choice| (1..=3).contains(&choice))
+                .count();
+            let mapped = tokens.iter().flatten().count();
+            let reuse = pairs
+                .iter()
+                .any(|&(i, j)| tokens[i].is_some() && tokens[i] == tokens[j]);
+            let mut value = pristine.clone();
+            for (i, token) in tokens.into_iter().enumerate() {
+                value["event_verdicts"][i]["verdict"] = serde_json::json!(match choices[i] {
+                    0 => "absent",
+                    1..=3 => "match",
+                    _ => "partial",
+                });
+                value["event_verdicts"][i]["matched_extracted_token"] =
+                    serde_json::json!(token.map(|index| fact_token("extracted-event", index)));
+            }
+            let mut probe = payload.clone();
+            probe["source"] = serde_json::json!(format!(
+                "{}\n{}",
+                payload["source"].as_str().unwrap(),
+                value["event_verdicts"]
+            ));
+            assert!(judge_request(&probe).unwrap().messages[0].content == system);
+            let result = parse_judge_verdicts(&value.to_string(), &contract);
+            if reuse {
+                assert_eq!(
+                    result.unwrap_err(),
+                    JudgeContractFailureKind::ExactToken,
+                    "{choices:?}"
+                );
+                rejected += 1;
+                continue;
+            }
+            accepted += 1;
+            let inversions = pairs
+                .iter()
+                .filter(|&&(i, j)| match (tokens[i], tokens[j]) {
+                    (Some(a), Some(b)) => {
+                        let expected = expected_sequences[i].cmp(&expected_sequences[j]);
+                        let actual = extracted_sequences[a].cmp(&extracted_sequences[b]);
+                        expected != actual && !expected.is_eq() && !actual.is_eq()
+                    }
+                    _ => false,
+                })
+                .count();
+            let report = report_for(&result.unwrap());
+            assert_eq!(report.fact_counts["events"].expected, 3);
+            assert_eq!(report.fact_counts["events"].extracted, 3);
             assert_eq!(
-                report.fact_counts["events"].matched_extracted,
-                contract.extracted_event_sequences.len()
+                report.fact_counts["events"].matched_expected, complete,
+                "{choices:?}"
             );
-            assert_eq!(report.precision_percent, 100);
-            assert_eq!(report.hallucination_percent, 0);
+            assert_eq!(
+                report.fact_counts["events"].matched_extracted, mapped,
+                "{choices:?}"
+            );
+            assert_eq!(usize::from(report.coverage["events"]), complete * 100 / 3);
+            assert_eq!(report.chronology_violations, inversions, "{choices:?}");
+            assert_eq!(
+                usize::from(report.precision_percent),
+                (actual - 3 + mapped) * 100 / actual
+            );
+            assert_eq!(
+                usize::from(report.hallucination_percent),
+                ((3 - mapped) * 100).div_ceil(actual)
+            );
+            assert_eq!(report.passed, complete == 3 && inversions == 0);
+
+            value["event_verdicts"].as_array_mut().unwrap().reverse();
+            let reordered = parse_judge_verdicts(&value.to_string(), &contract).unwrap();
+            assert_eq!(
+                serde_json::to_value(report_for(&reordered)).unwrap(),
+                serde_json::to_value(report).unwrap(),
+                "{choices:?}"
+            );
         }
+        assert_eq!((accepted, rejected), (139, 204));
     }
 
     #[test]
@@ -4668,6 +4788,94 @@ mod tests {
             parse_judge_verdicts(&contradictory.to_string(), &contract).unwrap_err(),
             JudgeContractFailureKind::Rubric
         );
+
+        let mut contract = contract;
+        let first = "extracted-world-rule-0";
+        let second = "extracted-world-rule-1";
+        let mut reply = valid_judge_value(&contract, true);
+        contract
+            .extracted_rule_descriptions
+            .insert(first.into(), "red iron".into());
+        contract
+            .extracted_rule_descriptions
+            .insert(second.into(), "blue".into());
+        let supports = [
+            serde_json::json!({"extracted": first, "excerpt": "red"}),
+            serde_json::json!({"extracted": first, "excerpt": "iron"}),
+            serde_json::json!({"extracted": second, "excerpt": "blue"}),
+            serde_json::json!({"extracted": first, "excerpt": "blue"}),
+            serde_json::json!({"extracted": "missing", "excerpt": "red"}),
+        ];
+        use JudgeContractFailureKind::{ExactToken, Rubric};
+        let rubric = Some(Rubric);
+        let token = Some(ExactToken);
+        let errors = [
+            [rubric, rubric, rubric, rubric, token],
+            [None, None, rubric, rubric, token],
+            [rubric, rubric, None, rubric, token],
+            [None, None, None, rubric, token],
+        ];
+        for (alignment, row) in errors.iter().enumerate() {
+            for source_support in ["supported", "unsupported", "undetermined"] {
+                for index in 0..2 {
+                    let verdict = if alignment & (1 << index) == 0 {
+                        "unaligned"
+                    } else {
+                        "match"
+                    };
+                    reply["extracted_world_rule_verdicts"][index]["verdict"] = verdict.into();
+                    reply["extracted_world_rule_verdicts"][index]["support"] =
+                        source_support.into();
+                }
+                for verdict in ["match", "partial", "absent"] {
+                    for length in 0..=2 {
+                        for code in 0..supports.len().pow(length) {
+                            let choices = [code % supports.len(), code / supports.len()];
+                            let choices = &choices[..length as usize];
+                            let expected = match (verdict, choices) {
+                                ("absent", []) => None,
+                                ("absent", _) | (_, []) => Some(Rubric),
+                                (_, [first, second]) if first == second => {
+                                    row[*first].or(Some(Rubric))
+                                }
+                                _ => choices.iter().find_map(|&choice| row[choice]),
+                            };
+                            let rule = &mut reply["world_rule_verdicts"][0];
+                            rule["verdict"] = verdict.into();
+                            rule["supports"] = choices
+                                .iter()
+                                .map(|&choice| supports[choice].clone())
+                                .collect();
+                            let parsed = parse_judge_verdicts(&reply.to_string(), &contract);
+                            assert_eq!(
+                                parsed.as_ref().err().copied(),
+                                expected,
+                                "{verdict} {alignment:02b} {source_support} {choices:?}"
+                            );
+                            if let Ok(parsed) = parsed {
+                                use source_support::Support::{
+                                    Supported, Undetermined, Unsupported,
+                                };
+                                for (index, row) in
+                                    parsed.extracted_world_rule_verdicts.iter().enumerate()
+                                {
+                                    assert_eq!(
+                                        row.verdict == Verdict::Match,
+                                        alignment & (1 << index) != 0
+                                    );
+                                    let observed = match row.support {
+                                        Supported => "supported",
+                                        Unsupported => "unsupported",
+                                        Undetermined => "undetermined",
+                                    };
+                                    assert_eq!(observed, source_support);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -4963,9 +5171,111 @@ mod tests {
             let corpus: Corpus = serde_json::from_value(value).unwrap();
             assert!(validate_corpus(&corpus).is_err(), "accepted wrong {field}");
         }
-        let mut value: serde_json::Value = serde_json::from_str(CORPUS).unwrap();
-        value.as_object_mut().unwrap().remove("policy_version");
-        assert!(serde_json::from_value::<Corpus>(value).is_err());
+        let original: serde_json::Value = serde_json::from_str(CORPUS).unwrap();
+        for field in [
+            "schema_version",
+            "policy_version",
+            "corpus_version",
+            "rubric_version",
+            "thresholds",
+        ] {
+            let mut value = original.clone();
+            value.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<Corpus>(value).is_err(),
+                "missing {field}"
+            );
+        }
+
+        let mut corpus: Corpus = serde_json::from_value(original.clone()).unwrap();
+        validate_corpus(&corpus).unwrap();
+        for (name, field, pinned) in [
+            (
+                "coverage_percent",
+                (|t: &mut Thresholds| &mut t.coverage_percent) as fn(&mut Thresholds) -> &mut u8,
+                80,
+            ),
+            ("precision_percent", |t| &mut t.precision_percent, 80),
+            (
+                "hallucination_max_percent",
+                |t| &mut t.hallucination_max_percent,
+                20,
+            ),
+            (
+                "chronology_violations_max",
+                |t| &mut t.chronology_violations_max,
+                0,
+            ),
+            ("provenance_percent", |t| &mut t.provenance_percent, 100),
+        ] {
+            let mut missing = original["thresholds"].clone();
+            assert!(missing.as_object_mut().unwrap().remove(name).is_some());
+            assert!(
+                serde_json::from_value::<Thresholds>(missing).is_err(),
+                "missing {name}"
+            );
+            assert_eq!(*field(&mut corpus.thresholds), pinned);
+            for value in 0..=u8::MAX {
+                *field(&mut corpus.thresholds) = value;
+                assert_eq!(
+                    validate_corpus(&corpus).is_ok(),
+                    value == pinned,
+                    "{name} {value}"
+                );
+            }
+            *field(&mut corpus.thresholds) = pinned;
+        }
+    }
+
+    #[test]
+    fn invalid_canon_cannot_earn_its_own_provenance_credit() {
+        let corpus = load_corpus().unwrap();
+        let mutation = corpus
+            .adversarial_cases
+            .iter()
+            .find(|case| matches!(case.mutation, AdversarialMutation::EmptyAcceptedCanon))
+            .unwrap();
+        assert_eq!(corpus.positive_cases.len(), 5);
+        for case in &corpus.positive_cases {
+            let original = score_recorded(case).unwrap();
+            assert!(original.observed_pass, "{}", case.id);
+            assert_eq!(original.provenance_percent, 100, "{}", case.id);
+            let mut invalid = mutate_case(case, mutation).unwrap();
+            let empty = score_recorded(&invalid).unwrap();
+            assert!(!empty.observed_pass, "{}", case.id);
+            assert_eq!(
+                empty.failure_kind.as_deref(),
+                Some("canon_validation_failed")
+            );
+            assert_eq!(empty.provenance_percent, 0, "{}", case.id);
+            for (category, coverage) in &empty.coverage {
+                assert_eq!(*coverage, 0, "{} {category}", case.id);
+                assert!(original.coverage[category] >= 80, "{} {category}", case.id);
+            }
+
+            invalid.recorded.extraction = case.recorded.extraction.clone();
+            let rows = &invalid.recorded.extraction;
+            assert!(!rows.characters.is_empty());
+            assert!(!rows.relationships.is_empty());
+            let independent_rows = rows.characters.len() + rows.relationships.len();
+            let mut scores = Scores::default();
+            assert!(provenance_scores(
+                rows,
+                &invalid.recorded.canon,
+                empty.chapters,
+                false,
+                &mut scores
+            ));
+            assert_eq!(scores.provenance_ok, independent_rows, "{}", case.id);
+            assert!(scores.provenance_total > independent_rows, "{}", case.id);
+            let retained = score_recorded(&invalid).unwrap();
+            assert!(!retained.observed_pass, "{}", case.id);
+            assert_eq!(retained.failure_kind, empty.failure_kind);
+            assert_eq!(
+                retained.provenance_percent,
+                percent(independent_rows, scores.provenance_total)
+            );
+        }
     }
 
     #[test]

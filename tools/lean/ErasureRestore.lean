@@ -218,6 +218,77 @@ theorem serving_visibility
   · have same := lineageMatches.mp used
     simp [remaining, recorded, collected, used, same, erased_decision_membership]
 
+inductive RestoredNovel where
+  | absent | keyless | keyed
+  deriving DecidableEq
+
+structure NovelSource where
+  row : RestoredNovel
+  hadSource : Bool
+  stamp : Option Nat
+  due : Option Nat
+  deriving DecidableEq
+
+def replayNovelSource (now : Nat) (source : NovelSource) : NovelSource :=
+  let keyed := decide (source.row = .keyed)
+  let hadSource := source.hadSource || keyed
+  let reconstruct := hadSource && source.stamp.isNone
+  let physicalDue := if keyed then some (min (source.due.getD now) now) else source.due
+  { row := .absent
+    hadSource
+    stamp := if reconstruct then some now else source.stamp
+    due := if reconstruct then some (physicalDue.getD now) else physicalDue }
+
+def consumeNovelSource (source : NovelSource) : NovelSource := { source with due := none }
+
+theorem keyed_delete_records_source_and_accelerates_due
+    (keyed : source.row = .keyed) :
+    (replayNovelSource now source).hadSource = true ∧
+      (replayNovelSource now source).due = some (min (source.due.getD now) now) := by
+  cases stamp : source.stamp <;> simp [replayNovelSource, keyed, stamp]
+
+theorem reconstruction_preserves_conflict
+    (keyless : source.row ≠ .keyed) (pending : source.due = some due) :
+    (replayNovelSource now source).due = some due := by
+  simp [replayNovelSource, keyless, pending]
+
+theorem reconstruction_queues_known_source (known : source.hadSource = true)
+    (keyless : source.row ≠ .keyed) (unstamped : source.stamp = none) (empty : source.due = none) :
+    (replayNovelSource now source).due = some now := by
+  simp [replayNovelSource, known, keyless, unstamped, empty]
+
+theorem no_source_preserves_queue_and_stamp (unknown : source.hadSource = false)
+    (keyless : source.row ≠ .keyed) :
+    (replayNovelSource now source).due = source.due ∧
+      (replayNovelSource now source).stamp = source.stamp := by
+  simp [replayNovelSource, unknown, keyless]
+
+theorem existing_stamp_survives_replay (stamped : source.stamp = some stamp) :
+    (replayNovelSource now source).stamp = some stamp := by
+  simp [replayNovelSource, stamped]
+
+theorem unstamped_source_records_time (unstamped : source.stamp = none)
+    (known : source.hadSource = true ∨ source.row = .keyed) :
+    (replayNovelSource now source).stamp = some now := by
+  rcases known with observed | keyed <;> simp [replayNovelSource, *]
+
+theorem consumed_replay_is_stable (first later : Nat) (source : NovelSource) :
+    replayNovelSource later (consumeNovelSource (replayNovelSource first source)) =
+      consumeNovelSource (replayNovelSource first source) := by
+  rcases source with ⟨row, hadSource, stamp, due⟩
+  cases row <;> cases hadSource <;> cases stamp <;> rfl
+
+theorem consumed_replay_stays_stable (clocks : List Nat) (first : Nat) (source : NovelSource) :
+    clocks.foldl (fun state atTime => replayNovelSource atTime state)
+        (consumeNovelSource (replayNovelSource first source)) =
+      consumeNovelSource (replayNovelSource first source) := by
+  induction clocks with
+  | nil => rfl
+  | cons later rest ih => simpa [List.foldl, consumed_replay_is_stable] using ih
+
+example : replayNovelSource 5 ⟨.keyed, true, some 2, none⟩ =
+    ⟨.absent, true, some 2, some 5⟩ := by decide
+
 def dump : Database := ⟨[1, 2], [], some 3, none⟩
 def live : Database := ⟨[1], [2], some 3, none⟩
 

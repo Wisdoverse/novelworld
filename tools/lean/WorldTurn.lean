@@ -218,6 +218,38 @@ theorem outstanding_blocks_source (occupied : s.slot ≠ .idle) :
     step s (.admitSource next) = s := by
   simp [step, occupied]
 
+def writerEntry (clock : Nat) : State :=
+  { initial with source := 2, clock }
+
+def queuedRequest (fingerprint turn : Nat) (source : Option Nat) : Request :=
+  ⟨fingerprint, turn, source.getD 2⟩
+
+theorem queued_source_first (clock key fingerprint turn : Nat) (source : Option Nat) :
+    let advanced := step (writerEntry clock) (.admitSource 3)
+    let reservation := beginTurn advanced key (queuedRequest fingerprint turn source)
+    reservation.2 = (if turn = clock ∧ source = some 3 then .granted else .stale) ∧
+      reservation.1.source = 3 ∧ reservation.1.clock = clock := by
+  cases source <;> simp [writerEntry, queuedRequest, step, beginTurn, grant, entryFor, initial]
+  all_goals split <;> simp_all <;> omega
+
+theorem queued_turn_first (clock key fingerprint turn : Nat) (source : Option Nat) :
+    let reservation := beginTurn (writerEntry clock) key (queuedRequest fingerprint turn source)
+    let granted := turn = clock ∧ source.getD 2 = 2
+    let final := step reservation.1 (.admitSource 3)
+    reservation.2 = (if granted then .granted else .stale) ∧
+      final.source = (if granted then 2 else 3) ∧ final.clock = clock := by
+  simp [writerEntry, queuedRequest, step, beginTurn, grant, entryFor, initial]
+  split <;> simp_all <;> omega
+
+example :
+    let advanced := step (writerEntry 0) (.admitSource 3)
+    advanced.source = 3 ∧
+      (beginTurn advanced 11 (queuedRequest 8 0 (some 3))).2 = .granted := by decide
+
+example :
+    (beginTurn (step (writerEntry 0) (.admitSource 3)) 11 (queuedRequest 8 0 none)).2 = .stale :=
+  by decide
+
 theorem stale_completion_cannot_write (live : s.slot = .live claim)
     (stale : key ≠ claim.key ∨ token ≠ claim.attempt) :
     step s (.complete key token witnessed) = s := by
@@ -300,5 +332,26 @@ theorem scanner_reaches (beforeItems suffix : List α) (target : α) :
   rfl
 
 example : (rotate 2 [3, 5, 7]).head? = some 7 := by decide
+
+-- Keys encode distinct reader/novel pairs. Each action is one atomic local step.
+abbrev ReaderNovel := Nat × Nat
+
+def routedStep (states : ReaderNovel → State) (entry : ReaderNovel × Action)
+    (key : ReaderNovel) : State :=
+  if entry.1 = key then step (states key) entry.2 else states key
+
+theorem scoped_run (states : ReaderNovel → State) (actions : List (ReaderNovel × Action))
+    (key : ReaderNovel) :
+    (actions.foldl routedStep states) key =
+      run (states key) ((actions.filter (fun entry => entry.1 == key)).map Prod.snd) := by
+  induction actions generalizing states with
+  | nil => rfl
+  | cons entry rest ih =>
+    rw [List.foldl_cons, ih]
+    by_cases same : entry.1 = key <;> simp [same, routedStep, run]
+
+example :
+    let routed := ([((1, 2), Action.admitSource 2)] : List (ReaderNovel × Action))
+    ((routed.foldl routedStep (fun _ => initial)) (1, 1)).source = 1 := by decide
 
 end WorldTurn
