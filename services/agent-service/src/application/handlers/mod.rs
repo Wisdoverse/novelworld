@@ -3991,158 +3991,207 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_rejects_persona_above_rewound_progress_before_provider() {
-        let chat_repo = Arc::new(RecordingChatRepository::default());
-        let llm = Arc::new(RecordingLlm::default());
-        let (mut handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), llm.clone());
-        let mut character = persona_character();
-        character.id = character_id;
-        character.novel_id = novel_id;
-        character.persona_source_chapter_high_water = Some(2);
-        handler.character_repo = Arc::new(FixedCharacter(character));
-        handler.reading_context = Arc::new(FixedReading(ReadingContext {
-            user_id,
-            novel_id,
-            current_chapter: 1,
-            reader_identity: Some("Trusted Reader".into()),
-            reader_identity_type: "self".into(),
-            reader_character_id: None,
-            deviation_mode: "canon".into(),
-        }));
-
-        let error = handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "What happens now?".into(),
-            )
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error.downcast_ref::<AgentRequestError>(),
-            Some(AgentRequestError::Unavailable(_))
-        ));
-        assert!(llm.user_ids.lock().unwrap().is_empty());
-        assert!(llm.prompts.lock().unwrap().is_empty());
-        assert!(chat_repo.begun_claims.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn chat_rejects_unmarked_persona_before_provider() {
-        let chat_repo = Arc::new(RecordingChatRepository::default());
-        let llm = Arc::new(RecordingLlm::default());
-        let (mut handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), llm.clone());
-        let mut character = persona_character();
-        character.id = character_id;
-        character.novel_id = novel_id;
-        character.persona_source_chapter_high_water = None;
-        handler.character_repo = Arc::new(FixedCharacter(character));
-
-        let error = handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "What happens now?".into(),
-            )
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error.downcast_ref::<AgentRequestError>(),
-            Some(AgentRequestError::Unavailable(_))
-        ));
-        assert!(llm.user_ids.lock().unwrap().is_empty());
-        assert!(llm.prompts.lock().unwrap().is_empty());
-        assert!(chat_repo.begun_claims.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn chat_rejects_missing_empty_or_oversized_world_summary_before_claim() {
-        for summary in [None, Some(" ".into()), Some("界".repeat(2_001))] {
-            let chat_repo = Arc::new(RecordingChatRepository::default());
-            let llm = Arc::new(RecordingLlm::default());
-            let (mut handler, _, _, user_id, novel_id, character_id) =
-                test_handler(chat_repo.clone(), llm.clone());
-            let mut character = persona_character();
-            character.id = character_id;
-            character.novel_id = novel_id;
-            character.world_summary = summary;
-            handler.character_repo = Arc::new(FixedCharacter(character));
-
-            assert!(handler
-                .chat(
-                    Uuid::new_v4(),
-                    character_id,
-                    user_id,
-                    Some(novel_id),
-                    "What happens now?".into(),
-                )
-                .await
-                .is_err());
-            assert!(chat_repo.begun_claims.lock().unwrap().is_empty());
-            assert!(llm.prompts.lock().unwrap().is_empty());
+    async fn chat_entry_rejection_histories() {
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            RewoundPersona,
+            UnmarkedPersona,
+            MissingSummary,
+            EmptySummary,
+            OversizedSummary,
+            MissingCanonGrounding,
+            OversizedPrompt,
+            CompletedLegacyTurn,
+            ReclaimedLegacyTurn,
+            ReclaimedAfterRewind,
+            ReclaimedPersonaAtPersistedChapter,
+            ReclaimedPersonaMarkerDrift,
         }
-    }
 
-    #[tokio::test]
-    async fn missing_canon_grounding_fails_acquired_turn_before_provider() {
-        let chat_repo = Arc::new(RecordingChatRepository::default());
-        let llm = Arc::new(RecordingLlm::default());
-        let (mut handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), llm.clone());
-        let mut character = persona_character();
-        character.id = character_id;
-        character.novel_id = novel_id;
-        handler.character_repo = Arc::new(MissingGrounding(character));
+        for streaming in [false, true] {
+            for case in [
+                Case::RewoundPersona,
+                Case::UnmarkedPersona,
+                Case::MissingSummary,
+                Case::EmptySummary,
+                Case::OversizedSummary,
+                Case::MissingCanonGrounding,
+                Case::OversizedPrompt,
+                Case::CompletedLegacyTurn,
+                Case::ReclaimedLegacyTurn,
+                Case::ReclaimedAfterRewind,
+                Case::ReclaimedPersonaAtPersistedChapter,
+                Case::ReclaimedPersonaMarkerDrift,
+            ] {
+                let label = format!("{case:?}, streaming={streaming}");
+                let mut repo = RecordingChatRepository::default();
+                let mut character = persona_character();
+                let mut chapter = 3;
+                let standard_request = "What happens now?";
+                let (request, claim_expected, failure): (String, bool, _) = match case {
+                    Case::RewoundPersona => {
+                        chapter = 1;
+                        character.persona_source_chapter_high_water = Some(2);
+                        (standard_request.into(), false, None)
+                    }
+                    Case::UnmarkedPersona => {
+                        character.persona_source_chapter_high_water = None;
+                        (standard_request.into(), false, None)
+                    }
+                    Case::MissingSummary | Case::EmptySummary | Case::OversizedSummary => {
+                        character.world_summary = match case {
+                            Case::MissingSummary => None,
+                            Case::EmptySummary => Some(" ".into()),
+                            _ => Some("界".repeat(2_001)),
+                        };
+                        (standard_request.into(), false, None)
+                    }
+                    Case::MissingCanonGrounding => {
+                        (standard_request.into(), true, Some("context_error"))
+                    }
+                    Case::OversizedPrompt => {
+                        ("x".repeat(MAX_PROMPT_CHARS), true, Some("context_error"))
+                    }
+                    Case::CompletedLegacyTurn => {
+                        repo.completed_response = Some("legacy unproven response".into());
+                        repo.legacy_persona_provenance = true;
+                        ("same legacy request".into(), true, None)
+                    }
+                    Case::ReclaimedLegacyTurn => {
+                        repo.legacy_persona_provenance = true;
+                        ("retry legacy turn".into(), true, Some("superseded"))
+                    }
+                    Case::ReclaimedAfterRewind => {
+                        repo.persisted_chapter = Some(5);
+                        ("old chapter request".into(), true, Some("superseded"))
+                    }
+                    Case::ReclaimedPersonaAtPersistedChapter => {
+                        repo.persisted_chapter = Some(1);
+                        repo.persisted_persona_source_chapter_high_water = Some(1);
+                        ("retry the old turn".into(), true, Some("superseded"))
+                    }
+                    Case::ReclaimedPersonaMarkerDrift => {
+                        repo.persisted_persona_source_chapter_high_water = Some(1);
+                        (
+                            "retry after persona changed".into(),
+                            true,
+                            Some("superseded"),
+                        )
+                    }
+                };
+                let repo = Arc::new(repo);
+                let llm = Arc::new(RecordingLlm::default());
+                let (mut handler, _, _, user, novel, character_id) =
+                    test_handler(repo.clone(), llm.clone());
+                character.id = character_id;
+                character.novel_id = novel;
+                match case {
+                    Case::MissingCanonGrounding => {
+                        handler.character_repo = Arc::new(MissingGrounding(character))
+                    }
+                    Case::RewoundPersona
+                    | Case::UnmarkedPersona
+                    | Case::MissingSummary
+                    | Case::EmptySummary
+                    | Case::OversizedSummary => {
+                        handler.character_repo = Arc::new(FixedCharacter(character));
+                    }
+                    _ => {}
+                }
+                if chapter == 1 {
+                    handler.reading_context = Arc::new(FixedReading(ReadingContext {
+                        user_id: user,
+                        novel_id: novel,
+                        current_chapter: chapter,
+                        reader_identity: Some("Trusted Reader".into()),
+                        reader_identity_type: "self".into(),
+                        reader_character_id: None,
+                        deviation_mode: "canon".into(),
+                    }));
+                }
 
-        let error = handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "What happens now?".into(),
-            )
-            .await
-            .unwrap_err();
+                let turn_id = Uuid::new_v4();
+                let fingerprint = Sha256::digest(request.as_bytes());
+                let result = if streaming {
+                    handler
+                        .chat_stream(turn_id, character_id, user, Some(novel), request)
+                        .await
+                        .map(|_| ())
+                } else {
+                    handler
+                        .chat(turn_id, character_id, user, Some(novel), request)
+                        .await
+                        .map(|_| ())
+                };
+                let error = result.expect_err(&label);
+                let typed = error.downcast_ref::<AgentRequestError>();
+                match (case, typed) {
+                    (
+                        Case::CompletedLegacyTurn
+                        | Case::ReclaimedLegacyTurn
+                        | Case::ReclaimedPersonaMarkerDrift,
+                        Some(AgentRequestError::TurnConflict),
+                    )
+                    | (Case::ReclaimedAfterRewind, Some(AgentRequestError::NotFound)) => {}
+                    (Case::MissingCanonGrounding, Some(AgentRequestError::Unavailable(cause))) => {
+                        assert_eq!(
+                            cause.to_string(),
+                            "Canon grounding is unavailable",
+                            "{label}"
+                        );
+                    }
+                    (Case::OversizedPrompt, Some(AgentRequestError::Unavailable(cause))) => {
+                        assert_eq!(
+                            cause.to_string(),
+                            format!("Prompt exceeds the {MAX_PROMPT_CHARS} character limit"),
+                            "{label}"
+                        );
+                    }
+                    (
+                        Case::RewoundPersona
+                        | Case::UnmarkedPersona
+                        | Case::MissingSummary
+                        | Case::EmptySummary
+                        | Case::OversizedSummary
+                        | Case::ReclaimedPersonaAtPersistedChapter,
+                        Some(AgentRequestError::Unavailable(cause)),
+                    ) => {
+                        assert_eq!(
+                            cause.to_string(),
+                            "novel-service returned incomplete character prompt context",
+                            "{label}"
+                        );
+                    }
+                    (_, _) => panic!("{label}: unexpected entry error {error:?}"),
+                }
 
-        assert!(matches!(
-            error.downcast_ref::<AgentRequestError>(),
-            Some(AgentRequestError::Unavailable(_))
-        ));
-        assert_eq!(chat_repo.begun_claims.lock().unwrap().len(), 1);
-        assert!(llm.user_ids.lock().unwrap().is_empty());
-        assert!(llm.prompts.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn oversized_aggregate_prompt_fails_before_provider() {
-        let chat_repo = Arc::new(RecordingChatRepository::default());
-        let llm = Arc::new(RecordingLlm::default());
-        let (handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), llm.clone());
-
-        assert!(handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "x".repeat(MAX_PROMPT_CHARS),
-            )
-            .await
-            .is_err());
-        assert_eq!(chat_repo.begun_claims.lock().unwrap().len(), 1);
-        assert_eq!(*chat_repo.failed.lock().unwrap(), vec!["context_error"]);
-        assert!(chat_repo.saved.lock().unwrap().is_empty());
-        assert!(llm.prompts.lock().unwrap().is_empty());
+                let claims = repo.begun_claims.lock().unwrap();
+                assert_eq!(claims.len(), usize::from(claim_expected), "{label}");
+                if let Some(claim) = claims.first() {
+                    assert_eq!(
+                        (claim.id, claim.user_id, claim.novel_id, claim.character_id),
+                        (turn_id, user, novel, character_id),
+                        "{label}"
+                    );
+                    assert_eq!(claim.chapter_context, chapter, "{label}");
+                    assert_eq!(
+                        claim.persona_source_chapter_high_water,
+                        Some(chapter),
+                        "{label}"
+                    );
+                    assert_eq!(claim.request_fingerprint, fingerprint.to_vec(), "{label}");
+                }
+                let failed = repo.failed.lock().unwrap();
+                assert!(
+                    failed.iter().map(String::as_str).eq(failure),
+                    "{label}: {failed:?}"
+                );
+                assert!(repo.completed_claims.lock().unwrap().is_empty(), "{label}");
+                assert!(repo.saved.lock().unwrap().is_empty(), "{label}");
+                assert!(llm.user_ids.lock().unwrap().is_empty(), "{label}");
+                assert!(llm.prompts.lock().unwrap().is_empty(), "{label}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -4179,156 +4228,6 @@ mod tests {
         assert!(llm.prompts.lock().unwrap().is_empty());
         assert!(chat_repo.saved.lock().unwrap().is_empty());
         assert_eq!(grounding_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn completed_legacy_turn_does_not_replay_an_unproven_response() {
-        let chat_repo = Arc::new(RecordingChatRepository {
-            completed_response: Some("legacy unproven response".into()),
-            legacy_persona_provenance: true,
-            ..Default::default()
-        });
-        let llm = Arc::new(RecordingLlm::default());
-        let (handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), llm.clone());
-
-        let error = handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "same legacy request".into(),
-            )
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error.downcast_ref::<AgentRequestError>(),
-            Some(AgentRequestError::TurnConflict)
-        ));
-        assert!(llm.prompts.lock().unwrap().is_empty());
-        assert!(chat_repo.saved.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn reclaimed_legacy_turn_is_superseded_before_provider_work() {
-        let chat_repo = Arc::new(RecordingChatRepository {
-            legacy_persona_provenance: true,
-            ..Default::default()
-        });
-        let llm = Arc::new(RecordingLlm::default());
-        let (handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), llm.clone());
-
-        let error = handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "retry legacy turn".into(),
-            )
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error.downcast_ref::<AgentRequestError>(),
-            Some(AgentRequestError::TurnConflict)
-        ));
-        assert_eq!(*chat_repo.failed.lock().unwrap(), vec!["superseded"]);
-        assert!(llm.prompts.lock().unwrap().is_empty());
-        assert!(chat_repo.saved.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn rewind_rejection_releases_the_reclaimed_turn() {
-        let chat_repo = Arc::new(RecordingChatRepository {
-            persisted_chapter: Some(5),
-            ..Default::default()
-        });
-        let (handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), Arc::new(RecordingLlm::default()));
-
-        let error = handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "old chapter request".into(),
-            )
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error.downcast_ref::<AgentRequestError>(),
-            Some(AgentRequestError::NotFound)
-        ));
-        assert_eq!(*chat_repo.failed.lock().unwrap(), vec!["superseded"]);
-    }
-
-    #[tokio::test]
-    async fn reclaimed_turn_revalidates_persona_against_its_persisted_chapter() {
-        let chat_repo = Arc::new(RecordingChatRepository {
-            persisted_chapter: Some(1),
-            persisted_persona_source_chapter_high_water: Some(1),
-            ..Default::default()
-        });
-        let llm = Arc::new(RecordingLlm::default());
-        let (handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), llm.clone());
-
-        let error = handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "retry the old turn".into(),
-            )
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error.downcast_ref::<AgentRequestError>(),
-            Some(AgentRequestError::Unavailable(_))
-        ));
-        assert_eq!(*chat_repo.failed.lock().unwrap(), vec!["superseded"]);
-        assert!(chat_repo.saved.lock().unwrap().is_empty());
-        assert!(llm.user_ids.lock().unwrap().is_empty());
-        assert!(llm.prompts.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn reclaimed_turn_rejects_persona_marker_drift_before_provider_work() {
-        let chat_repo = Arc::new(RecordingChatRepository {
-            persisted_persona_source_chapter_high_water: Some(1),
-            ..Default::default()
-        });
-        let llm = Arc::new(RecordingLlm::default());
-        let (handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), llm.clone());
-
-        let error = handler
-            .chat(
-                Uuid::new_v4(),
-                character_id,
-                user_id,
-                Some(novel_id),
-                "retry after persona changed".into(),
-            )
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error.downcast_ref::<AgentRequestError>(),
-            Some(AgentRequestError::TurnConflict)
-        ));
-        assert_eq!(*chat_repo.failed.lock().unwrap(), vec!["superseded"]);
-        assert!(chat_repo.saved.lock().unwrap().is_empty());
-        assert!(llm.user_ids.lock().unwrap().is_empty());
-        assert!(llm.prompts.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
