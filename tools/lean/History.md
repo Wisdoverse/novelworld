@@ -1,0 +1,135 @@
+# Reader history and committed memory
+
+The source sync revision is `e689a5bc15bee0dc1c3d754ab72c00f590328901`.
+Run `bash tools/lean/check.sh` from the repository root with the pinned
+[Lean 4.37.1 toolchain](./lean-toolchain) on `PATH`. Recheck the source mapping
+before advancing the revision. To audit dependencies, run `#print axioms` on
+each named theorem in a scratch copy.
+
+## Ordering a fixed set of eligible rows
+
+[HistoryOrder.lean](./HistoryOrder.lean) encodes `find_recent` and
+`find_by_character_user` in [the Agent chat repository](../../services/agent-service/src/infrastructure/persistence/pg_chat_repo.rs).
+The SQL key is descending message timestamp, descending turn ID with nulls
+last, character before user before any other role, and descending message ID.
+The inner join excludes messages without a turn. Prompt assembly selects the
+newest limited rows and reverses that prefix for oldest-first display.
+
+The key for `find_by_layer` in [the memory repository](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs)
+is descending importance, timestamp, and ID. `find_permanent_candidates`
+limits the UUID-v5 journey bucket by timestamp and ID and the legacy bucket
+by importance, timestamp, and ID. The legacy bucket excludes UUID-v4 rows
+with importance 7. It orders the union by bucket and then by
+importance, timestamp, and ID. The proof uses order-preserving ranks for
+stored timestamps and UUIDs. The distinct primary keys of eligible rows
+separate every tie in the full keys. Semantic retrieval orders by vector
+distance and has no modeled ID tie breaker.
+
+Sorting preserves the rows and yields the same key sequence for any
+permutation of those rows. Pages at successive offsets partition that order,
+including pages past the end. Dropping the final ID makes two distinct tied
+rows compare equal. Inserting a newer row between reads can repeat the first
+row on the second page even with the correct order.
+
+## Visibility at each read
+
+[HistoryVisibility.lean](./HistoryVisibility.lean) models the chat repository's
+join and read limits. The message must match the requested character, reader
+account, and novel. The joined turn must be completed. The message chapter
+must equal the turn chapter, and a present persona marker must satisfy
+`1 ≤ marker ≤ turn chapter ≤ progress`. A self reader needs a stored self turn
+with no reader character ID. A character reader needs that exact stored
+character ID and character identity type. Missing markers on historical rows
+are not current provenance.
+
+The paginated read also checks that the legacy client sees only a turn with a
+matching plain input fingerprint. The model takes that SQL subquery's result
+as an input. `find_recent` and `count` apply the joined guard without that
+legacy-client filter. [The Agent handler](../../services/agent-service/src/application/handlers/mod.rs)
+first resolves an owned character and validates the server reading context.
+It checks the client's chapter and character ID when supplied and checks the
+whole persisted reading context again after the query. A rewind withholds
+the fetched history even if old rows were eligible. Chapter-chat sends require
+an anchored excerpt, a self identity, and a matching guarded client view.
+
+`find_by_layer` and `search_similar` in the memory repository check scope,
+chapter, and the marker's reader-progress bound for derived layers. The
+separate `chat_has_safe_persona_provenance` and `derived_memory_is_visible`
+checks in [MemoryManager](../../services/agent-service/src/domain/services/memory_manager.rs)
+also bind the marker to the row's chapter and require a positive chapter.
+Character mode omits unscoped derived prompt memory. For an arbitrary adapter
+row at chapter 2 with marker 3, the query predicate accepts at progress 4 and
+the prompt filter rejects. The storage constraint from
+[0024](../../infra/postgres/migrations/0024_persona_provenance.sql) also rejects
+that row. The models do not cover the separate persona and prompt budget checks.
+
+`recent_character_branch_context` in [Narrative](../../services/narrative-service/src/application/handlers/mod.rs)
+filters committed choices by account, novel, chapter, and explicit witnessing.
+It orders visible events by chapter, choice ID, and source event index, keeps
+the last four, and derives the source high-water from the last event.
+[Agent's Narrative client](../../services/agent-service/src/infrastructure/http/narrative_client.rs)
+validates the envelope scope and the nonempty list of up to four ordered
+chapters, exact sole actor, and bounded summary. `validate_identity_context`
+and `add_branch_context` in the Agent handler gate projection to self and
+withhold the entire branch after a rewind below its mark. The proof treats
+successful summary text checks and envelope scope validation as inputs and
+models the eligibility and projection guards. Only chapter and summary reach
+the prompt.
+
+## Permanent memory replay
+
+[HistoryReplay.lean](./HistoryReplay.lean) follows `authenticate_committed_world_turn`
+and `save_permanent_memory` in [MemoryManager](../../services/agent-service/src/domain/services/memory_manager.rs),
+with the memory repository's `insert_if_absent` and `find_by_id`. It takes the
+authenticated parser's canonical bytes or failure as input and models the
+positive chapter and fixed importance checks explicitly. It assumes lookup
+by the proposed ID and successful repository I/O. It distinguishes insertion,
+collision with a row, and collision without a row.
+A conflict can replay only for an existing permanent row whose character,
+reader, novel, chapter, importance, and exact stored bytes match. Equivalent
+incoming presentations can yield the same canonical bytes. The retry never
+canonicalizes the existing stored bytes. Creation time, embedding, and
+persona metadata are outside the comparison. A missing row fails even after
+a conflict, and malformed bytes cannot match a valid canonical payload.
+
+## Required stored values
+
+[HistoryShapes.lean](./HistoryShapes.lean) covers the state and projection
+predicates from [0038](../../infra/postgres/migrations/0038_world_turn_completion_check.sql)
+and [0039](../../infra/postgres/migrations/0039_required_choice_and_template_values.sql).
+[0012](../../infra/postgres/migrations/0012_narrative_transitions.sql) reinstalls
+the strict choice checks on migration replay. The choice model assumes 0012's
+non-NULL transition and consequence columns. SQL `NULL` and absent keys are
+modeled as missing at their respective boundaries. JSON null is a present
+value of the wrong kind. PostgreSQL `CHECK` accepts `UNKNOWN`; the completed
+turn and ready template branches explicitly require non-NULL object values,
+and choices require each listed key and its expected kind. The separate
+choice projection requires a non-NULL rendered narrative matching the
+consequence. Omitting that guard allows `UNKNOWN` for missing text when the
+projection check is isolated. The full choice shape would still reject the
+missing key. The migration preflights reject `IS NOT TRUE`. Objects and
+arrays are checked for kind here. Their contents can still fail domain
+validation.
+
+## Executable source checks
+
+Use disposable migrated PostgreSQL as described in
+[Contributing](../../CONTRIBUTING.md#frontend) for the integration commands.
+These source tests complement the kernel checks.
+
+```bash
+cargo test --locked -p integration-tests --test repository_contracts chat_history_is_scoped_by_the_committed_reader_identity -- --exact
+cargo test --locked -p integration-tests --test repository_contracts postgres_memory_layer_pages_partition_the_visible_order -- --exact
+cargo test --locked -p integration-tests --test repository_contracts postgres_chat_and_memory_provenance_is_noninterfering -- --exact
+cargo test --locked -p agent-service --lib chapter_chat_uses_literal_source_and_proven_recent_history_only
+cargo test --locked -p agent-service --lib prompt_rechecks_derived_memory_provenance_after_the_adapter
+cargo test --locked -p agent-service --lib mismatched_client_view_stops_sends_and_history_before_turn_or_provider_work
+cargo test --locked -p narrative-service --lib branch_context_matches_labeled_histories_across_scope_progress_and_ties
+cargo test --locked -p agent-service --lib branch_context_is_non_empty_bounded_ordered_and_character_witnessed
+cargo test --locked -p agent-service --lib completed_replay_requires_the_exact_permanent_scope_and_payload
+cargo test --locked -p integration-tests --test legacy_migration world_turn_completion::completed_world_turns_require_object_transition_and_result -- --exact
+cargo test --locked -p integration-tests --test legacy_migration required_choice_and_template_values::choices_and_ready_templates_require_every_value -- --exact
+```
+
+The proofs do not establish PostgreSQL execution plans or snapshot isolation,
+server identity, transport, JSON parsing, UUID derivation, or live behavior.

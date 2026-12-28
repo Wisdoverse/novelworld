@@ -71,6 +71,16 @@ retry remains only for malformed JSON/schema/rubric/token/explanation or other
 contract violations. Transport retries remain owned by the production LLM
 client. No source-quality threshold or pass is inferred from support counts.
 
+The character verdict test covers all 600 ordered pairs of lists with zero to
+three verdicts per list. For an otherwise valid response, let `D` count expected
+`match` or `partial` verdicts. Let `S` count extracted `match` verdicts.
+If `D ≤ S`, use the following assignment for lists of any length. For each
+`k` from 1 through `D`, assign the kth expected `match` or `partial` to the kth
+extracted `match`. This exists and uses distinct matches. If `D > S`, every
+assignment must reuse a match or leave an expected verdict unassigned.
+Identity correspondence requires evidence that connects individual expected
+and extracted characters.
+
 The evaluator's source-support and exact-repeat logic is a measurement contract,
 not semantic proof. Prompt and recorded tests prove mechanics only. The
 [prospective measurement design](../../docs/H1_MEASUREMENT_DESIGN.md) supplies

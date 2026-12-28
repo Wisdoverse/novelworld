@@ -117,6 +117,13 @@ Add one concise immutable comment for that event or decision.
 Before deleting an obsolete comment, preserve unique audit and no-rerun evidence.
 Before deletion, migrate inbound links.
 
+Start with the
+[historical repair evidence index](https://github.com/Wisdoverse/novelworld/issues/847).
+Record new evidence in the owning issue. Preserve the original commit and its
+parent. Name the predicate and its witness. Record the evidence class, bounds,
+and a counterexample or negative control. Keep mixed items open until each
+predicate has evidence.
+
 During the current private rapid-iteration phase,
 [human acceptance is not required](./docs/QUALIFICATION_POLICY.md#rapid-iteration-acceptance).
 Follow [small-team review](#small-team-review) and all affected automated/required
@@ -216,6 +223,7 @@ Push and pull-request CI select jobs from the complete change set:
 | Tauri shell | Desktop contract and backend (includes Tauri dependency audit) |
 | PostgreSQL schema/migrations | Backend, integration, desktop contract, production smoke |
 | Launchers | Unix and Windows launcher contracts |
+| Lean proof directory or `.agents/skills/novelworld-invariants/SKILL.md` | Lean proofs in the policy job |
 | Shared build/configuration, workflows, or unknown paths | Full suite |
 
 `tools/ci_scope.py` owns the conservative routing rules. Mixed changes take the
@@ -226,6 +234,11 @@ scope detector or failed selected check blocks merging even when unrelated jobs
 are skipped. Manual verification (`make verify`) and reusable release CI run
 the full suite. Docker image publication and portable builds retain their
 existing release/manual triggers.
+
+When CI selects Lean, the policy job runs `bash tools/lean/check.sh` after verifying
+the pinned Linux toolchain archive. Proof failures block the required aggregate
+check. The Lean result covers the proof models. Review that the models still
+match the implementation.
 
 ### Backend
 
@@ -238,9 +251,32 @@ cargo test --workspace --exclude integration-tests
 cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -D warnings
 ```
 
+Run `cargo test --locked -p llm-client retry_delay_cannot_outlive_the_total_deadline`
+to check chat and embedding backoff over loopback HTTP. The paused Tokio clock
+advances after each route accepts a retry. A separate zero-delay retry confirms
+that loopback I/O can progress while the clock is paused. These tests check the
+250 ms test deadline and dispatch count. Production latency requires separate
+evidence.
+
+Run `cargo test --locked -p novel-service --lib legacy_relationship_progress_matrix`
+to check the legacy relationship handler. The 105 cases cover two readers, every
+non-ready status, a pending book with no chapters, and graph read errors.
+The ready books have one to three chapters.
+The in-memory adapters check the returned graph or error and the exact operation order.
+Database isolation and HTTP caching require separate evidence.
+
+Run `cargo test --locked -p novel-service --lib novel_lease_` to check lease renewal.
+The tests use Tokio's paused clock and scripted repositories for imports and
+D20 rule generation. They check cadence, claim arguments, lease loss, and stopping.
+
 Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon_chunk`.
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
+
+Run the relationship validation matrix with
+`cargo test --locked -p novel-service relationship_validation_covers_complete_and_chunk_responses`.
+It checks endpoint resolution, descriptions, chapter citations, and a cross-chunk merge.
+It uses synthetic responses and checks structural validation.
 
 The `repository_contracts` suite uses PostgreSQL and a scripted model to check
 Canon checkpoint recovery through the import retry handler. It checks which
@@ -257,6 +293,12 @@ It uses local fixtures. PostgreSQL linearization and provider quality require se
 Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
 to check the SSE decoder and provider parsers at every byte split. This
 synthetic test checks cumulative token accounting and failure handling offline.
+
+Run `cargo test --locked -p narrative-service open_world_view_recovers_a_context_valid_active_turn_only`
+to check recovery visibility before and after source admission. The fixture varies the claimed
+turn number, source chapter, and action. The test checks the exact recovery fields and omission
+of incompatible claims. It uses in-memory repositories and does not check PostgreSQL snapshot
+consistency.
 
 The backend architecture gate is static source evidence. It does not prove
 database grants, complete timeout/drain behavior, recovery drills, alerting,
@@ -277,6 +319,15 @@ scripted chat and repository responses.
 cargo test --locked -p agent-service --lib nonstreaming_completion_keeps_its_lease_alive
 cargo test --locked -p agent-service --lib lease_loss_aborts_a_blocked_commit
 ```
+
+Run the Agent chat revision histories with
+`cargo test --locked -p agent-service --lib chat_world_revision_histories`.
+Both chat paths cover stable and unavailable final context and each single-byte
+revision change with either updated branch facts or no branch context. The histories
+check the captured prompt, failed attempts, stream termination, and same-key retry.
+They use a scripted model and a fixed sequence of context reads. Real
+PostgreSQL race coverage lives in the integration suite. Provider quality
+requires separate evidence.
 
 For monitoring configuration or notification changes, run:
 
@@ -307,6 +358,10 @@ with its three-claim limit, one summary window with up to three claims, and
 with two accounts and up to two attempts. The check exhausts each bounded model
 and requires named traces for reachable scenarios and deliberate changes that
 break an invariant.
+
+For Lean proofs over arbitrary finite traces, see the
+[durable protocol proof guide](./tools/lean/README.md) and run
+`bash tools/lean/check.sh`.
 
 The world model assumes a consistent choice projection and explicit source
 coordinates. It allows one authorized, adjacent advance for the same reader
@@ -561,6 +616,22 @@ For a narrower capability-only diagnostic, `--capability-images <json-file>`
 does not provision a database or start the product. Neither mode proves a
 successful different-version upgrade/rollback journey; that remains #230.
 
+### Import recovery guidance
+
+Run both suites after changes to persisted import failure guidance or shelf actions.
+
+```bash
+cargo test --locked -p novel-service --lib import_failure_guidance_tests
+cargo test --locked -p novel-service --lib public_serialization
+cd frontend
+pnpm test ShelfPage.test.tsx
+```
+
+Novel checks reader responses for typed failures across attempt counts. The shelf
+checks the corresponding guidance and click behavior in both supported languages.
+The tests use scripted failures. They provide no evidence for successful re-import,
+recovery time, or live model quality.
+
 ### Frontend
 
 ```bash
@@ -583,6 +654,13 @@ Run `pnpm test PlayerEntryForm` to check the original-player form with
 `requestSubmit()`. The component tests inspect the exact callback payload and
 verify that blocked forms make no callback. The template and submit mutations
 are mocked. Browser checks cover the player entry flow against scripted routes.
+
+The App route tests cover the signed-out home start action, `/register`, and
+`/login` in English and Simplified Chinese. Preload the real pages during
+suite setup. Wait for the setup query, its scheduled notification, and the
+real page imports in `act` before you check the accessible headings. Click
+the home start button to exercise navigation. These checks cover route
+selection and initial mode in jsdom.
 
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
 changes. Run the PostgreSQL/Redis integration suite when changing persistence,
