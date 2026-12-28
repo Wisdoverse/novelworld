@@ -161,9 +161,21 @@ async fn production_account_exports_are_complete_scoped_deterministic_and_secret
         ),
         (
             1,
-            r#"{"ending":{"location_states":{"confidence":"closed"},"evidence":{"confidence":1}}}"#
-                .to_owned(),
+            r#"{
+                "locations":[{"id":"confidence","name":"Gate","description":"The gate","evidence":{"confidence":1}}],
+                "ending":{"location_states":{"confidence":"closed"},"evidence":{"confidence":1}}
+            }"#.to_owned(),
             "canon",
+        ),
+        (
+            1,
+            r#"{"events":[{"evidence":{"confidence":1}},{}]}"#.to_owned(),
+            "uncertain",
+        ),
+        (
+            1,
+            r#"{"events":[{"evidence":{"confidence":1}},{"evidence":{"confidence":[1]}}]}"#.to_owned(),
+            "uncertain",
         ),
     ];
     for section in [
@@ -553,19 +565,16 @@ async fn production_account_exports_are_complete_scoped_deterministic_and_secret
     // or below-1.0 confidence -> uncertain). The roadmap forbids silently
     // promoting uncertainty to canon, so confidence-less content is
     // uncertain, not canon.
-    assert_eq!(
-        novel_records
-            .iter()
-            .filter(|row| row["kind"] == "canon_story_model")
-            .count(),
-        4 + additional_models.len()
-    );
-    for record in &novel_records {
-        if record["kind"] != "canon_story_model" {
-            continue;
-        }
+    let models: Vec<_> = novel_records
+        .iter()
+        .filter(|row| row["kind"] == "canon_story_model")
+        .collect();
+    assert_eq!(models.len(), 4 + additional_models.len());
+    for (index, record) in models.into_iter().enumerate() {
+        let version = record["data"]["model_version"].as_i64().unwrap();
+        assert_eq!(version, i64::try_from(index).unwrap() + 1);
         let source = record["data"]["source"].as_str().unwrap();
-        match record["data"]["model_version"].as_i64().unwrap() {
+        match version {
             1 => assert_eq!(
                 source, "uncertain",
                 "confidence-less content must stay uncertain"

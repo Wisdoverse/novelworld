@@ -194,7 +194,10 @@ under issue #1031. The fact sections follow
 `label_canon_iff` requires schema v1, no recursive low-confidence veto,
 a nonempty list, and a passing confidence flag on every flattened item.
 The SQL maps malformed sections to a failing item, and omitted sections and
-empty arrays contribute none. The proof assumes the JSON traversal and
+empty arrays contribute none. `reported_confidence_required` models SQL
+`COALESCE` by mapping missing evidence to false. Dropping missing evidence
+would incorrectly accept a pair with one passing fact and one missing fact.
+The proof assumes the JSON traversal and
 numeric comparison supply those flags. It does not validate extraction
 quality or SQL execution.
 
