@@ -147,6 +147,28 @@ describe('chat turn isolation', () => {
     expect(state.failedTurn[SELF_SESSION]?.turnId).toBe(stream.turnId);
   });
 
+  it('ignores a cancelled attempt that delivers text after a same-key retry', () => {
+    const state = useChatStore.getState;
+    expect(send('question')).toBe(true);
+    const first = streams[0];
+    state().cancelMessage(SELF_SESSION, first.turnId);
+    state().retryMessage(SELF_SESSION);
+    const retry = streams[1];
+
+    expect(streams).toHaveLength(2);
+    expect(first.cancel).toHaveBeenCalledOnce();
+    expect(retry.turnId).toBe(first.turnId);
+    expect(retry.payload).toEqual(first.payload);
+    expect(state().messages[SELF_SESSION].map(message => message.content)).toEqual(['question']);
+
+    first.onChunk('old ');
+    retry.onChunk('new');
+    retry.onDone({ turnId: retry.turnId, replayed: true, legacy: false });
+
+    expect(state().messages[SELF_SESSION].map(message => [message.role, message.content]))
+      .toEqual([['user', 'question'], ['character', 'new']]);
+  });
+
   it('cancels active streams and ignores their late callbacks after reset', () => {
     send();
     const stream = streams[0];
