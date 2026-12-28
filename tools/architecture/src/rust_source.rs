@@ -94,10 +94,6 @@ struct InternalAliases {
     issues: Vec<(Span, String)>,
 }
 
-fn collect_internal_aliases(file: &File) -> InternalAliases {
-    collect_internal_aliases_with_dependencies(file, &HashMap::new())
-}
-
 fn collect_internal_aliases_with_dependencies(
     file: &File,
     dependency_packages: &HashMap<String, String>,
@@ -243,10 +239,6 @@ enum SqlApi {
         macro_index: usize,
     },
     Unsupported,
-}
-
-fn collect_sql_aliases(file: &File) -> SqlAliases {
-    collect_sql_aliases_with_dependencies(file, &HashMap::new())
 }
 
 fn collect_sql_aliases_with_dependencies(
@@ -3003,87 +2995,43 @@ pub fn self_test() -> Result<()> {
     assert!(!Layer::Domain.allows(Layer::Infrastructure));
     assert!(Layer::Interface.allows(Layer::Application));
 
-    let file = syn::parse_file(
-        r#"
+    let conditional_sql = r#"
         const FIRST: &str = "SELECT * FROM users";
         fn sample() {
             let sql = if true { "SELECT * FROM users" } else { "SELECT * FROM novels" };
             sqlx::query(sql);
         }
-        "#,
-    )?;
-    let constants = collect_constants(&file);
+        "#;
+    let constants = collect_constants(&syn::parse_file(conditional_sql)?);
     assert_eq!(constants["FIRST"], vec!["SELECT * FROM users"]);
 
-    let mut diagnostics = Vec::new();
-    let mut sql_calls = Vec::new();
-    let mut references = 0;
-    let mut facts = RuntimeFacts::default();
-    {
-        let mut analyzer = Analyzer {
-            service: "test-service",
-            relative: "services/test-service/src/infrastructure/persistence/test.rs",
-            module: vec!["infrastructure".into(), "persistence".into(), "test".into()],
-            layer: Some(Layer::Infrastructure),
-            diagnostics: &mut diagnostics,
-            sql_calls: &mut sql_calls,
-            explicit_references: &mut references,
-            facts: &mut facts,
-            constants,
-            sql_aliases: collect_sql_aliases(&file),
-            internal_aliases: collect_internal_aliases(&file),
-            local_names: collect_local_names(&file),
-            dependency_packages: HashMap::new(),
-            scopes: Vec::new(),
-            query_scopes: Vec::new(),
-            current_function: "<module>".into(),
-            facts_enabled: true,
-            in_use: false,
-            composition_root: false,
-            saw_reqwest: false,
-            saw_internal_http_marker: false,
-        };
-        analyzer.visit_file(&file);
-    }
+    let (diagnostics, sql_calls, _) = analyze_snippet(
+        conditional_sql,
+        "test-service",
+        "services/test-service/src/infrastructure/persistence/test.rs",
+        vec!["infrastructure".into(), "persistence".into(), "test".into()],
+        Some(Layer::Infrastructure),
+        HashMap::new(),
+        true,
+    )?;
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(sql_calls.len(), 2);
 
-    let format_file = syn::parse_file(
+    let (diagnostics, _, facts) = analyze_snippet(
         r#"fn config() { let _ = format!("{}", std::env::var("RUST_LOG").unwrap()); }"#,
+        "test-service",
+        "services/test-service/src/main.rs",
+        Vec::new(),
+        None,
+        HashMap::new(),
+        true,
     )?;
-    let mut diagnostics = Vec::new();
-    let mut sql_calls = Vec::new();
-    let mut references = 0;
-    let mut facts = RuntimeFacts::default();
-    {
-        let mut analyzer = Analyzer {
-            service: "test-service",
-            relative: "services/test-service/src/main.rs",
-            module: Vec::new(),
-            layer: None,
-            diagnostics: &mut diagnostics,
-            sql_calls: &mut sql_calls,
-            explicit_references: &mut references,
-            facts: &mut facts,
-            constants: HashMap::new(),
-            sql_aliases: collect_sql_aliases(&format_file),
-            internal_aliases: collect_internal_aliases(&format_file),
-            local_names: collect_local_names(&format_file),
-            dependency_packages: HashMap::new(),
-            scopes: Vec::new(),
-            query_scopes: Vec::new(),
-            current_function: "<module>".into(),
-            facts_enabled: true,
-            in_use: false,
-            composition_root: true,
-            saw_reqwest: false,
-            saw_internal_http_marker: false,
-        };
-        analyzer.visit_file(&format_file);
-    }
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, "LAYER008");
+    assert_eq!(diagnostics[0].path, "services/test-service/src/main.rs");
     assert!(facts.env_keys.contains("RUST_LOG"));
 
-    let hidden_sql = syn::parse_file(
+    let (diagnostics, sql_calls, _) = analyze_snippet(
         r#"
         async fn ready() {
             let _ = matches!(
@@ -3092,37 +3040,13 @@ pub fn self_test() -> Result<()> {
             );
         }
         "#,
+        "test-service",
+        "services/test-service/src/infrastructure/persistence/hidden.rs",
+        vec!["infrastructure".into(), "persistence".into()],
+        Some(Layer::Infrastructure),
+        HashMap::new(),
+        true,
     )?;
-    let mut diagnostics = Vec::new();
-    let mut sql_calls = Vec::new();
-    let mut references = 0;
-    let mut facts = RuntimeFacts::default();
-    {
-        let mut analyzer = Analyzer {
-            service: "test-service",
-            relative: "services/test-service/src/infrastructure/persistence/hidden.rs",
-            module: vec!["infrastructure".into(), "persistence".into()],
-            layer: Some(Layer::Infrastructure),
-            diagnostics: &mut diagnostics,
-            sql_calls: &mut sql_calls,
-            explicit_references: &mut references,
-            facts: &mut facts,
-            constants: HashMap::new(),
-            sql_aliases: collect_sql_aliases(&hidden_sql),
-            internal_aliases: collect_internal_aliases(&hidden_sql),
-            local_names: collect_local_names(&hidden_sql),
-            dependency_packages: HashMap::new(),
-            scopes: Vec::new(),
-            query_scopes: Vec::new(),
-            current_function: "<module>".into(),
-            facts_enabled: true,
-            in_use: false,
-            composition_root: false,
-            saw_reqwest: false,
-            saw_internal_http_marker: false,
-        };
-        analyzer.visit_file(&hidden_sql);
-    }
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(sql_calls.len(), 1);
 
