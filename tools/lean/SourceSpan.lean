@@ -58,6 +58,26 @@ theorem next_match_preserves_overlap (current step : Nat) (starts : List Nat)
     simp only [firstAtLeast, gap]
     rw [ih (fun other member => boundaries other (List.mem_cons_of_mem _ member))]
 
+theorem next_utf8_match_preserves_overlap (before : String) (first : Char)
+    (between : List String) :
+    let current := before.utf8ByteSize
+    let later := between.map (fun gap => (before ++ String.singleton first ++ gap).utf8ByteSize)
+    firstAtLeast (current + first.utf8Size) (current :: later) =
+      firstAtLeast (current + 1) (current :: later) := by
+  dsimp
+  apply next_match_preserves_overlap _ _ _ (Char.utf8Size_pos first)
+  intro start member greater
+  rcases List.mem_cons.mp member with same | member
+  · omega
+  · obtain ⟨gap, _, rfl⟩ := List.mem_map.mp member
+    simp [String.utf8ByteSize_append]
+
+-- In 界界界終 the failed first candidate for 界界終 must skip only one scalar.
+theorem full_fragment_skip_misses_utf8_hit :
+    firstAtLeast ('界'.utf8Size) ["界".utf8ByteSize] = some "界".utf8ByteSize ∧
+      firstAtLeast ("界界終".utf8ByteSize) ["界".utf8ByteSize] = none := by
+  decide
+
 def cachedHit (bound : Nat) (old : Option Nat) (starts : List Nat) : Option Nat :=
   match old with
   | some start => if bound ≤ start then old else firstAtLeast bound starts
