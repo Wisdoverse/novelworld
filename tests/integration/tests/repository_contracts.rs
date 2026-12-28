@@ -4817,7 +4817,7 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             eligible(true).count(),
             "{scope}"
         );
-        for limit in [1, 2, 3, 20] {
+        for limit in [0, 1, 2, 3, 10, 20] {
             let recent = chat_repo
                 .find_recent(
                     conversation_character_id,
@@ -4834,7 +4834,17 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             assert_messages(recent, expected, &format!("{scope}, recent limit {limit}"));
         }
         for include_chapter_chat in [true, false] {
-            for (limit, offset) in [(20, 0), (2, 0), (2, 0), (2, 2), (3, 0), (3, 3), (3, 6)] {
+            for (limit, offset) in [
+                (0, 0),
+                (10, 0),
+                (20, 0),
+                (2, 0),
+                (2, 0),
+                (2, 2),
+                (3, 0),
+                (3, 3),
+                (3, 6),
+            ] {
                 let page = chat_repo
                     .find_by_character_user(
                         conversation_character_id,
