@@ -94,6 +94,70 @@ theorem missing_evidence_never_asserts_success_flags (zero : Bool) (failures : O
     projected.primaryFlags = [] ∧ projected.primaryUnclassified = false := by
   simp [report, snapshots, primaryCodes]
 
+structure Failure where
+  stage : String
+  code : String
+  deriving DecidableEq
+
+structure Recorded where
+  primary : Option Failure := none
+  codes : List String := []
+
+def recordFailure (recorded : Recorded) (failure : Failure) : Recorded :=
+  { primary := recorded.primary.or (some failure)
+    codes := if failure.code ∈ recorded.codes then recorded.codes else recorded.codes ++ [failure.code] }
+
+private theorem existing_primary_stays (recorded : Recorded) (later : List Failure)
+    (present : recorded.primary = some first) :
+    (later.foldl recordFailure recorded).primary = some first := by
+  induction later generalizing recorded with
+  | nil => exact present
+  | cons failure later ih =>
+    exact ih (recordFailure recorded failure) (by simp [recordFailure, present])
+
+theorem appended_failures_preserve_primary (history later : List Failure)
+    (present : (history.foldl recordFailure {}).primary = some first) :
+    ((history ++ later).foldl recordFailure {}).primary = some first := by
+  rw [List.foldl_append]
+  exact existing_primary_stays _ later present
+
+private theorem recorded_code_membership (history : List Failure) (recorded : Recorded)
+    (code : String) :
+    code ∈ (history.foldl recordFailure recorded).codes ↔
+      code ∈ recorded.codes ∨ code ∈ history.map Failure.code := by
+  induction history generalizing recorded with
+  | nil => simp
+  | cons failure history ih =>
+    simp only [List.foldl_cons, ih, List.map_cons, List.mem_cons]
+    by_cases duplicate : failure.code ∈ recorded.codes
+    · simp only [recordFailure, ite_eq_left duplicate]
+      constructor
+      · rintro (old | later)
+        · exact Or.inl old
+        · exact Or.inr (Or.inr later)
+      · rintro (old | same | later)
+        · exact Or.inl old
+        · exact Or.inl (same ▸ duplicate)
+        · exact Or.inr later
+    · simp [recordFailure, duplicate, or_assoc]
+
+def reportHistory (zero : Bool) (history : List Failure) : Report :=
+  let recorded := history.foldl recordFailure {}
+  report ⟨zero, some recorded.codes, some { primaryCode := recorded.primary.map Failure.code }⟩
+
+theorem metric_flag_matches_history (history : List Failure) (zero : Bool) (code : String)
+    (allowed : code ∈ failureCodes) :
+    code ∈ (reportHistory zero history).failureFlags ↔ code ∈ history.map Failure.code := by
+  simp [reportHistory, failure_flags_match_exactly_the_allowlist, recorded_code_membership, allowed]
+
+example :
+    let gateway : Failure := ⟨"readiness", "gateway_not_ready"⟩
+    let metric : Failure := ⟨"cleanup", "diagnostic_metrics_missing"⟩
+    let forward := reportHistory true [gateway, metric]
+    let reversed := reportHistory true [metric, gateway, metric]
+    forward.primaryFlags = ["gateway_not_ready"] ∧ reversed.primaryUnclassified = true ∧
+      forward.failureFlags = reversed.failureFlags := by decide
+
 def stagesRecorded : Evidence :=
   { imageKeys := some ["base"], snapshotKeys := some snapshots, baseTimingFields := some 1 }
 

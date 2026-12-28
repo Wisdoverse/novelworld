@@ -557,11 +557,78 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
         .execute(&pool)
         .await
         .unwrap();
+    let mut survivor_cases = Vec::new();
+    for mask in 0..8 {
+        let chapter = uuid::Uuid::new_v4();
+        let source = format!("mask {mask}: {}", "a界🙂".repeat(900));
+        let pieces = sql_backfill_model(&source);
+        assert_eq!(
+            pieces.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        sqlx::query(
+            "INSERT INTO chapters (id, novel_id, chapter_number, content) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(chapter)
+        .bind(novel)
+        .bind(13 + mask)
+        .bind(source)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut original_ids = Vec::new();
+        let mut survivors = Vec::new();
+        for (index, _) in &pieces {
+            let id = uuid::Uuid::new_v4();
+            let stale = format!("stale mask {mask}, index {index}");
+            original_ids.push(id);
+            sqlx::query("INSERT INTO chapter_chunks (id, chapter_id, chunk_index, content) VALUES ($1, $2, $3, $4)")
+                .bind(id)
+                .bind(chapter)
+                .bind(index)
+                .bind(&stale)
+                .execute(&pool)
+                .await
+                .unwrap();
+            if mask & (1 << index) == 0 {
+                sqlx::query("DELETE FROM chapter_chunks WHERE id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            } else {
+                survivors.push((id, *index, stale));
+            }
+        }
+        let before = chunk_rows(&pool, chapter).await;
+        assert_eq!(
+            before
+                .iter()
+                .map(|row| (row.0, row.1, row.2.clone()))
+                .collect::<Vec<_>>(),
+            survivors,
+            "mask {mask} before replay"
+        );
+        survivor_cases.push((chapter, pieces, original_ids, before));
+    }
+
     let mutated = all_chunk_rows(&pool).await;
     sqlx::raw_sql(CHAPTER_LORE_MIGRATION)
         .execute(&pool)
         .await
         .unwrap();
+    let mut recovered_survivors = Vec::new();
+    for (mask, (chapter, pieces, original_ids, before)) in survivor_cases.iter().enumerate() {
+        let after = chunk_rows(&pool, *chapter).await;
+        if mask == 0 {
+            assert_eq!(indexed_content(&after), *pieces, "empty survivor set");
+            assert!(after.iter().all(|row| !original_ids.contains(&row.0)));
+        } else {
+            assert_eq!(&after, before, "mask {mask} after replay");
+        }
+        recovered_survivors.push(after);
+    }
     assert_eq!(
         indexed_lengths(&chunk_rows(&pool, partial).await),
         vec![(0, 11), (2, 900)],
@@ -576,12 +643,13 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
     assert!(reset_rows.iter().all(|row| !reset_ids.contains(&row.0)));
     let mut expected = mutated;
     expected.extend(reset_rows);
+    expected.extend(recovered_survivors[0].iter().cloned());
     expected.sort();
     let mut replayed = all_chunk_rows(&pool).await;
     replayed.sort();
     assert_eq!(
         replayed, expected,
-        "replay must write only the reset chapter"
+        "replay must write only chapters without surviving chunks"
     );
 
     let repaired = all_chunk_rows(&pool).await;
@@ -589,6 +657,9 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
         .execute(&pool)
         .await
         .unwrap();
+    for ((chapter, _, _, _), expected_rows) in survivor_cases.iter().zip(recovered_survivors) {
+        assert_eq!(chunk_rows(&pool, *chapter).await, expected_rows);
+    }
     assert_eq!(all_chunk_rows(&pool).await, repaired);
     pool.close().await;
     sqlx::query("DROP DATABASE novelworld_lore_replay")

@@ -407,7 +407,7 @@ pub async fn run(pool: &PgPool, user: Uuid, other_user: Uuid, source: Uuid) {
             .unwrap();
         matcher.1.store(outcome, Ordering::SeqCst);
         let advisory = handler.suggest(user, target).await.unwrap();
-        assert_eq!(serde_json::to_value(&advisory.status).unwrap(), expected);
+        assert_eq!(serde_json::to_value(advisory.status).unwrap(), expected);
         assert!(advisory.suggestion.is_none());
         assert_eq!(
             repository.find_for_novel(user, target).await.unwrap(),
@@ -1012,6 +1012,54 @@ pub async fn run(pool: &PgPool, user: Uuid, other_user: Uuid, source: Uuid) {
         clues[&target].private_all.as_deref(),
         Some(&["Hidden Tower".to_string(), "Moon Guild".to_string()][..])
     );
+    let ids = [target, candidate, missing, off_shelf];
+    let expected = std::collections::BTreeMap::from([
+        (
+            target,
+            BookClues {
+                chapter_one: vec![],
+                private_all: Some(vec!["Hidden Tower".into(), "Moon Guild".into()]),
+            },
+        ),
+        (
+            candidate,
+            BookClues {
+                chapter_one: vec![],
+                private_all: Some(vec![]),
+            },
+        ),
+        (missing, BookClues::default()),
+    ]);
+    let (mut accepted, mut rejected) = (0, 0);
+    for length in 0..=3 {
+        for encoded in 0..4usize.pow(length) {
+            let requested: Vec<_> = (0..length)
+                .map(|position| ids[(encoded / 4usize.pow(position)) % ids.len()])
+                .collect();
+            let result = canon.find_series_clues(&requested).await;
+            if requested.contains(&off_shelf) {
+                assert!(result.is_err(), "{requested:?}");
+                rejected += 1;
+            } else {
+                let observed = result.unwrap();
+                let scoped: std::collections::BTreeMap<_, _> = expected
+                    .iter()
+                    .filter(|(id, _)| requested.contains(id))
+                    .map(|(&id, clues)| (id, clues))
+                    .collect();
+                assert_eq!(
+                    observed
+                        .iter()
+                        .map(|(&id, clues)| (id, clues))
+                        .collect::<std::collections::BTreeMap<_, _>>(),
+                    scoped,
+                    "{requested:?}"
+                );
+                accepted += 1;
+            }
+        }
+    }
+    assert_eq!((accepted, rejected), (40, 45));
     assert!(handler.suggest(user, target).await.unwrap().cached);
     assert_eq!(matcher.0.load(Ordering::SeqCst), before_failure);
     let corrupt_latest = Uuid::new_v4();

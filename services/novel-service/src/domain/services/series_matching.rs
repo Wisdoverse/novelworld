@@ -177,7 +177,8 @@ mod tests {
     #[test]
     fn whole_book_names_stay_private_and_require_the_name_in_a_source_excerpt() {
         use crate::domain::entities::canon_story_model::{
-            CanonEndingSnapshot, CanonLocation, CanonStoryContent, SourceCitation, SourceEvidence,
+            CanonEndingSnapshot, CanonFaction, CanonLocation, CanonStoryContent, SourceCitation,
+            SourceEvidence,
         };
         let evidence = |chapters: &[i32], excerpt: &str| SourceEvidence {
             confidence: 1.0,
@@ -242,12 +243,117 @@ mod tests {
                 description: "source".into(),
                 evidence: evidence(&[9], &name),
             });
+            if (255..=257).contains(&count) {
+                let repeated = model.content.locations.last().unwrap();
+                model.content.factions.push(CanonFaction {
+                    id: repeated.id.clone(),
+                    name: repeated.name.clone(),
+                    description: "same clue in another catalog".into(),
+                    evidence: repeated.evidence.clone(),
+                });
+            }
             if [128, 129, 197, 255, 256, 257].contains(&count) {
                 let clues = BookClues::from_model(&model);
                 assert_eq!(clues.chapter_one, ["伦敦"]);
                 assert_eq!(
                     clues.private_all.as_ref().map(Vec::len),
                     (count <= 256).then_some(count)
+                );
+                if (255..=256).contains(&count) {
+                    let mut expected = ["伦敦", "后文秘密", "混合秘密"].map(str::to_owned).to_vec();
+                    expected.extend((4..=count).map(|i| format!("后续地点{i}")));
+                    expected.sort_unstable();
+                    assert_eq!(clues.private_all, Some(expected));
+                }
+            }
+        }
+
+        let at_limit = "界".repeat(40);
+        let oversized = "界".repeat(41);
+        let padded_oversized = format!(" {}", "境".repeat(40));
+        let mut cases = vec![
+            ("Missing", evidence(&[], "Missing"), false, false),
+            ("Mixed", evidence(&[1, 2], "Mixed"), false, true),
+            ("Later", evidence(&[2], "Later"), false, true),
+            ("Wrong", evidence(&[1], "Different"), false, false),
+            (" Raw ", evidence(&[1], "Raw"), false, false),
+            (" Trim ", evidence(&[1], "A Trim clue"), true, true),
+            ("   ", evidence(&[1], "   "), false, false),
+            ("A\tB", evidence(&[1], "A\tB"), false, false),
+            (&oversized, evidence(&[1], &oversized), false, false),
+            (
+                &padded_oversized,
+                evidence(&[1], &padded_oversized),
+                false,
+                false,
+            ),
+            (&at_limit, evidence(&[1], &at_limit), true, true),
+        ];
+        let mut mixed_literal = evidence(&[1], "Different");
+        mixed_literal
+            .provenance
+            .extend(evidence(&[2], "Exact").provenance);
+        cases.push(("Exact", mixed_literal, false, true));
+        for name in ["Z1", "Z2", "Z3", "Z4", "Z5", "Z6", "Z6", "A"] {
+            cases.push((name, evidence(&[1], name), true, true));
+        }
+        let expected = |chapter_one| {
+            let names = cases
+                .iter()
+                .filter(
+                    |(_, _, public, private)| {
+                        if chapter_one {
+                            *public
+                        } else {
+                            *private
+                        }
+                    },
+                )
+                .map(|(name, ..)| name.trim().to_owned())
+                .collect::<BTreeSet<_>>();
+            names
+                .into_iter()
+                .take(if chapter_one { 6 } else { usize::MAX })
+                .collect::<Vec<_>>()
+        };
+        let chapter_one = expected(true);
+        let private_all = expected(false);
+        for offset in 0..cases.len() {
+            for factions in [false, true] {
+                model.content.locations.clear();
+                model.content.factions.clear();
+                for (id, (name, evidence, ..)) in cases
+                    .iter()
+                    .cycle()
+                    .skip(offset)
+                    .take(cases.len())
+                    .enumerate()
+                {
+                    if factions {
+                        model.content.factions.push(CanonFaction {
+                            id: id.to_string(),
+                            name: (*name).into(),
+                            description: String::new(),
+                            evidence: evidence.clone(),
+                        });
+                    } else {
+                        model.content.locations.push(CanonLocation {
+                            id: id.to_string(),
+                            name: (*name).into(),
+                            description: String::new(),
+                            evidence: evidence.clone(),
+                        });
+                    }
+                }
+                let clues = BookClues::from_model(&model);
+                assert_eq!(
+                    clues.chapter_one, chapter_one,
+                    "offset {offset}, factions {factions}"
+                );
+                assert_eq!(
+                    clues.private_all.as_deref(),
+                    Some(private_all.as_slice()),
+                    "offset {offset}, factions {factions}"
                 );
             }
         }
