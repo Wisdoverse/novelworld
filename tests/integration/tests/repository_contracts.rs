@@ -2665,14 +2665,37 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
         .unwrap()
     };
 
+    let expire = async |id| {
+        assert_eq!(
+            sqlx::query("UPDATE novel_import_jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE novel_id = $1")
+                .bind(id).execute(&pool).await.unwrap().rows_affected(),
+            1
+        );
+    };
     #[derive(Debug)]
     enum Ending {
         Complete,
         Expire,
         Fail,
+        RenewAfterExpiry,
     }
-    for ending in [Ending::Complete, Ending::Expire, Ending::Fail] {
-        let novel = Novel::create(user_id, format!("Budget ceiling: {ending:?}"), None);
+    assert_eq!(MAX_IMPORT_ATTEMPTS, 3);
+    let histories = (0..4).flat_map(|expired_prefix| {
+        [
+            Ending::Complete,
+            Ending::Expire,
+            Ending::Fail,
+            Ending::RenewAfterExpiry,
+        ]
+        .into_iter()
+        .map(move |ending| (expired_prefix, ending))
+    });
+    for (expired_prefix, ending) in histories {
+        let novel = Novel::create(
+            user_id,
+            format!("Budget ceiling: {expired_prefix} {ending:?}"),
+            None,
+        );
         let id = novel.id;
         let chapter = Chapter::new(
             id,
@@ -2685,10 +2708,14 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
         for expected_attempt in 1..MAX_IMPORT_ATTEMPTS {
             let claim = repo.claim_import(id, user_id).await.unwrap().unwrap();
             assert_eq!(claim.attempt, expected_attempt);
-            assert!(repo
-                .fail_import(id, claim.attempt, "seeded_failure", "seeded")
-                .await
-                .unwrap());
+            if expired_prefix & (1 << (expected_attempt - 1)) != 0 {
+                expire(id).await;
+            } else {
+                assert!(repo
+                    .fail_import(id, claim.attempt, "seeded_failure", "seeded")
+                    .await
+                    .unwrap());
+            }
         }
         let final_claim = repo.claim_import(id, user_id).await.unwrap().unwrap();
         assert_eq!(final_claim.attempt, MAX_IMPORT_ATTEMPTS);
@@ -2704,15 +2731,50 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
             live,
             "a missed claim must preserve the live final lease and novel"
         );
-        assert!(!contender
-            .renew_import(id, final_claim.attempt - 1)
-            .await
-            .unwrap());
+        for stale in 1..final_claim.attempt {
+            assert!(!contender.renew_import(id, stale).await.unwrap());
+            assert_eq!(
+                read_state(id).await,
+                live,
+                "stale renewal for attempt {stale}"
+            );
+            assert!(!contender
+                .fail_import(id, stale, "stale_failure", "stale")
+                .await
+                .unwrap());
+            assert_eq!(
+                read_state(id).await,
+                live,
+                "stale failure for attempt {stale}"
+            );
+        }
         assert!(repo.renew_import(id, final_claim.attempt).await.unwrap());
         assert!(read_state(id).await.lease_expires_at.unwrap() >= live_lease);
 
+        if matches!(ending, Ending::RenewAfterExpiry) {
+            expire(id).await;
+            let expired = read_state(id).await;
+            assert!(repo.renew_import(id, final_claim.attempt).await.unwrap());
+            let renewed = read_state(id).await;
+            assert!(renewed.lease_expires_at > expired.lease_expires_at);
+            assert!(renewed.lease_expires_at >= Some(live_lease));
+            assert_eq!(
+                renewed,
+                ImportState {
+                    lease_expires_at: renewed.lease_expires_at,
+                    job_updated_at: renewed.job_updated_at,
+                    ..expired
+                }
+            );
+            assert!(contender.claim_import(id, user_id).await.unwrap().is_none());
+            assert_eq!(
+                read_state(id).await,
+                renewed,
+                "renewed lease survives claim"
+            );
+        }
         match ending {
-            Ending::Complete => {
+            Ending::Complete | Ending::RenewAfterExpiry => {
                 let characters = CharacterPgRepository::new(pool.clone());
                 let character =
                     Character::new(id, "Final-attempt hero".into(), CharacterRole::Protagonist);
@@ -2746,8 +2808,7 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
                 continue;
             }
             Ending::Expire => {
-                sqlx::query("UPDATE novel_import_jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE novel_id = $1")
-                    .bind(id).execute(&pool).await.unwrap();
+                expire(id).await;
                 assert!(repo
                     .recoverable_imports(100)
                     .await
@@ -2779,6 +2840,12 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
             terminal.parse_error.as_deref(),
             Some(IMPORT_BUDGET_EXHAUSTED_MESSAGE)
         );
+        assert!(!repo.renew_import(id, final_claim.attempt).await.unwrap());
+        assert_eq!(
+            read_state(id).await,
+            terminal,
+            "exhaustion fences the final token"
+        );
         assert!(!repo
             .recoverable_imports(100)
             .await
@@ -2795,6 +2862,7 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
                 .to_string(),
             IMPORT_BUDGET_EXHAUSTED_MESSAGE
         );
+        assert_eq!(read_state(id).await, terminal);
     }
 }
 

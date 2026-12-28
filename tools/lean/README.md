@@ -53,6 +53,15 @@ fail at the competing claim assertion.
 cargo test --locked -p integration-tests --test repository_contracts import_claims_are_capped_and_terminate_with_budget_exhausted -- --exact
 ```
 
+The ceiling test runs all 16 combinations of expiry or explicit failure on
+the first two attempts and four final outcomes. Given the same expired last
+attempt, `final_expiry_order` distinguishes renewal before a claim and its
+separate exhaustion write from renewal after those writes. Renewing first
+leaves the token live. Exhaustion first makes the job fixed under every
+modeled action, as `exhaustion_terminal` proves. The concrete Lean witness
+renews an expired final token before the contender and preserves it.
+The test controls the ordering with SQL expiry and completed calls.
+
 The same suite's `durable_import_claim_is_recoverable_and_attempt_fenced`
 checks recovery with a superseded token. See [Import.tla](../model-check/Import.tla).
 
