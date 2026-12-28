@@ -97,6 +97,25 @@ use a seventh unique key arriving late enough to displace an earlier one.
 cargo test --locked -p novel-service --lib whole_book_names_stay_private_and_require_the_name_in_a_source_excerpt
 ```
 
+At source pin `ce1556350d7b147937658766f9284ee0f93478f4`,
+`take_insert_take` proves that discarding the tail before another ordered
+insertion preserves the final prefix. `bounded_names_eq_take` lifts this
+to every bound in the recursive input direction of `uniqueNames`. The
+six-name public projection uses this law. The separate private overflow
+law still rejects more than 256 distinct names. The model assumes stable
+keys that preserve equality and the sort order of trimmed names.
+
+The local selector above checks both entity catalogs, literal matching
+before trimming, the length boundary, and duplicate private clues.
+The disposable PostgreSQL selector below checks all 85 ordered requests
+of up to three existing novel IDs, with 40 successful reads and 45
+malformed-winner errors. It covers the actual repository and requires
+the migrated PostgreSQL and Redis fixture in [Contributing](../../CONTRIBUTING.md).
+
+```sh
+cargo test --locked -p integration-tests --test repository_contracts private_series_rules_preserve_provenance_budget_and_erasure -- --exact --test-threads=1
+```
+
 ## Lore backfill
 
 [Migration 0007](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/infra/postgres/migrations/0007_chapter_lore_search.sql#L23-L39)
