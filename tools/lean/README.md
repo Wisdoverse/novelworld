@@ -82,6 +82,21 @@ consistent choice projection, and atomic decisions under the shared
 world-state lock. It starts at the initial clock with no legacy rows. Its
 journal stores the newest entry first.
 
+The ordered writer proofs start with an idle chapter-two entry and a fresh
+turn key at an arbitrary clock. An absent source projects to chapter two in
+this fixture. It matches the original entry and becomes stale after extension
+to chapter three. This projection covers those two contexts. An explicit
+chapter-three claim at the current clock can acquire after admission. The
+database test holds the authority row until both writers queue, then checks
+both committed relations, the source marker, and the unchanged turn clock.
+The controlled orders leave application visibility and scheduling outside
+the model.
+
+```bash
+cargo test --locked -p integration-tests --test repository_contracts world_source_deterministic_database_queue_proves_both_admission_reservation_orders -- --exact
+```
+
+
 [`project_journey_memory` and `reconcile_pending_memory_projections_once`](../../services/narrative-service/src/application/handlers/mod.rs)
 use the committed turn to recover pending memory. The fact write follows
 [`save_permanent_memory`](../../services/agent-service/src/domain/services/memory_manager.rs)
