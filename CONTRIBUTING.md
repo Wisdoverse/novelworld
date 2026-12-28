@@ -273,6 +273,10 @@ Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
 
+The Canon stop tests also check unread replies, remaining budget, and unpublished state.
+Run `cargo test --locked -p novel-service --lib character_summary_` to check summary fallback.
+The summary tests check exact prompts, the last truncation, and remaining budget.
+
 Run the relationship validation matrix with
 `cargo test --locked -p novel-service relationship_validation_covers_complete_and_chunk_responses`.
 It checks endpoint resolution, descriptions, chapter citations, and a cross-chunk merge.
@@ -289,6 +293,13 @@ Run the branch retry property with
 `cargo test --locked -p narrative-service --lib branch_generation_retry_boundaries`.
 It checks bounded response histories and reader authority before each retry.
 It uses local fixtures. PostgreSQL linearization and provider quality require separate evidence.
+
+Run `cargo test --locked -p narrative-service --lib world_turn_stops_at_first_rejection`
+and `cargo test --locked -p narrative-service --lib client_world_revision_is_the_claim`.
+The matrix checks which rejection wins when faults affect different stages.
+It checks exact claim failures and the journal, provider, commit, and memory boundaries.
+It uses in-memory repositories and a scripted provider. Database ordering
+and provider behavior require separate evidence.
 
 Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
 to check the SSE decoder and provider parsers at every byte split. This
@@ -341,6 +352,11 @@ They use a scripted model and a fixed sequence of context reads. Real
 PostgreSQL race coverage lives in the integration suite. Provider quality
 requires separate evidence.
 
+Run `cargo test --locked -p agent-service --lib chat_entry_rejection_histories`
+to exercise both chat entry paths against the same 12 rejection inputs.
+The matrix checks typed errors, claim timing and identity, failure disposition,
+and absence of model dispatch or message writes using scripted repositories.
+
 For monitoring configuration or notification changes, run:
 
 ```bash
@@ -355,6 +371,13 @@ It checks that the application fixture cannot reach the Alertmanager API.
 It tests retries, timeout handling, restart deduplication and resolved notifications.
 It removes only its project resources and makes no real receiver or provider call.
 It does not qualify operator receipt, paging or journey SLOs.
+
+The import ordering tests exercise the production batch, Canon, and character
+planners with bounded generated inputs. Use the existing commands in
+[Canon planning](tools/lean/Canon.md) and [character scan parts](tools/lean/Parts.md).
+Read those guides for the abstract batch and UTF-8 premises. The tests check
+local row and byte order, including intended character-scan overlap. Database
+packet sizes and provider outcomes require separate evidence.
 
 Run the bounded protocol models with Python 3, Java and curl:
 
@@ -401,6 +424,10 @@ projection attempts. A lost acknowledgement and a reader rewind can leave one
 stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
+
+In `repository_contracts`, use `delete_fixture_user` for terminal teardown
+of one fixture user. Keep deletions that exercise product behavior and any
+deletion followed by another operation explicit.
 
 Run retained-source replay checks with a loopback S3 fixture and the disposable
 PostgreSQL database below.

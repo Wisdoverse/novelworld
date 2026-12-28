@@ -4357,251 +4357,65 @@ async fn open_world_view_fails_closed_after_repeated_state_drift() {
     assert_eq!(fixture.journal_calls.load(Ordering::SeqCst), 2);
 }
 
-#[tokio::test]
-async fn unknown_and_dead_targets_fail_before_provider_or_authority_changes() {
-    for dead in [false, true] {
-        let fixture = Arc::new(ToctouFixture::new(false));
-        let known_character_id = Uuid::new_v4();
-        let mut entry_context =
-            fixture.entry_context(fixture.source_chapter, Some(known_character_id));
-        if dead {
-            entry_context.dead_character_ids.push(known_character_id);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnRejection {
+    UnknownTarget,
+    DeadTarget,
+    PendingProjection,
+    StaleRevision,
+    ChoiceConflictAtBegin,
+    InconsistentCheckpoint,
+    InvalidTransition,
+    ChoiceConflictAtCommit,
+}
+
+async fn check_rejected_world_turn(first: TurnRejection, later: Option<TurnRejection>) {
+    use Ordering::SeqCst;
+    use TurnRejection::*;
+
+    let case = (first, later);
+    let fixture = Arc::new(match first {
+        UnknownTarget | DeadTarget => ToctouFixture::new(false),
+        InconsistentCheckpoint => ToctouFixture::at_chapter(false, 1),
+        _ => ToctouFixture::with_started_world(),
+    });
+    let mut action = WorldAction {
+        kind: WorldActionKind::PursueGoal,
+        target_id: None,
+        intent: match first {
+            UnknownTarget | DeadTarget => "不应越过已提交角色边界",
+            PendingProjection => "继续寻找信使",
+            StaleRevision => "旧标签页仍停留在先前世界版本",
+            ChoiceConflictAtBegin => "不应进入 provider",
+            InconsistentCheckpoint => "继续第一章的旅程",
+            InvalidTransition => "验证模型输出仍受服务器 schema 约束",
+            ChoiceConflictAtCommit => "该回合会在提交边界发现旧选择",
         }
+        .into(),
+    };
+    if matches!(first, UnknownTarget | DeadTarget) {
+        let known_character = Uuid::new_v4();
+        let mut entry = fixture.entry_context(fixture.source_chapter, Some(known_character));
+        let target = if first == DeadTarget {
+            entry.dead_character_ids.push(known_character);
+            known_character
+        } else {
+            Uuid::new_v4()
+        };
         fixture
             .world_state
             .lock()
             .unwrap()
-            .start_open_world(&entry_context)
+            .start_open_world(&entry)
             .unwrap();
-        let before = fixture.world_state.lock().unwrap().clone();
-        fixture
-            .acquire_next_world_turn
-            .store(true, Ordering::SeqCst);
-        let turn_id = Uuid::new_v4();
-        let target_id = if dead {
-            known_character_id
-        } else {
-            Uuid::new_v4()
-        };
-
-        let error = fixture
-            .handler()
-            .submit_world_turn(
-                turn_id,
-                fixture.user_id,
-                fixture.novel_id,
-                0,
-                WorldAction {
-                    kind: WorldActionKind::Converse,
-                    target_id: Some(target_id.to_string()),
-                    intent: "不应越过已提交角色边界".into(),
-                },
-            )
-            .await
-            .unwrap_err();
-
-        assert!(matches!(error, NarrativeError::Validation(_)));
-        assert_eq!(*fixture.world_state.lock().unwrap(), before);
-        assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            *fixture.failed_turns.lock().unwrap(),
-            vec![(turn_id, 1, "validation_error".into())]
-        );
+        action.kind = WorldActionKind::Converse;
+        action.target_id = Some(target.to_string());
     }
-}
-
-#[tokio::test]
-async fn invalid_provider_transition_cannot_commit_authority() {
-    let fixture = Arc::new(ToctouFixture::with_started_world());
-    let before = fixture.world_state.lock().unwrap().clone();
-    fixture
-        .acquire_next_world_turn
-        .store(true, Ordering::SeqCst);
-    fixture
-        .invalid_world_transition
-        .store(true, Ordering::SeqCst);
-    fixture.provider_release.notify_one();
-    let turn_id = Uuid::new_v4();
-
-    let error = fixture
-        .handler()
-        .submit_world_turn(
-            turn_id,
-            fixture.user_id,
-            fixture.novel_id,
-            0,
-            WorldAction {
-                kind: WorldActionKind::PursueGoal,
-                target_id: None,
-                intent: "验证模型输出仍受服务器 schema 约束".into(),
-            },
-        )
-        .await
-        .unwrap_err();
-
-    assert!(matches!(error, NarrativeError::Llm(_)));
-    assert_eq!(*fixture.world_state.lock().unwrap(), before);
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.agent_memory_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        *fixture.failed_turns.lock().unwrap(),
-        vec![(turn_id, 1, "invalid_transition".into())]
-    );
-}
-
-#[tokio::test]
-async fn pending_projection_barrier_stops_new_world_turn_before_provider() {
-    let fixture = Arc::new(ToctouFixture::with_started_world());
-    fixture.world_turn_in_progress.store(true, Ordering::SeqCst);
-
-    let error = fixture
-        .handler()
-        .submit_world_turn(
-            Uuid::new_v4(),
-            fixture.user_id,
-            fixture.novel_id,
-            0,
-            WorldAction {
-                kind: WorldActionKind::PursueGoal,
-                target_id: None,
-                intent: "继续寻找信使".into(),
-            },
-        )
-        .await
-        .unwrap_err();
-
-    assert!(matches!(
-        error,
-        NarrativeError::TurnInProgress {
-            retry_after_seconds: 1
-        }
-    ));
-    assert_eq!(fixture.begin_turn_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.journal_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn choice_projection_conflict_before_reservation_is_a_typed_conflict() {
-    let fixture = Arc::new(ToctouFixture::with_started_world());
-    fixture
-        .begin_turn_timeline_conflict
-        .store(true, Ordering::SeqCst);
-
-    let error = fixture
-        .handler()
-        .submit_world_turn(
-            Uuid::new_v4(),
-            fixture.user_id,
-            fixture.novel_id,
-            0,
-            WorldAction {
-                kind: WorldActionKind::PursueGoal,
-                target_id: None,
-                intent: "不应进入 provider".into(),
-            },
-        )
-        .await
-        .unwrap_err();
-
-    assert!(matches!(
-        error,
-        NarrativeError::Conflict(message)
-            if message == "durable branch choices do not match the world-state projection"
-    ));
-    assert_eq!(fixture.begin_turn_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 0);
-    assert!(fixture.failed_turns.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn choice_projection_conflict_at_commit_is_fenced_before_typed_conflict() {
-    let fixture = Arc::new(ToctouFixture::with_started_world());
-    fixture
-        .acquire_next_world_turn
-        .store(true, Ordering::SeqCst);
-    fixture
-        .complete_turn_timeline_conflict
-        .store(true, Ordering::SeqCst);
-    let turn_id = Uuid::new_v4();
-    let handler = Arc::new(fixture.handler());
-    let user_id = fixture.user_id;
-    let novel_id = fixture.novel_id;
-    let in_flight = tokio::spawn(async move {
-        handler
-            .submit_world_turn(
-                turn_id,
-                user_id,
-                novel_id,
-                0,
-                WorldAction {
-                    kind: WorldActionKind::PursueGoal,
-                    target_id: None,
-                    intent: "该回合会在提交边界发现旧选择".into(),
-                },
-            )
-            .await
-    });
-    fixture.wait_for_provider().await;
-    fixture.provider_release.notify_one();
-
-    let error = in_flight.await.unwrap().unwrap_err();
-    assert!(matches!(
-        error,
-        NarrativeError::Conflict(message)
-            if message == "durable branch choices do not match the world-state projection"
-    ));
-    assert_eq!(fixture.begin_turn_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        *fixture.failed_turns.lock().unwrap(),
-        vec![(turn_id, 1, "commit_error".into())]
-    );
-}
-
-#[tokio::test]
-async fn client_world_revision_is_the_claim_and_stale_requests_stop_before_provider() {
-    let fixture = Arc::new(ToctouFixture::with_started_world());
-    fixture.world_turn_stale.store(true, Ordering::SeqCst);
-
-    let error = fixture
-        .handler()
-        .submit_world_turn(
-            Uuid::new_v4(),
-            fixture.user_id,
-            fixture.novel_id,
-            7,
-            WorldAction {
-                kind: WorldActionKind::PursueGoal,
-                target_id: None,
-                intent: "旧标签页仍停留在先前世界版本".into(),
-            },
-        )
-        .await
-        .unwrap_err();
-
-    assert!(matches!(error, NarrativeError::Conflict(_)));
-    assert_eq!(fixture.last_expected_turn_number.load(Ordering::SeqCst), 7);
-    assert_eq!(fixture.begin_turn_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.journal_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn inconsistent_world_entry_checkpoint_stops_new_turn_before_provider_or_commit() {
-    let fixture = Arc::new(ToctouFixture::at_chapter(false, 1));
-    let entry_context = fixture.entry_context(1, None);
-    {
-        let mut state = fixture.world_state.lock().unwrap();
-        state.start_open_world(&entry_context).unwrap();
-        state.state["choices"]
+    if first == InconsistentCheckpoint {
+        let entry = fixture.entry_context(1, None);
+        let mut world = fixture.world_state.lock().unwrap();
+        world.start_open_world(&entry).unwrap();
+        world.state["choices"]
             .as_array_mut()
             .unwrap()
             .push(serde_json::json!({
@@ -4611,37 +4425,155 @@ async fn inconsistent_world_entry_checkpoint_stops_new_turn_before_provider_or_c
                 "choice": "来自不一致旧前缀的未来选择",
                 "consequence": "不应成为第一章旅程事实",
             }));
+        fixture.current_chapter.store(2, SeqCst);
     }
-    fixture.current_chapter.store(2, Ordering::SeqCst);
+
     fixture
-        .acquire_next_world_turn
-        .store(true, Ordering::SeqCst);
+        .world_turn_in_progress
+        .store(first == PendingProjection, SeqCst);
+    fixture
+        .world_turn_stale
+        .store(first == StaleRevision, SeqCst);
+    fixture
+        .begin_turn_timeline_conflict
+        .store(first == ChoiceConflictAtBegin, SeqCst);
+    fixture.acquire_next_world_turn.store(
+        !matches!(
+            first,
+            PendingProjection | StaleRevision | ChoiceConflictAtBegin
+        ),
+        SeqCst,
+    );
+    let armed = [Some(first), later];
+    fixture
+        .invalid_world_transition
+        .store(armed.contains(&Some(InvalidTransition)), SeqCst);
+    fixture
+        .complete_turn_timeline_conflict
+        .store(armed.contains(&Some(ChoiceConflictAtCommit)), SeqCst);
 
-    let error = fixture
-        .handler()
-        .submit_world_turn(
-            Uuid::new_v4(),
-            fixture.user_id,
-            fixture.novel_id,
-            0,
-            WorldAction {
-                kind: WorldActionKind::PursueGoal,
-                target_id: None,
-                intent: "继续第一章的旅程".into(),
-            },
-        )
-        .await
-        .unwrap_err();
+    let revision = if first == StaleRevision { 7 } else { 0 };
+    let before = fixture.world_state.lock().unwrap().clone();
+    let turn_id = Uuid::new_v4();
+    let handler = fixture.handler();
+    let user_id = fixture.user_id;
+    let novel_id = fixture.novel_id;
+    let submit = async move {
+        handler
+            .submit_world_turn(turn_id, user_id, novel_id, revision, action)
+            .await
+    };
+    let result = match first {
+        ChoiceConflictAtCommit => {
+            let in_flight = tokio::spawn(submit);
+            fixture.release_provider().await;
+            in_flight.await.unwrap()
+        }
+        InvalidTransition => {
+            fixture.provider_release.notify_one();
+            submit.await
+        }
+        _ => tokio::select! {
+            result = submit => result,
+            _ = fixture.provider_entered.notified() => panic!("{case:?}: early rejection reached the provider"),
+        },
+    };
+    let Err(error) = result else {
+        panic!("{case:?}: rejected action returned a world");
+    };
+    assert!(
+        match (&error, first) {
+            (NarrativeError::Validation(message), UnknownTarget | DeadTarget) => {
+                message.ends_with("character target is unknown or dead")
+            }
+            (
+                NarrativeError::TurnInProgress {
+                    retry_after_seconds: 1,
+                },
+                PendingProjection,
+            ) => true,
+            (NarrativeError::Conflict(message), StaleRevision) => {
+                message == "World state advanced; reload before submitting this action"
+            }
+            (NarrativeError::Conflict(message), ChoiceConflictAtBegin | ChoiceConflictAtCommit) => {
+                message == "durable branch choices do not match the world-state projection"
+            }
+            (NarrativeError::Conflict(message), InconsistentCheckpoint) => {
+                message == "world entry checkpoint precedes a committed branch choice"
+            }
+            (NarrativeError::Llm(error), InvalidTransition) => {
+                error
+                    .to_string()
+                    .ends_with("world event actors do not match selected characters")
+            }
+            _ => false,
+        },
+        "{case:?}: unexpected rejection {error:?}"
+    );
 
-    assert!(matches!(
-        error,
-        NarrativeError::Conflict(message)
-            if message == "world entry checkpoint precedes a committed branch choice"
-    ));
-    assert_eq!(fixture.begin_turn_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.journal_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.complete_turn_calls.load(Ordering::SeqCst), 0);
+    let (journal_calls, provider_calls, commit_calls, failure_code) = match first {
+        PendingProjection | StaleRevision | ChoiceConflictAtBegin => (0, 0, 0, None),
+        UnknownTarget | DeadTarget | InconsistentCheckpoint => (0, 0, 0, Some("validation_error")),
+        InvalidTransition => (1, 1, 0, Some("invalid_transition")),
+        ChoiceConflictAtCommit => (1, 1, 1, Some("commit_error")),
+    };
+    let failures = failure_code
+        .into_iter()
+        .map(|code| (turn_id, 1, code.to_owned()))
+        .collect::<Vec<_>>();
+    assert_eq!(*fixture.failed_turns.lock().unwrap(), failures, "{case:?}");
+    assert_eq!(
+        (
+            fixture.journal_calls.load(SeqCst),
+            fixture.provider_calls.load(SeqCst),
+            fixture.complete_turn_calls.load(SeqCst),
+        ),
+        (journal_calls, provider_calls, commit_calls),
+        "{case:?}"
+    );
+    assert_eq!(fixture.begin_turn_calls.load(SeqCst), 1, "{case:?}");
+    assert_eq!(
+        fixture.last_expected_turn_number.load(SeqCst),
+        revision,
+        "{case:?}"
+    );
+    assert_eq!(*fixture.world_state.lock().unwrap(), before, "{case:?}");
+    assert!(
+        fixture.completed_world_turn.lock().unwrap().is_none(),
+        "{case:?}"
+    );
+    assert_eq!(fixture.agent_memory_calls.load(SeqCst), 0, "{case:?}");
+    assert_eq!(fixture.finish_projection_calls.load(SeqCst), 0, "{case:?}");
+}
+
+#[tokio::test]
+async fn world_turn_stops_at_first_rejection() {
+    use TurnRejection::*;
+
+    for first in [
+        UnknownTarget,
+        DeadTarget,
+        PendingProjection,
+        ChoiceConflictAtBegin,
+        InconsistentCheckpoint,
+    ] {
+        for later in [None, Some(InvalidTransition), Some(ChoiceConflictAtCommit)] {
+            check_rejected_world_turn(first, later).await;
+        }
+    }
+    for later in [None, Some(ChoiceConflictAtCommit)] {
+        check_rejected_world_turn(InvalidTransition, later).await;
+    }
+    check_rejected_world_turn(ChoiceConflictAtCommit, None).await;
+}
+
+#[tokio::test]
+async fn client_world_revision_is_the_claim_and_stale_requests_stop_before_provider() {
+    use TurnRejection::*;
+
+    for later in [None, Some(InvalidTransition), Some(ChoiceConflictAtCommit)] {
+        check_rejected_world_turn(StaleRevision, later).await;
+    }
 }
 
 #[tokio::test]
@@ -5233,17 +5165,35 @@ async fn assert_projection_recovery_stops(worker: tokio::task::JoinHandle<()>) {
         .unwrap();
 }
 
+async fn assert_projection_recovery_stops_after_ticks(close: bool) {
+    for ticks in [1, 3, 4] {
+        let fixture = Arc::new(ToctouFixture::new(false));
+        let (stop, stopped) = watch::channel(false);
+        let worker = Arc::new(fixture.handler()).spawn_memory_projection_recovery(stopped);
+        for tick in 1..=ticks {
+            let delay = if tick == 1 { 1 } else { 30 };
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), tick);
+        }
+
+        let _sender = if close {
+            drop(stop);
+            None
+        } else {
+            stop.send(true).unwrap();
+            Some(stop)
+        };
+        assert_projection_recovery_stops(worker).await;
+        assert_eq!(
+            fixture.rotate_projection_calls.load(Ordering::SeqCst),
+            ticks
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn projection_recovery_stops_after_the_signal() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let (stop, stopped) = watch::channel(false);
-    let worker = Arc::new(fixture.handler()).spawn_memory_projection_recovery(stopped);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), 1);
-
-    stop.send(true).unwrap();
-    assert_projection_recovery_stops(worker).await;
-    assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), 1);
+    assert_projection_recovery_stops_after_ticks(false).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -5260,14 +5210,7 @@ async fn projection_recovery_with_a_signalled_receiver_starts_no_pass() {
 
 #[tokio::test(start_paused = true)]
 async fn projection_recovery_stops_when_the_sender_is_dropped() {
-    let fixture = Arc::new(ToctouFixture::new(false));
-    let (stop, stopped) = watch::channel(false);
-    let worker = Arc::new(fixture.handler()).spawn_memory_projection_recovery(stopped);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    drop(stop);
-    assert_projection_recovery_stops(worker).await;
-    assert_eq!(fixture.rotate_projection_calls.load(Ordering::SeqCst), 1);
+    assert_projection_recovery_stops_after_ticks(true).await;
 }
 
 #[tokio::test]

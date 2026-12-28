@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use anyhow::Result;
 use regex::Regex;
 
@@ -11,16 +13,39 @@ pub struct NovelParserService;
 impl NovelParserService {
     /// Detect and split chapters automatically.
     pub fn parse_chapters(novel_id: Uuid, raw_text: &str) -> Result<Vec<Chapter>> {
-        // Try several chapter-boundary patterns.
-        let patterns = [
-            r"(?m)^第[零一二三四五六七八九十百千\d]+[章节回部集卷篇][^\n]*$",
-            r"(?im)^[ \t\u{3000}]*-?[ \t\u{3000}]*chapter[ \t\u{3000}]+(?:\d+(?:[ \t\u{3000}]+[^\r\n]{1,100})?|[a-z](?:[ \t\u{3000}]*[a-z]){1,24})(?:[ \t\u{3000}]*[-:][ \t\u{3000}]*[^\r\n]{0,100})?[ \t\u{3000}]*-?[ \t\u{3000}]*\r?$",
-            r"(?m)^\d+\.[^\n]{0,50}$",
-            r"(?m)^【[^】]+】$",
+        static PATTERNS: [(Option<char>, LazyLock<Option<Regex>>); 4] = [
+            (
+                Some('第'),
+                LazyLock::new(|| {
+                    Regex::new(r"(?m)^第[零一二三四五六七八九十百千\d]+[章节回部集卷篇][^\n]*$")
+                        .ok()
+                }),
+            ),
+            (
+                None,
+                LazyLock::new(|| {
+                    Regex::new(r"(?im)^[ \t\u{3000}]*-?[ \t\u{3000}]*chapter[ \t\u{3000}]+(?:\d+(?:[ \t\u{3000}]+[^\r\n]{1,100})?|[a-z](?:[ \t\u{3000}]*[a-z]){1,24})(?:[ \t\u{3000}]*[-:][ \t\u{3000}]*[^\r\n]{0,100})?[ \t\u{3000}]*-?[ \t\u{3000}]*\r?$").ok()
+                }),
+            ),
+            (
+                Some('.'),
+                LazyLock::new(|| Regex::new(r"(?m)^\d+\.[^\n]{0,50}$").ok()),
+            ),
+            (
+                Some('【'),
+                LazyLock::new(|| Regex::new(r"(?m)^【[^】]+】$").ok()),
+            ),
         ];
-
-        for pattern in &patterns {
-            if let Ok(re) = Regex::new(pattern) {
+        // Two heading matches require at least two line starts.
+        if raw_text.contains('\n') {
+            for (marker, pattern) in &PATTERNS {
+                // Both headings need their literal marker, regardless of the intervening text.
+                if marker.is_some_and(|c| raw_text.matches(c).nth(1).is_none()) {
+                    continue;
+                }
+                let Some(re) = pattern.as_ref() else {
+                    continue;
+                };
                 let splits: Vec<_> = re.find_iter(raw_text).collect();
                 if splits.len() >= 2 {
                     return Ok(Self::split_by_matches(novel_id, raw_text, &splits));
@@ -56,22 +81,22 @@ impl NovelParserService {
         chapters
     }
 
-    fn split_by_length(novel_id: Uuid, text: &str, chunk_size: usize) -> Vec<Chapter> {
-        let chars: Vec<char> = text.chars().collect();
+    fn split_by_length(novel_id: Uuid, mut rest: &str, chunk_size: usize) -> Vec<Chapter> {
         let mut chapters = Vec::new();
-        let mut i = 0;
-        let mut chapter_num = 1;
-        while i < chars.len() {
-            let end = (i + chunk_size).min(chars.len());
-            let content: String = chars[i..end].iter().collect();
+        while !rest.is_empty() {
+            let end = rest
+                .char_indices()
+                .nth(chunk_size)
+                .map_or(rest.len(), |(offset, _)| offset);
+            let (content, suffix) = rest.split_at(end);
+            let number = (chapters.len() + 1) as i32;
             chapters.push(Chapter::new(
                 novel_id,
-                chapter_num,
-                Some(format!("第{}章", chapter_num)),
-                content,
+                number,
+                Some(format!("第{number}章")),
+                content.to_owned(),
             ));
-            i = end;
-            chapter_num += 1;
+            rest = suffix;
         }
         chapters
     }
