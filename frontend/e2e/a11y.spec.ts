@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { installStubs } from './stubs';
-import { expectNoA11yViolations, settleAnimations } from './helpers';
+import { expectNoA11yViolations, settleAnimations, settleChatPanel } from './helpers';
 
 // The critical journey (issue #165 list) scanned in a real Chromium with the
 // FULL WCAG 2.2 AA rule set — color-contrast from real styles, page-level
@@ -62,6 +62,7 @@ test.describe('critical journey — full axe rule set', () => {
     await expect(page.getByRole('textbox', { name: /对 林晚 说/ })).toBeVisible();
     await expect(page.getByRole('log', { name: '已保存的对话' })).toHaveCount(1);
     await settleAnimations(page);
+    await settleChatPanel(page.getByRole('region', { name: '与 林晚 对话' }));
     await expectNoA11yViolations(page);
   });
 

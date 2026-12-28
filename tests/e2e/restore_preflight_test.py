@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the full restore script with real artifacts and a Docker substitute.
 
-No Docker daemon or database is contacted. SQL correctness and erasure/lineage
-behavior remain covered by backup_restore_drill.sh against real PostgreSQL.
+Only the dotenv test uses the real Compose parser. No Docker daemon or database
+is contacted. The backup_restore integration suite checks SQL against PostgreSQL.
 """
 import gzip
 import hashlib
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -25,8 +26,23 @@ from pathlib import Path
 a = sys.argv[1:]
 scenario = os.environ["RESTORE_TEST_SCENARIO"]
 target = os.environ["POSTGRES_CONTAINER"]
-with Path(os.environ["RESTORE_TEST_LOG"]).open("a") as log:
-    log.write(json.dumps(a) + "\n")
+log_path = Path(os.environ["RESTORE_TEST_LOG"])
+sql = a[a.index("-c") + 1] if a[0] == "exec" and "-c" in a else None
+stage = None
+if a[0] == "compose" and a[-3:] == ["run", "--rm", "postgres-migrate"]:
+    prior = log_path.read_text().splitlines()
+    stage = "replay" if any(json.loads(line)[1] == "schema" for line in prior) else "schema"
+elif a[0] == "exec" and sql is None:
+    payload = sys.stdin.read()
+    fields = "(subject_type, subject_id, user_id, erased_at, had_source)"
+    if (f"\nCOPY staged_erasure {fields} FROM stdin;\n" in payload
+            and f"\nINSERT INTO public.erasure_records {fields}\n" in payload):
+        stage = "journal"
+elif sql == ("SELECT token || ' parent=' || COALESCE(parent::pg_catalog.text, 'absent')"
+             "\n     FROM public.database_lineage"):
+    stage = "lineage"
+with log_path.open("a") as log:
+    log.write(json.dumps([a, stage]) + "\n")
 pg, writer, replica = "a" * 64, "c" * 64, "d" * 64
 if a[0] == "compose":
     if "config" in a: sys.exit(1 if scenario == "config_error" else 0)
@@ -42,7 +58,8 @@ if a[0] == "compose":
             if scenario == "running_replica": print(replica)
             if scenario == "running_migrator" and "postgres-migrate" in a: print(replica)
         sys.exit(0)
-    if a[-3:] == ["run", "--rm", "postgres-migrate"]: sys.exit(0)
+    if stage in ("schema", "replay"):
+        sys.exit(73 if stage == os.environ["RESTORE_TEST_FAILURE"] else 0)
 elif a[0] == "inspect":
     fmt, name = a[a.index("--format") + 1], a[-1]
     if fmt == "{{.Id}}":
@@ -63,14 +80,11 @@ elif a[0] == "inspect":
     if fmt == "{{.State.Running}}" and name.startswith("novel-"):
         print("true" if scenario == "unrelated_running" else "false"); sys.exit(0)
 elif a[0] == "exec":
-    if "-c" in a:
-        sql = a[a.index("-c") + 1]
+    if sql is not None:
         if "SELECT token FROM" in sql: print("11111111-1111-4111-8111-111111111111")
-        elif "SELECT token ||" in sql: print("22222222-2222-4222-8222-222222222222 parent=11111111-1111-4111-8111-111111111111")
+        elif stage == "lineage": print("22222222-2222-4222-8222-222222222222 parent=11111111-1111-4111-8111-111111111111")
         elif sql.startswith("SELECT "): print("2026-09-01 00:00:01+00")
         elif not sql.startswith(("COPY ", "DROP DATABASE ", "CREATE DATABASE ")): sys.exit(91)
-    else:
-        sys.stdin.read()
     sys.exit(0)
 sys.exit(92)
 '''
@@ -138,8 +152,8 @@ class RestorePreflight(unittest.TestCase):
         docker = cls.path / "bin/docker"
         docker.write_text(DOCKER)
         docker.chmod(0o700)
-        cls.env = dict(os.environ, BACKUP_ENCRYPTION_KEY=KEY,
-                       PATH=str(cls.path / "bin") + os.pathsep + os.environ["PATH"])
+        cls.env = {"BACKUP_ENCRYPTION_KEY": KEY,
+                   "PATH": str(cls.path / "bin") + os.pathsep + os.environ["PATH"]}
         # Empty account inventory keeps this command-boundary fixture small.
         dump = ("COPY public.users (id, role) FROM stdin;\n\\.\n"
                 "COPY public.database_lineage (token, parent) FROM stdin;\n"
@@ -156,8 +170,8 @@ class RestorePreflight(unittest.TestCase):
         cls.manifest = cls.path / "backup.manifest"
         cls.manifest.write_text("\n".join(fields) + "\n")
 
-    def run_restore(self, scenario, target="nwq-0123456789-postgres"):
-        case = self.path / scenario
+    def run_restore(self, scenario, target="nwq-0123456789-postgres", failure=""):
+        case = self.path / (f"{scenario}-{failure}" if failure else scenario)
         case.mkdir()
         env_file = case / "preserved environment.env"
         original = ("JWT_SECRET=SyntheticOnly123456789012345678901234\n"
@@ -169,10 +183,11 @@ class RestorePreflight(unittest.TestCase):
         result = subprocess.run(["bash", str(SCRIPT), "--manifest", str(self.manifest),
                                  "--env-file", str(env_file)],
                                 env=dict(self.env, POSTGRES_CONTAINER=target,
-                                         RESTORE_TEST_SCENARIO=scenario, RESTORE_TEST_LOG=str(log)),
+                                         RESTORE_TEST_SCENARIO=scenario, RESTORE_TEST_LOG=str(log),
+                                         RESTORE_TEST_FAILURE=failure),
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-        calls = [json.loads(line) for line in log.read_text().splitlines()]
-        return result, calls, env_file, original
+        calls, stages = zip(*(json.loads(line) for line in log.read_text().splitlines()))
+        return result, calls, tuple(stage for stage in stages if stage), env_file, original
 
     def test_failed_or_unsafe_discovery_never_reaches_database(self):
         scenarios = ("config_error", "compose_error", "missing_postgres", "ambiguous_postgres",
@@ -182,7 +197,7 @@ class RestorePreflight(unittest.TestCase):
                      "health_inspect_error", "unhealthy")
         for scenario in scenarios:
             with self.subTest(scenario=scenario):
-                result, calls, env_file, original = self.run_restore(scenario)
+                result, calls, _, env_file, original = self.run_restore(scenario)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertFalse(any(call[0] == "exec" for call in calls), calls)
                 self.assertFalse(any("run" in call for call in calls), calls)
@@ -190,21 +205,33 @@ class RestorePreflight(unittest.TestCase):
                 self.assertFalse(list(env_file.parent.glob("*.pre-restore.*")))
 
     def test_stopped_selected_deployment_keeps_one_context_through_restore(self):
-        for scenario, target in (("default", "novel-postgres"),
-                                 ("unrelated_running", "nwq-0123456789-postgres"),
-                                 ("absent_writers", "nwq-0123456789-postgres")):
-            with self.subTest(scenario=scenario):
-                result, calls, env_file, original = self.run_restore(scenario, target)
-                self.assertEqual(result.returncode, 0, result.stderr)
+        contexts = (("default", "novel-postgres"),
+                    ("unrelated_running", "nwq-0123456789-postgres"),
+                    ("absent_writers", "nwq-0123456789-postgres"))
+        stages = ("schema", "journal", "replay", "lineage")
+        for (scenario, target), failure in product(contexts, ("", "schema", "replay")):
+            with self.subTest(scenario=scenario, failure=failure):
+                result, calls, observed, env_file, original = self.run_restore(scenario, target, failure)
                 compose_calls = [call for call in calls if call[0] == "compose"]
                 self.assertTrue(compose_calls)
                 for call in compose_calls:
                     self.assertEqual(call[1:3], ["--env-file", str(env_file)])
-                migrations = [call for call in compose_calls if "run" in call]
-                self.assertEqual(len(migrations), 2)
-                self.assertTrue(all(call[-3:] == ["run", "--rm", "postgres-migrate"] for call in migrations))
-                self.assertTrue(any(call[0] == "exec" for call in calls))
-                self.assertNotEqual(env_file.read_text(), original)
+                announcements = ("restore: complete.", "start the mode-aware deployment")
+                for announcement in announcements:
+                    self.assertEqual(announcement in result.stdout + result.stderr, not failure, announcement)
+                self.assertEqual(result.returncode, 73 if failure else 0, result.stderr)
+                self.assertEqual(observed, stages[:stages.index(failure) + 1] if failure else stages)
+
+                backups = list(env_file.parent.glob("*.pre-restore.*"))
+                if failure == "schema":
+                    self.assertEqual(backups, [])
+                    self.assertEqual(env_file.read_text(), original)
+                else:
+                    self.assertEqual(len(backups), 1)
+                    self.assertEqual(backups[0].read_text(), original)
+                    rotated_jwt, kept = env_file.read_text().split("\n", 1)
+                    self.assertRegex(rotated_jwt, r"^JWT_SECRET=[0-9a-f]{64}$")
+                    self.assertEqual(kept, original.split("\n", 1)[1])
 
 
 if __name__ == "__main__":

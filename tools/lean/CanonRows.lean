@@ -112,6 +112,7 @@ structure ScriptClass where
   letter : Bool
   han : Bool
   kana : Bool
+  deriving DecidableEq
 
 def classify (code : Nat) (alphabetic : Bool) : ScriptClass :=
   ⟨alphabetic,
@@ -148,5 +149,37 @@ example : skipTranslation [han, han, romanLetter, digit] = true ∧
 example : skipTranslation (kana :: List.replicate 19 han) = false ∧
     skipTranslation (kana :: List.replicate 20 han) = true ∧
     skipTranslation [digit] = false := by decide
+
+theorem skipTranslation_perm {source reordered : List ScriptClass}
+    (order : source.Perm reordered) :
+    skipTranslation source = skipTranslation reordered := by
+  simp only [skipTranslation,
+    order.countP_eq ScriptClass.letter,
+    order.countP_eq ScriptClass.han,
+    order.countP_eq ScriptClass.kana]
+
+def translationProbes (scalar : ScriptClass) : List Bool :=
+  let asciiLetter := classify 0x41 true
+  [[], [asciiLetter], [han, han],
+    List.replicate 14 han ++ List.replicate 7 asciiLetter].map
+      (fun initial => skipTranslation (initial ++ [scalar]))
+
+theorem classified_scripts_disjoint (code : Nat) (alphabetic : Bool) :
+    ¬ ((classify code alphabetic).han = true ∧ (classify code alphabetic).kana = true) := by
+  simp [classify]
+  omega
+
+theorem translationProbes_injective (left right : ScriptClass)
+    (leftDisjoint : ¬ (left.han = true ∧ left.kana = true))
+    (rightDisjoint : ¬ (right.han = true ∧ right.kana = true))
+    (same : translationProbes left = translationProbes right) : left = right := by
+  rcases left with ⟨ll, lh, lk⟩
+  rcases right with ⟨rl, rh, rk⟩
+  cases ll <;> cases lh <;> cases lk <;> cases rl <;> cases rh <;> cases rk <;>
+    first
+    | rfl
+    | exact False.elim (leftDisjoint (by decide))
+    | exact False.elim (rightDisjoint (by decide))
+    | revert same; decide +kernel
 
 end CanonRows

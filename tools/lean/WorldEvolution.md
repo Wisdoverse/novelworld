@@ -161,6 +161,22 @@ exact progress, world and world-state reads before replacing any cache.
 and [the world scope check](../../frontend/src/entities/narrative/api.ts#L103-L111)
 own these predicates.
 
+[WorldBusyRecovery.lean](WorldBusyRecovery.lean) covers the separate Busy
+refresh in [the source hook at the original revision](https://github.com/Wisdoverse/novelworld/blob/24af93e9218d60f02048f329fe857c78567bc2e9/frontend/src/features/world-source/model/useWorldSourceProgression.ts#L274-L296).
+The model assumes cancellation prevents an already-started query from
+publishing after it settles. A same-revision read can add a recoverable
+turn. An older response cannot replace a newer scoped cache, and a failed
+refresh leaves the bootstrap read eligible to finish. The real QueryClient
+tests cover both response orders and both turn representations. The
+automatic admission law uses the committed turn's source, or its entry
+source fallback, so the turn stays ineligible after source expansion even
+without a local lock.
+
+```sh
+lean -j1 -DwarningAsError=true tools/lean/WorldBusyRecovery.lean
+pnpm --dir frontend test src/features/world-source/model/useWorldSourceProgression.test.tsx -t 'preserves Busy recovery|only admits a new'
+```
+
 After each receipt, world, progress and cancellation wait, the reader must
 still be mounted, self, un-aborted and on the same user, novel, route and
 operation key. The retry sleep observes the same currentness and fixed
@@ -198,6 +214,29 @@ crosses four waits with changes of route, identity, user, book and operation.
 The [browser scenarios](../../frontend/e2e/world-source-progression.spec.ts)
 also check the recorded location and preceding narrative without an opening.
 
+## Open-world draft locale
+
+[WorldDraftLocale.lean](WorldDraftLocale.lean) follows the
+[scene fingerprint and localized suggestions](https://github.com/Wisdoverse/novelworld/blob/3942a970180adb4b75faa85456f682ea75285710/frontend/src/features/world-action/ui/WorldActionForm.tsx#L72-L141)
+and the [scene-change effect](https://github.com/Wisdoverse/novelworld/blob/3942a970180adb4b75faa85456f682ea75285710/frontend/src/features/world-action/ui/WorldActionForm.tsx#L147-L170).
+`locale_history_preserves_draft_and_eligibility` checks any finite sequence
+of locale changes. `locale_history_cannot_confirm` keeps a pending draft
+blocked until a separate confirmation. Adding a locale bit to scene identity
+makes an edited draft require confirmation even when every scene fact is the
+same. The model assumes a stable fingerprint for equivalent views, stable
+target identifiers and suggestion keys, and an already computed nonblank
+text check. React delivery and rendering use separate frontend evidence.
+
+The form tests use the shared language selector across two locales, single
+switches and round trips, three choices and edited or untouched drafts.
+They also check an equivalent refetch and retain the real scene-change
+confirmation case. The ReaderPage tests locate the actual selector in its
+header and fallback shells while using mocked query and widget fixtures.
+
+```bash
+pnpm test src/features/world-action/ui/WorldActionForm.test.tsx src/pages/reader/ui/ReaderPage.test.tsx
+```
+
 ## Proof controls
 
 Check faults on disposable copies with the pinned Lean command. Run the
@@ -216,8 +255,12 @@ concrete changed behavior separately from the original proof.
 | Retry a provider failure while generating a choice consequence | `choice_stops_on_terminal_outcome` |
 | Accept a receipt with wrong source coordinates | `wrong_receipt_stops_before_writing_hint` |
 | Skip the post-cancellation reader guard | `final_navigation_requires_current_progress` |
+| Include the language in scene identity | `locale_history_preserves_draft_and_eligibility` |
 
 Compare the linked owners against the sync revision when changing a
 modeled decision. The Lean results establish the stated projections.
 The existing source, repository and browser tests cover their concrete
 implementation boundaries.
+
+[Whole-event source authority](./WorldAuthority.md) covers the earlier Novel
+projection that supplies source definitions and events to this admission step.

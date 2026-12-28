@@ -93,6 +93,34 @@ From `frontend`, run `pnpm test src/pages/shelf/ui/ShelfPage.test.tsx`.
 The commands use the [#828 typed guidance matrix](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/services/novel-service/src/application/handlers/mod.rs#L1451-L1617)
 and the [#832 shelf action cases](../../frontend/src/pages/shelf/ui/ShelfPage.test.tsx).
 
+### Public JSON and immediate upload failures
+
+The #949 checks follow source revision `ce1556350d7b147937658766f9284ee0f93478f4`.
+The [Novel serializer](https://github.com/Wisdoverse/novelworld/blob/ce1556350d7b147937658766f9284ee0f93478f4/services/novel-service/src/domain/entities/novel.rs#L39-L72)
+preserves absence and exactly the 20 allowlisted messages. Other stored text
+becomes the generic processing failure. `projection_is_idempotent` checks
+this projection for arbitrary optional strings. `projection_then_shelf`
+composes it with the shelf notice and action. Unrecognized text becomes the
+generic retry notice after serialization. A typed provider balance failure at
+the attempt ceiling retains the administrator and re-upload guidance.
+
+The proof models exact equality on decoded strings, including whitespace.
+Rust tests exercise JSON and the separate [upload and retry mappers](https://github.com/Wisdoverse/novelworld/blob/ce1556350d7b147937658766f9284ee0f93478f4/services/novel-service/src/interface/http/mod.rs#L1063-L1128).
+The [import modal](https://github.com/Wisdoverse/novelworld/blob/ce1556350d7b147937658766f9284ee0f93478f4/frontend/src/features/novel-import/ui/NovelImportModal.tsx#L84-L115)
+uses specific localized guidance for a single upload. When a batch gets 5xx,
+the [batch client](https://github.com/Wisdoverse/novelworld/blob/ce1556350d7b147937658766f9284ee0f93478f4/frontend/src/entities/novel/api.ts#L670-L709)
+marks acceptance unknown and the modal asks the reader to check the shelf.
+The UI tests exercise both languages with local responses. The proof covers
+neither handler metadata nor translations.
+
+```sh
+lean -j1 -DwarningAsError=true tools/lean/PublicImport.lean
+cargo test --locked -p novel-service --lib public_serialization_preserves_legacy_guidance_and_redacts_near_matches
+cargo test --locked -p novel-service --lib import_unavailable_errors_keep_safe_codes_and_retry_headers
+```
+
+From `frontend`, run `pnpm test src/features/novel-import/ui/NovelImportModal.test.tsx`.
+
 ## Narrative game rules
 
 [PublicGameRules.lean](PublicGameRules.lean) follows the
