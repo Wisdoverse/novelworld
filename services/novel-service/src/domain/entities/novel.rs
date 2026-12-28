@@ -165,21 +165,39 @@ mod tests {
         let mut novel = Novel::create(Uuid::nil(), "Source".into(), None);
         let legacy = "Previous import failed; retry or re-upload the source";
         let fallback = "Import processing failed; retry the import";
-        for (stored, expected) in [
-            (None, None),
-            (Some(legacy.to_owned()), Some(legacy)),
-            (
-                Some(format!("{legacy}: private provider detail")),
-                Some(fallback),
-            ),
-            (
-                Some(format!("private provider detail: {legacy}")),
-                Some(fallback),
-            ),
-        ] {
-            novel.parse_error = stored;
+        let mut check = |stored: Option<&str>, expected: Option<&str>| {
+            novel.parse_error = stored.map(str::to_owned);
             let value = serde_json::to_value(&novel).unwrap();
-            assert_eq!(value["parse_error"], serde_json::json!(expected));
+            assert_eq!(
+                value.get("parse_error"),
+                Some(&serde_json::json!(expected)),
+                "{stored:?}"
+            );
+            novel.parse_error = serde_json::from_value(value["parse_error"].clone()).unwrap();
+            assert_eq!(serde_json::to_value(&novel).unwrap(), value, "{stored:?}");
+        };
+        check(None, None);
+        check(Some(legacy), Some(legacy));
+        check(Some(fallback), Some(fallback));
+        for near_match in [
+            format!("{legacy}: private provider detail"),
+            format!("private provider detail: {legacy}"),
+            format!(" \t{legacy}\n"),
+            format!("{legacy}\u{00a0}"),
+            legacy.replace('-', "‑"),
+            "私有详情".into(),
+            String::new(),
+        ] {
+            check(Some(&near_match), Some(fallback));
+        }
+        for boundary in legacy
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain([legacy.len()])
+        {
+            let (before, after) = legacy.split_at(boundary);
+            let private = format!("{before}[private provider detail]{after}");
+            check(Some(&private), Some(fallback));
         }
     }
 

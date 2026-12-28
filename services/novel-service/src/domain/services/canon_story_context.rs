@@ -401,15 +401,9 @@ pub fn build_world_source_delta(
             })
         })
         .collect::<Vec<_>>();
-    let character_ids: HashSet<_> = characters.iter().map(|item| item.definition.id).collect();
-    let location_ids: HashSet<_> = locations
-        .iter()
-        .map(|item| item.definition.id.as_str())
-        .collect();
-    let faction_ids: HashSet<_> = factions
-        .iter()
-        .map(|item| item.definition.id.as_str())
-        .collect();
+    let character_ids = catalog_index(&characters, |item| &item.id);
+    let location_ids = catalog_index(&locations, |item| &item.id);
+    let faction_ids = catalog_index(&factions, |item| &item.id);
     let character_goals = model
         .content
         .character_goals
@@ -417,7 +411,7 @@ pub fn build_world_source_delta(
         .filter_map(|goal| {
             let source_chapters = bounded_authority(&goal.evidence, target)?;
             character_ids
-                .contains(&goal.character_id)
+                .contains_key(&goal.character_id)
                 .then(|| SourceDefinition {
                     definition: CanonCharacterGoalRef {
                         id: goal.id.clone(),
@@ -441,46 +435,37 @@ pub fn build_world_source_delta(
             return Err(CanonContextError::TooLarge(name));
         }
     }
-    // ponytail: joins scan at most 256 definitions per catalog; index IDs if that limit grows.
     let mut scheduled_events = model
         .content
         .events
         .iter()
         .filter_map(|event| {
             let event_sources = bounded_authority(&event.evidence, target)?;
-            if event_sources[0] <= checkpoint
-                || event
-                    .character_ids
-                    .iter()
-                    .any(|id| !character_ids.contains(id))
-                || event
-                    .location_ids
-                    .iter()
-                    .any(|id| !location_ids.contains(id.as_str()))
-                || event
-                    .faction_ids
-                    .iter()
-                    .any(|id| !faction_ids.contains(id.as_str()))
-            {
+            if event_sources[0] <= checkpoint {
                 return None;
             }
             let mut authority = event_sources.clone();
-            // Linked definitions and attached deaths are part of the same whole-event authority.
-            for item in &characters {
-                if event.character_ids.contains(&item.definition.id) {
-                    authority.extend(&item.source_chapters);
-                }
-            }
-            for item in &locations {
-                if event.location_ids.contains(&item.definition.id) {
-                    authority.extend(&item.source_chapters);
-                }
-            }
-            for item in &factions {
-                if event.faction_ids.contains(&item.definition.id) {
-                    authority.extend(&item.source_chapters);
-                }
-            }
+            add_linked(
+                &event.character_ids,
+                &characters,
+                &character_ids,
+                |item| &item.id,
+                &mut authority,
+            )?;
+            add_linked(
+                &event.location_ids,
+                &locations,
+                &location_ids,
+                |item| &item.id,
+                &mut authority,
+            )?;
+            add_linked(
+                &event.faction_ids,
+                &factions,
+                &faction_ids,
+                |item| &item.id,
+                &mut authority,
+            )?;
             let mut death_character_ids = Vec::new();
             for death in model
                 .content
@@ -489,12 +474,7 @@ pub fn build_world_source_delta(
                 .filter(|death| death.event_id == event.id)
             {
                 authority.extend(bounded_authority(&death.evidence, target)?);
-                if !character_ids.contains(&death.character_id) {
-                    return None;
-                }
-                let character = characters
-                    .iter()
-                    .find(|item| item.definition.id == death.character_id)?;
+                let character = &characters[*character_ids.get(&death.character_id)?];
                 authority.extend(&character.source_chapters);
                 death_character_ids.push(death.character_id);
             }
@@ -532,6 +512,51 @@ pub fn build_world_source_delta(
         scheduled_events,
         character_goals,
     })
+}
+
+fn catalog_index<T, K: Eq + std::hash::Hash>(
+    items: &[SourceDefinition<T>],
+    id: impl Fn(&T) -> &K,
+) -> HashMap<&K, usize> {
+    // Older input can repeat an ID. Death effects use its first definition.
+    let mut index = HashMap::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        index.entry(id(&item.definition)).or_insert(i);
+    }
+    index
+}
+
+fn add_linked<T, K: Eq + std::hash::Hash>(
+    links: &[K],
+    items: &[SourceDefinition<T>],
+    index: &HashMap<&K, usize>,
+    id: impl Fn(&T) -> &K,
+    authority: &mut Vec<i32>,
+) -> Option<()> {
+    if links.is_empty() {
+        return Some(());
+    }
+    if items.len() != index.len() {
+        // Keep the full authority of repeated definitions on an unvalidated read.
+        if links.iter().any(|key| !index.contains_key(key)) {
+            return None;
+        }
+        for item in items {
+            if links.contains(id(&item.definition)) {
+                authority.extend_from_slice(&item.source_chapters);
+            }
+        }
+    } else {
+        let mut included = [false; MAX_CONTEXT_ITEMS];
+        for key in links {
+            let i = *index.get(key)?;
+            if !included[i] {
+                included[i] = true;
+                authority.extend_from_slice(&items[i].source_chapters);
+            }
+        }
+    }
+    Some(())
 }
 
 fn bounded_authority(evidence: &SourceEvidence, target: i32) -> Option<Vec<i32>> {
@@ -913,17 +938,19 @@ mod tests {
         assert!(original_player_name_available("云舟", &[character]));
     }
 
-    #[test]
-    fn world_entry_schedules_only_unlocked_events_after_the_checkpoint() {
-        let character_id = Uuid::new_v4();
-        let novel_id = Uuid::new_v4();
-        let evidence = |chapter_number| SourceEvidence {
+    fn evidence(chapter_number: i32) -> SourceEvidence {
+        SourceEvidence {
             provenance: vec![SourceCitation {
                 chapter_number,
                 excerpt: format!("第{chapter_number}章证据"),
             }],
             confidence: 1.0,
-        };
+        }
+    }
+
+    fn world_event_fixture() -> (CanonStoryModel, Character) {
+        let character_id = Uuid::new_v4();
+        let novel_id = Uuid::new_v4();
         let model = CanonStoryModel {
             id: Uuid::new_v4(),
             novel_id,
@@ -1021,6 +1048,14 @@ mod tests {
         let mut character = Character::new(novel_id, "守门人".into(), CharacterRole::Supporting);
         character.id = character_id;
         character.first_appearance_chapter = Some(1);
+
+        (model, character)
+    }
+
+    #[test]
+    fn world_entry_schedules_only_unlocked_events_after_the_checkpoint() {
+        let (model, character) = world_event_fixture();
+        let character_id = character.id;
 
         let delta =
             super::build_world_source_delta(&model, std::slice::from_ref(&character), 1, 1, 2)
@@ -1142,6 +1177,121 @@ mod tests {
         assert_eq!(context.character_goals[0].id, "goal");
         assert_eq!(context.factions[0].id, "guard");
         assert!(build_world_entry_context(&model, &[], 3, 2).is_err());
+    }
+
+    #[test]
+    fn world_delta_assembles_complete_event_authority() {
+        let (mut model, mut direct) = world_event_fixture();
+        let mut death_only = direct.clone();
+        death_only.id = Uuid::new_v4();
+        death_only.first_appearance_chapter = Some(5);
+        let mut later_death_copy = death_only.clone();
+        later_death_copy.first_appearance_chapter = Some(6);
+        direct.first_appearance_chapter = Some(2);
+        let mut direct_copy = direct.clone();
+        direct_copy.first_appearance_chapter = Some(8);
+        let characters = [
+            direct.clone(),
+            death_only.clone(),
+            direct_copy,
+            later_death_copy,
+        ];
+
+        let mut event = model.content.events[1].clone();
+        event.evidence = evidence(9);
+        event.evidence.provenance.extend(evidence(7).provenance);
+        event.evidence.provenance.extend(evidence(9).provenance);
+        model.content.events = vec![event];
+        model.content.locations[0].evidence = evidence(1);
+        let mut repeated_location = model.content.locations[0].clone();
+        repeated_location.evidence = evidence(3);
+        model.content.locations.push(repeated_location);
+        model.content.factions[0].evidence = evidence(4);
+        model.content.deaths[0].evidence = evidence(7);
+        let mut another_death = model.content.deaths[0].clone();
+        another_death.id = "death-only".into();
+        another_death.character_id = death_only.id;
+        another_death.evidence = evidence(10);
+        model.content.deaths.push(another_death);
+
+        for mask in 0..8 {
+            for repeats in [1, 3] {
+                for reverse_deaths in [false, true] {
+                    let mut candidate = model.clone();
+                    let event = &mut candidate.content.events[0];
+                    event.character_ids = vec![direct.id; if mask & 1 == 0 { 0 } else { repeats }];
+                    event.location_ids =
+                        vec!["gate".into(); if mask & 2 == 0 { 0 } else { repeats }];
+                    event.faction_ids =
+                        vec!["guard".into(); if mask & 4 == 0 { 0 } else { repeats }];
+                    let mut deaths = vec![direct.id, death_only.id];
+                    if reverse_deaths {
+                        candidate.content.deaths.reverse();
+                        deaths.reverse();
+                    }
+
+                    let project = |candidate: &CanonStoryModel| {
+                        super::build_world_source_delta(candidate, &characters, 1, 9, 10).unwrap()
+                    };
+                    let delta = project(&candidate);
+                    let [scheduled] = delta.scheduled_events.as_slice() else {
+                        panic!("expected exactly one event for links {mask}");
+                    };
+                    let expected: Vec<_> = [
+                        (1, mask & 2 != 0),
+                        (2, true),
+                        (3, mask & 2 != 0),
+                        (4, mask & 4 != 0),
+                        (5, true),
+                        (7, true),
+                        (8, mask & 1 != 0),
+                        (9, true),
+                        (10, true),
+                    ]
+                    .into_iter()
+                    .filter_map(|(chapter, included)| included.then_some(chapter))
+                    .collect();
+                    assert_eq!(scheduled.source_chapters, expected, "links {mask}");
+                    assert_eq!(scheduled.definition.source_chapters, [7, 9]);
+                    assert_eq!(scheduled.definition.death_character_ids, deaths);
+                    assert_eq!(
+                        scheduled.definition.character_ids,
+                        candidate.content.events[0].character_ids
+                    );
+                    assert_eq!(
+                        scheduled.definition.location_ids,
+                        candidate.content.events[0].location_ids
+                    );
+                    assert_eq!(
+                        scheduled.definition.faction_ids,
+                        candidate.content.events[0].faction_ids
+                    );
+
+                    for fault in 0..6 {
+                        let mut withheld = candidate.clone();
+                        let event = &mut withheld.content.events[0];
+                        match fault {
+                            0 => event.character_ids.push(Uuid::nil()),
+                            1 => event.location_ids.push("missing".into()),
+                            2 => event.faction_ids.push("missing".into()),
+                            3 => {
+                                event.location_ids.push("future".into());
+                                let mut future = withheld.content.locations[0].clone();
+                                future.id = "future".into();
+                                future.evidence = evidence(11);
+                                withheld.content.locations.push(future);
+                            }
+                            4 => withheld.content.deaths[0].character_id = Uuid::nil(),
+                            _ => withheld.content.deaths[0].evidence = evidence(11),
+                        }
+                        assert!(
+                            project(&withheld).scheduled_events.is_empty(),
+                            "fault {fault}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

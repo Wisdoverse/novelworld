@@ -235,6 +235,11 @@ are skipped. Manual verification (`make verify`) and reusable release CI run
 the full suite. Docker image publication and portable builds retain their
 existing release/manual triggers.
 
+CI gives each triggered branch push its own concurrency group because the push
+selects checks from its before and after commits. A newer run for the same pull
+request still replaces the older run. Manual and release-tag runs are grouped by
+their event and ref.
+
 When CI selects Lean, the policy job runs `bash tools/lean/check.sh` after verifying
 the pinned Linux toolchain archive. Proof failures block the required aggregate
 check. The Lean result covers the proof models. Review that the models still
@@ -272,6 +277,10 @@ D20 rule generation. They check cadence, claim arguments, lease loss, and stoppi
 Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon_chunk`.
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
+
+The Canon stop tests also check unread replies, remaining budget, and unpublished state.
+Run `cargo test --locked -p novel-service --lib character_summary_` to check summary fallback.
+The summary tests check exact prompts, the last truncation, and remaining budget.
 
 Run the relationship validation matrix with
 `cargo test --locked -p novel-service relationship_validation_covers_complete_and_chunk_responses`.
@@ -440,6 +449,13 @@ with one sample per JSON kind (null, boolean, number, string, array, object).
 SQL NULL and absent choice keys are separate cases from JSON null. This finite
 domain establishes the tested stored shapes. Arbitrary JSON semantics and
 concurrent migration safety need separate evidence.
+
+The lore backfill test exercises all eight survivor sets of three stored
+windows on that disposable PostgreSQL instance. It checks row identity,
+content, and tuple markers per chapter before and after replay. See
+[the lore backfill model](tools/lean/Catalog.md#lore-backfill) for the
+logical guard. The tuple checks cover this schedule and do not establish
+lock behavior under arbitrary interleavings.
 
 To run the Diagnostic budget properties, start and migrate the disposable
 PostgreSQL database shown in the integration test instructions below. Run the three test groups.
