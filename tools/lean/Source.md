@@ -39,6 +39,24 @@ extends the witness to `aaaX-aa`. The tie and mixed-width witnesses also
 match the Rust cases `a1b a2b` and `a界b--a12b`.
 [Ordered span tests and exhaustive oracle](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/services/novel-service/src/domain/services/canon_story_extractor.rs#L2875-L2981).
 
+For the #960 source check at `30ee41d120b8f935d560b2c01e47ad21c703bcc8`,
+`next_utf8_match_preserves_overlap` derives the gap premise from the byte
+sizes of later prefixes that include the first scalar.
+`full_fragment_skip_misses_utf8_hit` shows why advancing by the fragment
+width misses the overlapping hit in `界界界終`.
+`ordered_source_span_resumes_after_partial_utf8_match` now checks exact
+byte starts and missing or overlapping suffixes for first and later
+members with one- to four-byte leading scalars.
+
+`attribution_guidance_does_not_supply_source_evidence` checks that the
+prompt separates its examples from `SOURCE` and asks for the shortest
+contiguous span. The parser accepts an example when its literal appears
+in the supplied text. Literal support does not establish that a
+prediction is true. `ending_evidence_accepts_both_key_orders_and_rejects_each_discontinuous_quote`
+checks both raw JSON orders and independently varies the ending and
+nested state excerpts. Each separated anchor is below the repair floor.
+[Canon extraction prompt, parser, and tests at the #960 base](https://github.com/Wisdoverse/novelworld/blob/30ee41d120b8f935d560b2c01e47ad21c703bcc8/services/novel-service/src/domain/services/canon_story_extractor.rs).
+
 ## Character owners
 
 `SourceAttribution.lean` checks the compressed absent, unique, and ambiguous
