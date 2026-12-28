@@ -312,13 +312,25 @@ cargo test --locked -p agent-service --lib domain::services::memory_manager::tes
 ```
 
 Run the Agent chat lease tests for the heartbeat schedule and the blocked commit
-fence. They use Tokio's paused clock with the 30-second heartbeat interval and
-scripted chat and repository responses.
+fence. The paused Tokio clock uses the production 30-second heartbeat interval.
+The stream test combines zero through three granted renewals with a denial, a
+repository error, or a successful commit. It checks the provisional delta,
+exact renewal identity, terminal event and saved messages, then watches for
+late writes and renewals. The receiver-drop test separately checks that a
+healthy commit can finish without its receiver.
 
 ```bash
 cargo test --locked -p agent-service --lib nonstreaming_completion_keeps_its_lease_alive
 cargo test --locked -p agent-service --lib lease_loss_aborts_a_blocked_commit
+cargo test --locked -p agent-service --lib stream_waits_for_commit_and_survives_receiver_drop
 ```
+
+[TimingLease.lean](tools/lean/TimingLease.lean) models the corresponding
+`pending_operation_interrupted` and `terminal_trace` decisions. The test gate
+keeps completion pending when renewal fails. When both branches are ready,
+the biased guard can select completion first. The paused clock and repository
+double exercise these schedules without establishing real scheduling bounds,
+PostgreSQL commit visibility, or transport cancellation.
 
 Run the Agent chat revision histories with
 `cargo test --locked -p agent-service --lib chat_world_revision_histories`.

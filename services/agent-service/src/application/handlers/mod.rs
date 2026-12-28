@@ -2126,6 +2126,12 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum RenewalLoss {
+        Denied,
+        RepositoryError,
+    }
+
     struct RecordingChatRepository {
         saved: Mutex<Vec<ChatMessage>>,
         recent: Mutex<Vec<ChatMessage>>,
@@ -2142,7 +2148,7 @@ mod tests {
         legacy_persona_provenance: bool,
         completion_gate: Option<Arc<tokio::sync::Semaphore>>,
         acquired_attempt: i64,
-        renew_result: bool,
+        renewal_loss: Option<(usize, RenewalLoss)>,
         renewals: Mutex<Vec<(Uuid, i64)>>,
     }
 
@@ -2164,7 +2170,7 @@ mod tests {
                 legacy_persona_provenance: false,
                 completion_gate: None,
                 acquired_attempt: 1,
-                renew_result: true,
+                renewal_loss: None,
                 renewals: Mutex::new(Vec::new()),
             }
         }
@@ -2200,8 +2206,16 @@ mod tests {
         }
 
         async fn renew_turn(&self, turn_id: Uuid, attempt: i64) -> Result<bool> {
-            self.renewals.lock().unwrap().push((turn_id, attempt));
-            Ok(self.renew_result)
+            let mut renewals = self.renewals.lock().unwrap();
+            let successful_prefix = renewals.len();
+            renewals.push((turn_id, attempt));
+            match self.renewal_loss {
+                Some((prefix, RenewalLoss::Denied)) if prefix == successful_prefix => Ok(false),
+                Some((prefix, RenewalLoss::RepositoryError)) if prefix == successful_prefix => {
+                    Err(anyhow::anyhow!("scripted renewal failure"))
+                }
+                _ => Ok(true),
+            }
         }
 
         async fn complete_turn(
@@ -4445,43 +4459,128 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn lease_loss_aborts_a_blocked_commit() {
-        let turn_id = Uuid::new_v4();
         let attempt = 7;
-        let chat_repo = Arc::new(RecordingChatRepository {
-            completion_gate: Some(Arc::new(tokio::sync::Semaphore::new(0))),
-            acquired_attempt: attempt,
-            renew_result: false,
-            ..Default::default()
-        });
-        let (handler, _, _, user_id, novel_id, character_id) =
-            test_handler(chat_repo.clone(), Arc::new(RecordingLlm::default()));
-        let mut stream = handler
-            .chat_stream(
-                turn_id,
-                character_id,
-                user_id,
-                Some(novel_id),
-                "fence before commit".into(),
-            )
-            .await
-            .unwrap();
+        for successful_prefix in 0..=3 {
+            for loss in [
+                Some(RenewalLoss::Denied),
+                Some(RenewalLoss::RepositoryError),
+                None,
+            ] {
+                let turn_id = Uuid::new_v4();
+                let gate = Arc::new(tokio::sync::Semaphore::new(0));
+                let chat_repo = Arc::new(RecordingChatRepository {
+                    completion_gate: Some(gate.clone()),
+                    acquired_attempt: attempt,
+                    renewal_loss: loss.map(|loss| (successful_prefix, loss)),
+                    ..Default::default()
+                });
+                let (handler, _, _, user_id, novel_id, character_id) =
+                    test_handler(chat_repo.clone(), Arc::new(RecordingLlm::default()));
+                let started = tokio::time::Instant::now();
+                let mut stream = handler
+                    .chat_stream(
+                        turn_id,
+                        character_id,
+                        user_id,
+                        Some(novel_id),
+                        "fence before commit".into(),
+                    )
+                    .await
+                    .unwrap();
 
-        assert!(matches!(
-            stream.next().await.unwrap().unwrap(),
-            AgentStreamEvent::Delta(_)
-        ));
-        let outcome = tokio::time::timeout(Duration::from_secs(31), stream.next())
-            .await
-            .expect("denied renewal must abort the blocked commit");
-        assert!(outcome.unwrap().is_err());
-        assert_eq!(
-            *chat_repo.renewals.lock().unwrap(),
-            vec![(turn_id, attempt)]
-        );
-        assert_eq!(chat_repo.completed_claims.lock().unwrap().len(), 1);
-        assert!(stream.next().await.is_none());
-        assert!(chat_repo.saved.lock().unwrap().is_empty());
-        assert_eq!(*chat_repo.failed.lock().unwrap(), vec!["lease_lost"]);
+                assert_eq!(
+                    stream.next().await.unwrap().unwrap(),
+                    AgentStreamEvent::Delta("Trusted response".into())
+                );
+                let assert_blocked = || {
+                    let claims = chat_repo.completed_claims.lock().unwrap();
+                    assert_eq!(claims.len(), 1);
+                    assert_eq!(claims[0].id, turn_id);
+                    assert!(chat_repo.saved.lock().unwrap().is_empty());
+                    assert!(chat_repo.failed.lock().unwrap().is_empty());
+                };
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), stream.next())
+                        .await
+                        .is_err()
+                );
+                assert_blocked();
+
+                let renewal_count = successful_prefix + usize::from(loss.is_some());
+                let expected_renewals = vec![(turn_id, attempt); renewal_count];
+                for index in 0..renewal_count {
+                    let due = started + Duration::from_secs(30 * (index as u64 + 1));
+                    assert!(
+                        tokio::time::timeout_at(due - Duration::from_secs(1), stream.next())
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(
+                        *chat_repo.renewals.lock().unwrap(),
+                        expected_renewals[..index]
+                    );
+
+                    let outcome =
+                        tokio::time::timeout_at(due + Duration::from_secs(1), stream.next()).await;
+                    if index < successful_prefix {
+                        assert!(outcome.is_err(), "healthy renewal ended the blocked stream");
+                        assert_blocked();
+                    } else {
+                        let error = outcome
+                            .expect("lost renewal must abort the blocked commit")
+                            .expect("lost renewal must emit an error before closing")
+                            .unwrap_err();
+                        assert_eq!(error.to_string(), "chat turn lease was lost");
+                    }
+                    assert_eq!(
+                        *chat_repo.renewals.lock().unwrap(),
+                        expected_renewals[..=index]
+                    );
+                }
+
+                gate.add_permits(1);
+                if loss.is_none() {
+                    let outcome = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
+                    assert_eq!(
+                        outcome.unwrap().unwrap().unwrap(),
+                        AgentStreamEvent::Done { replayed: false }
+                    );
+                }
+                assert!(tokio::time::timeout(Duration::from_secs(1), stream.next())
+                    .await
+                    .unwrap()
+                    .is_none());
+
+                tokio::time::sleep(Duration::from_secs(61)).await;
+                assert_eq!(*chat_repo.renewals.lock().unwrap(), expected_renewals);
+                assert!(handler.try_admit_chat(user_id).is_ok());
+                let saved = chat_repo.saved.lock().unwrap();
+                let failed = chat_repo.failed.lock().unwrap();
+                if loss.is_some() {
+                    assert!(
+                        saved.is_empty(),
+                        "opening the gate after {loss:?} published messages"
+                    );
+                    assert_eq!(*failed, ["lease_lost"]);
+                    assert_eq!(gate.available_permits(), 1);
+                } else {
+                    assert!(failed.is_empty());
+                    assert_eq!(gate.available_permits(), 0);
+                    assert_eq!(saved.len(), 2);
+                    for (message, role, content) in [
+                        (&saved[0], "user", "fence before commit"),
+                        (&saved[1], "character", "Trusted response"),
+                    ] {
+                        assert_eq!(message.turn_id, Some(turn_id));
+                        assert_eq!(message.role, role);
+                        assert_eq!(message.content, content);
+                        assert_eq!(message.user_id, user_id);
+                        assert_eq!(message.novel_id, novel_id);
+                        assert_eq!(message.character_id, character_id);
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
