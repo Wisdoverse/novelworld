@@ -49,7 +49,7 @@ use crate::domain::services::{
     character_extractor::{
         build_chunk_extraction_prompt, build_extraction_prompt,
         build_representative_sample_and_source_bytes, build_scan_plan, chunk_response_schema,
-        count_scan_chunks, find_first_appearance, json_object_payload, merge_extractions,
+        count_scan_chunks, first_appearances, json_object_payload, merge_extractions,
         needs_chunk_scan, source_name_offset, summary_response_schema, validate_chunk_extraction,
         validate_extraction, ChunkExtractionResult, ExtractionResult, ScanChunk,
         CHARACTER_CHUNK_SCHEMA_VERSION, CHARACTER_SUMMARY_SCHEMA_VERSION, MAX_WORLD_SUMMARY_CHARS,
@@ -1216,9 +1216,32 @@ mod translation_tests {
 
     #[tokio::test]
     async fn translation_counts_alphabetic_roman_numerals_at_the_han_boundary() {
-        for (source, expected, calls) in [("中Ⅰ", "译：中Ⅰ", 1), ("中中Ⅰ", "中中Ⅰ", 0)]
-        {
-            let chapter_repo = Arc::new(FixedChapterRepository::new(source.to_owned()));
+        let triples = (1usize..=42).flat_map(|letters| {
+            (0..=2.min(letters))
+                .flat_map(move |kana| (0..=letters - kana).map(move |han| (letters, kana, han)))
+        });
+        let mut count = 0;
+        let generated = triples.map(|(letters, kana, han)| {
+            count += 1;
+            let source = "中".repeat(han) + &"あ".repeat(kana) + &"Ⅰ".repeat(letters - han - kana);
+            let skip = han > 0 && han >= (2 * letters).div_ceil(3) && kana <= (letters - 1) / 20;
+            let expected = if skip {
+                source.clone()
+            } else {
+                format!("译：{source}")
+            };
+            (source, expected, usize::from(!skip))
+        });
+        let controls = [
+            ("中Ⅰ", "译：中Ⅰ", 1),
+            ("中中Ⅰ", "中中Ⅰ", 0),
+            ("中中Ⅰ2026。！", "中中Ⅰ2026。！", 0),
+            ("𠀀𠀁Ⅰ", "𠀀𠀁Ⅰ", 0),
+            ("123。", "译：123。", 1),
+        ]
+        .map(|(source, expected, calls)| (source.to_owned(), expected.to_owned(), calls));
+        for (source, expected, calls) in generated.chain(controls) {
+            let chapter_repo = Arc::new(FixedChapterRepository::new(source.clone()));
             let translation_repo = Arc::new(MemoryTranslationRepository::default());
             let translator = Arc::new(EchoTranslator {
                 calls: AtomicUsize::new(0),
@@ -1231,14 +1254,16 @@ mod translation_tests {
                 permits: Arc::new(Semaphore::new(1)),
             };
 
-            assert_eq!(
-                handler
-                    .translate(Uuid::nil(), Uuid::nil(), 1, source)
-                    .await
-                    .unwrap(),
-                expected,
-                "{source}"
-            );
+            for _ in 0..2 {
+                assert_eq!(
+                    handler
+                        .translate(Uuid::nil(), Uuid::nil(), 1, &source)
+                        .await
+                        .unwrap(),
+                    expected,
+                    "{source}"
+                );
+            }
             assert_eq!(translator.calls.load(Ordering::Relaxed), calls, "{source}");
             let source_hash = Sha256::digest(source.as_bytes());
             let ready = translation_repo
@@ -1251,7 +1276,7 @@ mod translation_tests {
                 .unwrap();
             assert_eq!(
                 ready.as_deref(),
-                (calls == 1).then_some(expected),
+                (calls == 1).then_some(expected.as_str()),
                 "{source}"
             );
             assert_eq!(
@@ -1260,6 +1285,7 @@ mod translation_tests {
                 "{source}"
             );
         }
+        assert_eq!(count, 2_709);
     }
 
     #[tokio::test]
@@ -2725,11 +2751,12 @@ impl NovelCommandHandler {
         validate_extraction(&extraction)?;
 
         // Save characters.
+        let appearances = first_appearances(&extraction.characters, chapters);
         let characters: Vec<Character> = extraction
             .characters
             .iter()
-            .filter_map(|ec| {
-                let first_appearance = find_first_appearance(ec, &extraction.characters, chapters);
+            .zip(appearances)
+            .filter_map(|(ec, first_appearance)| {
                 let Some(first_appearance) = first_appearance else {
                     tracing::warn!(
                         reason = "missing_source_first_appearance",
@@ -5852,6 +5879,81 @@ mod reading_progress_handler_tests {
             ));
             calls.assert_eq(&["evidence:[1, 3]"]);
         }
+        let requested = HashSet::from([1, 3, 5]);
+        let rows = [1, 3, 5].map(|n| Chapter::new(novel_id, n, None, format!("Evidence {n}")));
+        let mut orders = vec![vec![]];
+        for first in 0..3 {
+            orders.push(vec![first]);
+            for second in 0..3 {
+                if first != second {
+                    orders.push(vec![first, second]);
+                    orders.push(vec![first, second, 3 - first - second]);
+                }
+            }
+        }
+        assert_eq!(orders.len(), 16);
+        let repository = |result| {
+            Arc::new(TestChapterRepository {
+                chapters: HashMap::new(),
+                batch_result: Some(result),
+                calls: calls.clone(),
+            })
+        };
+        for order in orders {
+            let returned: Vec<_> = order.iter().map(|&index| rows[index].clone()).collect();
+            calls.clear();
+            handler.chapter_repo = repository(Ok(returned.clone()));
+            let observed = handler
+                .source_chapters_for(novel_id, requested.clone())
+                .await
+                .unwrap();
+            assert_eq!(observed.len(), returned.len(), "{order:?}");
+            for row in &returned {
+                assert_eq!(
+                    serde_json::to_value(&observed[&row.chapter_number]).unwrap(),
+                    serde_json::to_value(row).unwrap(),
+                    "{order:?}"
+                );
+            }
+            calls.assert_eq(&["evidence:[1, 3, 5]"]);
+
+            for position in 0..=returned.len() {
+                let unexpected = Chapter::new(novel_id, 2, None, "Unexpected".into());
+                let foreign = Chapter::new(Uuid::new_v4(), 3, None, "Foreign".into());
+                for fault in [unexpected, foreign]
+                    .into_iter()
+                    .chain(returned.first().cloned())
+                {
+                    let mut malformed = returned.clone();
+                    malformed.insert(position, fault);
+                    calls.clear();
+                    handler.chapter_repo = repository(Ok(malformed));
+                    let error = handler
+                        .source_chapters_for(novel_id, requested.clone())
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(error, ReadingProgressError::Internal(cause)
+                        if cause.to_string() == "chapter evidence query returned invalid rows"));
+                    calls.assert_eq(&["evidence:[1, 3, 5]"]);
+                }
+            }
+        }
+
+        calls.clear();
+        handler.chapter_repo = repository(Err("database unavailable"));
+        assert!(handler
+            .source_chapters_for(novel_id, HashSet::new())
+            .await
+            .unwrap()
+            .is_empty());
+        calls.assert_eq(&[]);
+        let error = handler
+            .source_chapters_for(novel_id, requested)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ReadingProgressError::Internal(cause)
+            if cause.to_string() == "database unavailable"));
+        calls.assert_eq(&["evidence:[1, 3, 5]"]);
     }
 
     #[tokio::test]

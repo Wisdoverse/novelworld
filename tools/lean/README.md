@@ -53,6 +53,15 @@ fail at the competing claim assertion.
 cargo test --locked -p integration-tests --test repository_contracts import_claims_are_capped_and_terminate_with_budget_exhausted -- --exact
 ```
 
+The ceiling test runs all 16 combinations of expiry or explicit failure on
+the first two attempts and four final outcomes. Given the same expired last
+attempt, `final_expiry_order` distinguishes renewal before a claim and its
+separate exhaustion write from renewal after those writes. Renewing first
+leaves the token live. Exhaustion first makes the job fixed under every
+modeled action, as `exhaustion_terminal` proves. The concrete Lean witness
+renews an expired final token before the contender and preserves it.
+The test controls the ordering with SQL expiry and completed calls.
+
 The same suite's `durable_import_claim_is_recoverable_and_attempt_fenced`
 checks recovery with a superseded token. See [Import.tla](../model-check/Import.tla).
 
@@ -81,6 +90,33 @@ The model assumes a single reader and novel, explicit source coordinates,
 consistent choice projection, and atomic decisions under the shared
 world-state lock. It starts at the initial clock with no legacy rows. Its
 journal stores the newest entry first.
+
+The ordered writer proofs start with an idle chapter-two entry and a fresh
+turn key at an arbitrary clock. An absent source projects to chapter two in
+this fixture. It matches the original entry and becomes stale after extension
+to chapter three. This projection covers those two contexts. An explicit
+chapter-three claim at the current clock can acquire after admission. The
+database test holds the authority row until both writers queue, then checks
+both committed relations, the source marker, and the unchanged turn clock.
+The controlled orders leave application visibility and scheduling outside
+the model.
+
+```bash
+cargo test --locked -p integration-tests --test repository_contracts world_source_deterministic_database_queue_proves_both_admission_reservation_orders -- --exact
+```
+
+
+The `scoped_run` law projects any routed action sequence to one reader and
+novel and preserves the order of its local decisions. It assumes distinct
+reader and novel pairs map to distinct keys and each step acts atomically on
+one local state. The journal and confirmation selection checks are separate
+repository tests at `84e2c7f2bc565c29fe09c27b281d01f4ca3094bb`. The law
+does not establish PostgreSQL isolation, scheduling or liveness.
+
+```sh
+cargo test --locked -p integration-tests --test repository_contracts world_turn_generated_journals_rebuild_each_reader_state
+cargo test --locked -p integration-tests --test repository_contracts world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims
+```
 
 [`project_journey_memory` and `reconcile_pending_memory_projections_once`](../../services/narrative-service/src/application/handlers/mod.rs)
 use the committed turn to recover pending memory. The fact write follows
@@ -139,6 +175,14 @@ source identity and Mid ID. Successful writes assume valid payloads and
 eligibility checks. Transport retries, provider execution, and scheduling
 among windows are outside the model.
 
+Each claimed but unsent round returns to pending by expiring and sweeping
+the claim or deferring it. `unsent_releases_preserve_enrollment` preserves
+the window and Mid ID and advances the attempt once per round with zero
+dispatch marks, calls, and writes. The at-most-one call bound applies to
+any suffix. The model omits the database lease and retry timestamps.
+The PostgreSQL test makes only the claimed lease, dispatched lease, or
+pending retry due, then observes the real worker and its recording summarizer.
+
 Removing the exclusion for a swept dispatch permits another claim. The
 repository suite covers lost acknowledgements and both sweep paths.
 
@@ -174,8 +218,18 @@ restored data. Actual process quiescence through replay is an assumption,
 along with verified non-conflicting sources, ordered window timestamps,
 and the required file identity and admin checks. Subject membership
 represents user rows only.
-Novel replay, source requeues, token rotation, and physical PostgreSQL
-recovery are separate checks.
+
+For a journaled novel, the model separates the keyed row's physical delete
+from journal reconstruction. [Migration 0014](../../infra/postgres/migrations/0014_source_file_storage.sql)
+queues a deleted row's retained key even with a prior replay stamp and advances
+an existing due time only when it is later than the transaction clock. Migration
+0016 keeps the source fact and any existing stamp. Reconstruction for a newly
+stamped record preserves a conflicting due time. After replay and queue
+consumption, any finite sequence of replays of that subject in the same
+lineage preserves the journal and leaves the queue empty. The keyed row and
+the journal use the same canonical `source-files/{owner}/{novel}` key. The
+model assumes no intervening restoration or other writers to the subject or
+queue.
 
 The gate checks decision coverage. In the counterexample, a restore
 replaces a database with an old dump and stops before importing the live
@@ -185,8 +239,13 @@ visibility guarantee therefore also needs truthful decisions for uncovered
 accounts. See [SPEC §12.4](../../SPEC.md#124-backup-restore-and-erasure-replay)
 and [ErasureRestore.tla](../model-check/ErasureRestore.tla).
 
-Skipping removal of a journaled account breaks the replay test. The Python
-preflight tests exercise the restore script with local fixtures.
+The PostgreSQL test checks real queue rows and journal timestamps across
+restored rows, prior stamps and queue conflicts. The Python preflight test
+checks the selected Compose context and the command prefix through each
+migration failure with a Docker substitute. A final replay failure must
+withhold the restore completion notice and start instruction. The evidence ends
+at the migration results and script instruction. Object deletion, restoration
+of a live deployment and the operator's restart require separate runtime evidence.
 
 ```bash
 cargo test --locked -p integration-tests --test backup_restore erasure_replay_is_idempotent_and_requeues_each_source_key_once -- --exact

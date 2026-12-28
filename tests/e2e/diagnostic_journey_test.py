@@ -2339,7 +2339,7 @@ compose config --format json embedding
                 "cohort_id": RUNNER.sha256_bytes(RUNNER.canonical_json(identity))}
 
     def prompt_identity_journey(self, versions, *, registered,
-                                canon_versions=None, branch_versions=None):
+                                canon_versions=None, branch_versions=None, decoys=()):
         # Disposable offline SQL stub executes the same aggregate query;
         # FILTER and JSON ->> syntax also work in SQLite, without a provider.
         database = sqlite3.connect(":memory:")
@@ -2360,6 +2360,10 @@ compose config --format json embedding
         database.executemany("INSERT INTO world_turns VALUES (?, ?, ?, ?)", [
             ("novel", "completed", number, json.dumps({"prompt_version": version}))
             for number, version in versions
+        ])
+        database.executemany("INSERT INTO world_turns VALUES (?, ?, ?, ?)", [
+            (novel, status, number, json.dumps({"prompt_version": version}))
+            for novel, status, number, version in decoys
         ])
         journey = object.__new__(RUNNER.Journey)
         journey.report = {"journey": {}}
@@ -2554,15 +2558,66 @@ compose config --format json embedding
             "duplicate": [*valid[:11], valid[10]],
             "outside_stage": [*valid[:11], (12, "world-turn-v3")],
         }
+        self.assertEqual(valid[5:7], [(5, "world-turn-v2"), (6, "world-turn-v3")])
+        cases.update(extra=[*valid, valid[0]], before_window=[(-1, valid[0][1]), *valid[1:]])
+        for index, (_, version) in enumerate(valid):
+            other = "world-turn-v3" if version == "world-turn-v2" else "world-turn-v2"
+            same_stage = valid[(index + 1) % 6 + (6 if index >= 6 else 0)]
+            for label, row in (("other", (index, other)), ("unknown", (index, "world-turn-v99")),
+                               ("null", (index, None)), ("repeated", same_stage)):
+                cases[f"{index}-{label}"] = [*valid[:index], row, *valid[index + 1:]]
+
+        decoys = [("novel", "failed", 6, "world-turn-v2"),
+                  ("another-novel", "completed", 5, "world-turn-v3")]
         for registered in (True, False):
-            for label, rows in cases.items():
+            for label, rows in {**cases, "ordered": valid, "reversed": valid[::-1],
+                                "interleaved": valid[::2] + valid[1::2]}.items():
                 with self.subTest(label=label, registered_diagnostic=registered):
-                    journey, _ = self.prompt_identity_journey(rows, registered=registered)
+                    journey, registration = self.prompt_identity_journey(
+                        rows, registered=registered, decoys=decoys)
                     if not registered:
                         journey.cohort_manifest = self.cohort_v2()
-                    with self.assertRaises(RUNNER.QualificationFailure) as rejected:
+                    identity = (registration if registered else journey.cohort_manifest["identity"])
+                    stages = identity["prompt_schema_identities"]
+                    base = stages["base"]["prompt_versions"]
+                    candidate = stages["candidate"]["prompt_versions"]
+                    for key in ("canon", "branch"):
+                        self.assertNotEqual(base[key], candidate[key])
+                    if label in ("ordered", "reversed", "interleaved"):
                         journey.verify_prompt_identity("novel", include_world=True)
-                    self.assertEqual(rejected.exception.code, "prompt_identity_mismatch")
+                        self.assertEqual(journey.report["journey"]["prompt_identity"], {
+                            "canon": base["canon"], "branch": base["branch"],
+                            "world": {"base": "world-turn-v2", "candidate": "world-turn-v3"},
+                        })
+                    else:
+                        with self.assertRaises(RUNNER.QualificationFailure) as rejected:
+                            journey.verify_prompt_identity("novel", include_world=True)
+                        self.assertEqual(rejected.exception.code, "prompt_identity_mismatch")
+                        self.assertNotIn("prompt_identity", journey.report["journey"])
+
+            for base_world, candidate_world in (("world-turn-v17", "world-turn-v23"),
+                                                ("world-turn-v17", "world-turn-v17")):
+                with self.subTest(registered_diagnostic=registered, base=base_world,
+                                  candidate=candidate_world):
+                    rows = [(number, base_world if number < 6 else candidate_world)
+                            for number in range(12)]
+                    journey, identity = self.prompt_identity_journey(
+                        rows, registered=registered, decoys=decoys)
+                    if not registered:
+                        journey.cohort_manifest = self.cohort_v2()
+                        identity = journey.cohort_manifest["identity"]
+                    stages = identity["prompt_schema_identities"]
+                    stages["base"]["prompt_versions"]["world"] = base_world
+                    stages["candidate"]["prompt_versions"]["world"] = candidate_world
+                    if not registered:
+                        journey.cohort_manifest["cohort_id"] = RUNNER.sha256_bytes(
+                            RUNNER.canonical_json(identity))
+                    journey.verify_prompt_identity("novel", include_world=True)
+                    self.assertEqual(journey.report["journey"]["prompt_identity"], {
+                        "canon": stages["base"]["prompt_versions"]["canon"],
+                        "branch": stages["base"]["prompt_versions"]["branch"],
+                        "world": {"base": base_world, "candidate": candidate_world},
+                    })
 
     def test_registered_world_prompts_require_valid_registration_metadata(self):
         rows = [(number, "world-turn-v3") for number in range(12)]
@@ -3885,6 +3940,36 @@ INSERT INTO canon_story_models
                         RUNNER.QualificationFailure, "^branch_checkpoint_unusable$"
                     ):
                         journey.player_entry_checkpoint(novel_id, 4, code)
+
+                reverse_citations = json.dumps(model(3, 2), separators=(",", ":"))
+                psql(
+                    "INSERT INTO canon_story_models "
+                    "(novel_id, model_version, schema_version, prompt_version, content) "
+                    f"VALUES ('{novel_id}', 4, 1, 'checkpoint-probe-v4', "
+                    f"$model${reverse_citations}$model$::jsonb)"
+                )
+                expected = (
+                    "canonical_key_node_missing", None, 2, 2,
+                    3, 3, 2, 2,
+                    "branch_checkpoint_unusable", None, 2, 2,
+                    3, 3, 2, 2,
+                )
+                for mask, checkpoint in enumerate(expected):
+                    psql(
+                        f"UPDATE chapters SET is_key_node = ((1 << (chapter_number - 1)) & {mask}) <> 0 "
+                        f"WHERE novel_id = '{novel_id}'"
+                    )
+                    for code in ("player_entry_has_no_location",
+                                 "compatibility_player_entry_has_no_location"):
+                        with self.subTest(key_mask=mask, code=code):
+                            if isinstance(checkpoint, int):
+                                self.assertEqual(journey.player_entry_checkpoint(novel_id, 4, code),
+                                                 checkpoint)
+                            else:
+                                with self.assertRaisesRegex(
+                                    RUNNER.QualificationFailure, f"^{checkpoint or code}$"
+                                ):
+                                    journey.player_entry_checkpoint(novel_id, 4, code)
         finally:
             self.assertEqual(
                 psql(

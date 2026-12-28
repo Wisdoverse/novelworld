@@ -201,8 +201,13 @@ before any provider call. Existing formal Qualification remains on its frozen
 v1 identity and cannot silently adopt v4, v5, or v6. Frozen or consumed
 registrations and their launchers remain unchanged.
 
+[World-rule support and provenance credit](../lean/RuleCredit.md) documents
+the local proof and offline regression selectors for rule evidence.
+
 Both modes fail closed on malformed corpus data, threshold drift, missing or
 duplicate tokens, unregistered response models, non-commit SHA, dirty checkout,
 provider schema violations, or evidence/accounting failures. Reports contain
 versions, git SHA, provider/model identity, measurement status and sanitized
 aggregates only; they contain no secrets, prompts, raw responses, or user data.
+
+[The event-credit checks](../lean/EventCredit.md) cover the offline mapping and report contract.
