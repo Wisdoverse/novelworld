@@ -177,3 +177,29 @@ original theorem fails.
 If the source changes, compare the linked functions and tests with the sync
 revision. Update the proof and its regression witness together when a modeled
 decision changes.
+
+## Empty JSON fallback and reply evidence
+
+At [`974fe5914a2478a370a7d912cf42926cbf60941c`](https://github.com/Wisdoverse/novelworld/tree/974fe5914a2478a370a7d912cf42926cbf60941c),
+[the ordinary chat loop](https://github.com/Wisdoverse/novelworld/blob/974fe5914a2478a370a7d912cf42926cbf60941c/crates/llm-client/src/client.rs#L202-L371)
+retains the successful plain reply and records the model of each attempt.
+[ReplyUsage.lean](./ReplyUsage.lean) starts at two decoded replies after
+one admitted fallback. Each known report contributes its input and output
+counts once. Either missing report makes the single logical report incomplete.
+The witness compares the combined count and both model identities against
+last-reply-only reporting. Limits, malformed envelopes, retries, budgeted
+settlement, provider data and telemetry transport are outside this model.
+
+[WireReserve.lean](./WireReserve.lean) covers the object-only reserve envelope.
+The loopback tests cross all seven positional mutations, 32 empty-first
+fallback inputs and six length-truncated character extraction replies. They
+observe request format and dispatch count locally.
+
+```sh
+cargo test --locked -p llm-client --lib positional_reserve_acknowledgements_never_dispatch
+cargo test --locked -p llm-client --lib empty_json_fallback_keeps_earlier_model_and_missing_usage_visible
+cargo test --locked -p llm-client --lib truncated_json_does_not_fallback_or_retry
+```
+
+Recheck the model and probes when response parsing, fallback or usage
+accounting changes.
