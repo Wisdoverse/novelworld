@@ -256,6 +256,66 @@ theorem completed_partition_has_the_same_cuts
     (run : Run [] 0 (some pieces) cuts tail) : AtEof pieces.flatten cuts tail := by
   simpa using run.atEof rfl
 
+private theorem cut_shortens (found : scanLine eof start buffer = some (index, width)) :
+    (buffer.drop (index + width)).length < buffer.length := by
+  have nonempty : 0 < buffer.length := by
+    cases buffer with
+    | nil => simp [scanLine, nextDelimiter] at found
+    | cons => simp
+  unfold scanLine at found
+  cases loc : nextDelimiter start buffer with
+  | none => simp [loc] at found
+  | some i =>
+    cases byte : buffer[i]? with
+    | none => simp [loc, delimiterWidth, byte] at found
+    | some b =>
+      cases b with
+      | other => simp [loc, delimiterWidth, byte] at found
+      | lf =>
+        simp [loc, delimiterWidth, byte] at found
+        simp only [List.length_drop]
+        omega
+      | cr =>
+        simp only [loc, Option.bind_some, delimiterWidth, byte] at found
+        split at found
+        · simp at found
+        · split at found <;> simp at found <;> simp only [List.length_drop] <;> omega
+
+private theorem Run.complete (buffer : List Byte) (start : Nat) (pending : Option (List (List Byte)))
+    (eofStart : pending = none → start = 0) : ∃ cuts tail, Run buffer start pending cuts tail := by
+  cases found : scanLine pending.isNone start buffer with
+  | some pair =>
+    obtain ⟨index, width⟩ := pair
+    obtain ⟨cuts, tail, rest⟩ := Run.complete (buffer.drop (index + width)) 0 pending (by simp)
+    exact ⟨(index, width) :: cuts, tail, .cut found rest⟩
+  | none =>
+    cases pending with
+    | none =>
+      have zero := eofStart rfl
+      subst start
+      exact ⟨[], buffer, .done found⟩
+    | some pieces =>
+      cases pieces with
+      | nil =>
+        obtain ⟨cuts, tail, rest⟩ := Run.complete buffer 0 none (by simp)
+        exact ⟨cuts, tail, .finish found rest⟩
+      | cons piece pieces =>
+        obtain ⟨cuts, tail, rest⟩ :=
+          Run.complete (buffer ++ piece) (resumeIndex buffer) (some pieces) (by simp)
+        exact ⟨cuts, tail, .push found rest⟩
+termination_by ((pending.map fun pieces => pieces.length + 1).getD 0, buffer.length)
+decreasing_by
+  · apply Prod.Lex.left
+    simp_all
+  · apply Prod.Lex.left
+    simp_all
+  · exact Prod.Lex.right _ (cut_shortens found)
+
+theorem every_partition_completes (pieces : List (List Byte)) :
+    ∃ cuts tail, Run [] 0 (some pieces) cuts tail ∧ AtEof pieces.flatten cuts tail := by
+  obtain ⟨cuts, tail, run⟩ := Run.complete [] 0 (some pieces) (by simp)
+  exact ⟨cuts, tail, run, completed_partition_has_the_same_cuts run⟩
+
 -- The empty push must leave the deferred CR available to form CRLF.
 example : Run [] 0 (some [[.other, .cr], [], [.lf, .other, .lf]]) [(1, 2), (1, 1)] [] := by
   refine .push rfl (.push rfl (.push rfl (.cut rfl (.cut rfl (.finish rfl (.done rfl))))))

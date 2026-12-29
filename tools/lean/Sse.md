@@ -48,8 +48,11 @@ chunk equivalence on malformed input.
 The partition proof checks the decoder at `ad6afbfd5cae5776111c542d335cd9420664f1f9`.
 Its source blob is `f0b49e800b85a05c5ba6de1d84a221ced5e4cc43`.
 
-`completed_partition_has_the_same_cuts` relates every finite completed scan
-of any sequence of pieces to the deterministic EOF scan of their concatenation.
+`every_partition_completes` gives a completed scan for every finite partition.
+Each push removes one pending piece, including an empty one. Finish enters EOF.
+A cut strictly reduces the buffer length.
+`completed_partition_has_the_same_cuts` relates every completed scan to the
+deterministic EOF scan of the concatenation.
 The cuts record line lengths and delimiter widths in order. Both scans leave
 the same unconsumed suffix. A cut found before EOF keeps its width under any
 suffix. An empty push leaves EOF pending, so a CR can still join a later LF.
