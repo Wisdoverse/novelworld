@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -61,6 +62,49 @@ class DiagnosticJourneyTest(unittest.TestCase):
             "output_dir": str(self.output),
             "ledger_path": str(self.directory / (budget_id + ".jsonl")),
         }
+
+    def test_projection_recovery_observes_unrounded_deadline(self):
+        deadline = 100.0
+        query = "SELECT memory_projection_status FROM world_turns WHERE id = 'pending-id'"
+        database_error = RuntimeError("synthetic read failure")
+        for label, clocks, statuses, waits, expected in (
+            ("exact", [deadline, deadline], ["saved"], 0, 90000),
+            ("round up inside", [99.0, 99.9996], ["saved"], 0, 90000),
+            ("round down outside", [99.0, 100.0004], ["saved"], 0, None),
+            ("adjacent inside", [99.0, math.nextafter(deadline, -math.inf)], ["saved"], 0, 90000),
+            ("adjacent outside", [99.0, math.nextafter(deadline, math.inf)], ["saved"], 0, None),
+            ("late admitted read", [deadline, 100.001], ["saved"], 0, None),
+            ("expired entry", [100.001, 100.001], [], 0, None),
+            ("pending then saved", [10.0, 11.0, 11.3], ["pending", "saved"], 1, 1300),
+            ("persistent pending", [99.0, 100.0, 101.0, 101.0], ["pending", "pending"], 2, None),
+            ("skipped", [10.0, 10.1], ["skipped"], 0, None),
+            ("missing", [10.0, 10.1], [""], 0, None),
+            ("database error", [10.0], [database_error], 0, database_error),
+        ):
+            with self.subTest(case=label):
+                journey = object.__new__(RUNNER.Journey)
+                calls = mock.Mock()
+                journey.db_scalar = calls.db_scalar
+                calls.db_scalar.side_effect = statuses
+                with mock.patch.object(RUNNER.time, "monotonic", side_effect=clocks) as clock, \
+                     mock.patch.object(RUNNER.time, "sleep", side_effect=calls.sleep):
+                    if expected is database_error:
+                        with self.assertRaises(RuntimeError) as raised:
+                            journey.wait_for_projection_saved("pending-id", 10.0)
+                        self.assertIs(raised.exception, database_error)
+                    elif expected is None:
+                        with self.assertRaises(RUNNER.QualificationFailure) as raised:
+                            journey.wait_for_projection_saved("pending-id", 10.0)
+                        self.assertEqual(str(raised.exception), "pending_projection_recovery_timeout")
+                    else:
+                        self.assertEqual(journey.wait_for_projection_saved("pending-id", 10.0), expected)
+                expected_calls = []
+                for index in range(len(statuses)):
+                    expected_calls.append(mock.call.db_scalar(query))
+                    if index < waits:
+                        expected_calls.append(mock.call.sleep(1))
+                self.assertEqual(calls.mock_calls, expected_calls)
+                self.assertEqual(clock.call_count, len(clocks))
 
     def test_v2_final_world_view_capture_is_exact_private_and_bounded(self):
         view = {"session": {"turn_number": 12}, "world_state": {"state": {"threads": {"x": {"origin": "player"}}}}}

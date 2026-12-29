@@ -181,6 +181,10 @@ Implementation entrypoints are [Novel template validation](../services/novel-ser
 and [world-turn persistence](../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs).
 The ADRs own the rule, adjudication, and template-version decisions.
 
+Narrative's PostgreSQL world-state, choice, and world-turn adapters share one
+private world-state row decoder. Each operation defines its SQL, locking,
+and handling of missing rows.
+
 ADR 0011 adds Novel-owned `user_world_series` definitions and
 `user_novel_world_series` shelf links. Novel records the source book and
 association at creation; a shared background may remain pending until a

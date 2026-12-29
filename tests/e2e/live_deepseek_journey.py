@@ -3049,6 +3049,22 @@ class Journey:
             time.sleep(1)
         raise QualificationFailure("agent_not_ready")
 
+    def wait_for_projection_saved(self, pending_turn_id: str, ready_at: float) -> int:
+        deadline = ready_at + 90
+        projection_status = "pending"
+        while time.monotonic() <= deadline:
+            projection_status = self.db_scalar(
+                "SELECT memory_projection_status FROM world_turns "
+                f"WHERE id = '{pending_turn_id}'"
+            )
+            if projection_status != "pending":
+                break
+            time.sleep(1)
+        observed_at = time.monotonic()
+        if projection_status != "saved" or observed_at > deadline:
+            raise QualificationFailure("pending_projection_recovery_timeout")
+        return round((observed_at - ready_at) * 1000)
+
     def internal_character_context(self, user_id: str, novel_id: str, character_id: str) -> Any:
         raw = run(
             [
@@ -5264,19 +5280,7 @@ class Journey:
             self.compose("up", "-d", "--no-deps", "agent-service")
             ready_at = self.wait_agent_ready()
             self.diagnostic_checkpoint("after_restart")
-            deadline = ready_at + 90
-            projection_status = "pending"
-            while time.monotonic() <= deadline:
-                projection_status = self.db_scalar(
-                    "SELECT memory_projection_status FROM world_turns "
-                    f"WHERE id = '{pending_turn_id}'"
-                )
-                if projection_status != "pending":
-                    break
-                time.sleep(1)
-            recovery_ms = round((time.monotonic() - ready_at) * 1000)
-            if projection_status != "saved" or recovery_ms > 90_000:
-                raise QualificationFailure("pending_projection_recovery_timeout")
+            recovery_ms = self.wait_for_projection_saved(pending_turn_id, ready_at)
 
             replay_before = self.service_metrics("narrative-service")
             replay, _, _ = self.world_turn(
