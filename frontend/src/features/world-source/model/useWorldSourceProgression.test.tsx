@@ -231,7 +231,7 @@ describe('world source authority recovery', () => {
     }
   });
 
-  it.each(['route key', 'identity', 'unmount', 'preexisting rewind', 'saved rewind', 'turn', 'source', 'state timestamp', 'equal'] as const)(
+  it.each(['route key', 'identity', 'unmount', 'preexisting character', 'cached character', 'preexisting equal', 'preexisting rewind', 'saved rewind', 'turn', 'source', 'state timestamp', 'equal'] as const)(
     'rechecks successful recovery after cancellation with %s', async fence => {
       const now = '2026-11-29T11:00:00Z';
       const later = '2026-11-29T11:00:01Z';
@@ -263,21 +263,26 @@ describe('world source authority recovery', () => {
       const progressKey = ['reading-progress', 'novel'];
       const worldKey = narrativeKeys.openWorld('novel');
       const stateKey = narrativeKeys.worldState('novel');
-      const cachedProgress = (fence === 'saved rewind' || fence === 'preexisting rewind') ? { ...saved, current_chapter: 1, last_read_at: later } : saved;
+      const cachedProgress: ReadingProgress = fence === 'saved rewind' || fence === 'preexisting rewind'
+        ? { ...saved, current_chapter: 1, last_read_at: later }
+        : fence === 'preexisting character' || fence === 'cached character'
+          ? { ...saved, reader_identity_type: 'character', reader_character_id: 'character' }
+          : saved;
       const cachedWorld = { ...expanded, session: {
         ...expanded.session, turn_number: fence === 'turn' ? 20 : 19,
         source_context: { ...expanded.session.source_context, unlocked_through_chapter: fence === 'source' ? 3 : 2 },
       } };
       const cachedState = fence === 'state timestamp' ? { ...expanded.world_state, updated_at: later } : expanded.world_state;
       try {
-        if (fence === 'preexisting rewind') {
+        if (fence === 'preexisting equal') client.setQueryData(progressKey, cachedProgress);
+        if (fence === 'preexisting rewind' || fence === 'preexisting character') {
           client.setQueryData(progressKey, cachedProgress);
           release.resolve(undefined);
           await act(async () => hook.result.current.recover());
-          expect(spy).not.toHaveBeenCalled();
-          expect(navigate).not.toHaveBeenCalled();
-          expect(client.getQueryData(progressKey)).toEqual(cachedProgress);
-          expect(readPendingWorldSource('user', 'novel')).toMatchObject({ idempotencyKey: pending.idempotencyKey, result });
+          expect.soft(spy).not.toHaveBeenCalled();
+          expect.soft(navigate).not.toHaveBeenCalled();
+          expect.soft(client.getQueryData(progressKey)).toEqual(cachedProgress);
+          expect.soft(readPendingWorldSource('user', 'novel')).toMatchObject({ idempotencyKey: pending.idempotencyKey, result });
           return;
         }
         let recovery!: Promise<void>;
@@ -298,13 +303,13 @@ describe('world source authority recovery', () => {
         await act(async () => { release.resolve(undefined); await recovery; });
 
         expect(api.source).toHaveBeenCalledExactlyOnceWith('novel', pending.request, pending.idempotencyKey);
-        if (fence === 'equal') {
+        if (fence === 'equal' || fence === 'preexisting equal') {
           expect(navigate).toHaveBeenCalledExactlyOnceWith('/reader/novel/2#latest-world-narrative');
           expect(readPendingWorldSource('user', 'novel')).toBeNull();
         } else {
-          expect(navigate).not.toHaveBeenCalled();
-          expect(readPendingWorldSource('user', 'novel')).toMatchObject({ idempotencyKey: pending.idempotencyKey, request: pending.request, result });
-          expect(client.getQueryData(progressKey)).toEqual(cachedProgress);
+          expect.soft(navigate).not.toHaveBeenCalled();
+          expect.soft(readPendingWorldSource('user', 'novel')).toMatchObject({ idempotencyKey: pending.idempotencyKey, request: pending.request, result });
+          expect.soft(client.getQueryData(progressKey)).toEqual(cachedProgress);
           expect(client.getQueryData(worldKey)).toEqual(cachedWorld);
           expect(client.getQueryData(stateKey)).toEqual(cachedState);
         }
