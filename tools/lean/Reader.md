@@ -70,6 +70,41 @@ rejection. The client suite checks replay status 401 and 403 separately.
 pnpm test src/entities/narrative/api.test.ts src/widgets/world-dashboard/ui/WorldDashboard.test.tsx src/shared/api/client.test.ts
 ```
 
+## Successful source recovery
+
+[WorldBusyRecovery.lean](./WorldBusyRecovery.lean) also models #1058.
+The [pre-fix hook](https://github.com/Wisdoverse/novelworld/blob/e9415c492ecdc81bfeb1198fbd08b74f44639807/frontend/src/features/world-source/model/useWorldSourceProgression.ts#L225-L237)
+published a successful source recovery while an older open-world read could
+still finish. The [current hook](../../frontend/src/features/world-source/model/useWorldSourceProgression.ts)
+cancels the exact progress, open-world and world-state queries before
+publication, then rechecks reader and route, progress freshness, and world
+revision. The model assumes cancellation prevents an earlier read for the
+same query key from writing back and that publication follows the final
+checks synchronously. Given a current successful admission, an older
+bootstrap cannot restore the source that let the same terminal turn admit
+again. A newer cached progress observation blocks publication. Cached character
+mode also blocks publication at an equal timestamp because
+[`set_identity`](../../services/novel-service/src/infrastructure/persistence/pg_progress_repo.rs#L126-L147)
+does not update `last_read_at`. The model's `cachedSelf` accepts a
+same-scope self observation or the absence of a same-scope cached value.
+The direct and receipt paths compare the four-digit UTC calendar prefix
+and the right-padded nanosecond fraction. The service emits no fraction
+or three, six, or nine digits followed by `Z`. The model assumes a valid
+calendar prefix that orders whole seconds and a fraction below one second.
+It proves that comparing the two components agrees with comparing the
+full instants. The hook tests cover the wire representation and
+preserve a same-scope cached character when a receipt supplies self.
+These timestamps order observed snapshots rather than database commits.
+The witness keeps the bootstrap live and restores the old eligibility. The
+model does not describe network timing or durable writes.
+
+Run these checks from the repository root.
+
+```bash
+lean -j1 -DwarningAsError=true tools/lean/WorldBusyRecovery.lean
+pnpm --dir frontend test src/features/world-source/model/useWorldSourceProgression.test.tsx
+```
+
 ## Displayed authority and chat revision
 
 [ReaderAuthority.lean](./ReaderAuthority.lean) follows
