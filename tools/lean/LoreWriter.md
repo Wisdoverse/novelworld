@@ -94,3 +94,28 @@ copies, shortening the overlap breaks the step law. Taking an extra window
 after reaching the tail breaks the single-window law. Numbering before
 filtering breaks contiguity. The Rust test also detects a shorter overlap or
 numbering before filtering.
+
+## Query term limit
+
+The query change is based on `b01e56a81dd41f1762b2420a6a6edff79af72cf7`.
+The fixed `lore_search_terms` function has SHA-256
+`afc3e827a967c06ea602303f04bdf185f5d95afef526b19a8f4326bcb59f0e02`,
+from its `fn` line through the closing brace and trailing newline.
+
+The Rust helper checks the limit after inserting a lowercase word and after
+each raw bigram. `bounded_terms_are_ordered_prefix` covers any ordered stream of
+candidates. It proves that skipping duplicates and stopping at capacity returns
+the first distinct candidates in order. `bounded_terms_respect_limit` proves
+the length bound. The legacy example starts with 31 terms and accepts a word
+and both of its bigrams for a total of 34 terms. The fixed rule accepts only
+the word in that example. The model starts with candidates already generated.
+The Rust oracle exercises cleaning, case conversion, raw bigrams, and duplicates.
+
+The changed queries are those where a non-ASCII word fills the final slot and
+its first bigram would add another term. These queries can retrieve different
+excerpts and supply different prompt context. The proof covers term selection.
+
+```bash
+cargo test --locked -p novel-service --lib lore_search_keeps_the_first_32_distinct_candidates
+cargo test --locked -p integration-tests --test database chapter_lore_search_never_crosses_the_chapter_boundary
+```

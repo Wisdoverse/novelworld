@@ -1140,12 +1140,12 @@ def response_models_from_logs(
 def unseen_response_models(
     raw: str,
     service: str,
-    previous_count: int,
+    previous: list[dict[str, str]],
     *,
     expected_model: str = EXPECTED_MODEL,
     expected_embedding_model: str | None = None,
     expected_embedding_provider: str = "openai",
-) -> tuple[list[dict[str, str]], int]:
+) -> list[dict[str, str]]:
     observed = response_models_from_logs(
         raw,
         service,
@@ -1153,9 +1153,12 @@ def unseen_response_models(
         expected_embedding_model=expected_embedding_model,
         expected_embedding_provider=expected_embedding_provider,
     )
-    if previous_count < 0 or previous_count > len(observed):
+    previous_count = len(previous)
+    if previous_count > len(observed):
         raise QualificationFailure("response_model_log_rewound")
-    return observed[previous_count:], len(observed)
+    if observed[:previous_count] != previous:
+        raise QualificationFailure("response_model_log_prefix_changed")
+    return observed[previous_count:]
 
 
 def verify_response_models(
@@ -1485,7 +1488,7 @@ class Journey:
         self.current_stage = "preflight"
         self.metric_windows: dict[tuple[str, str], tuple[str, Path]] = {}
         self.response_model_observations: list[dict[str, str]] = []
-        self.response_model_log_offsets: dict[str, tuple[str, int]] = {}
+        self.response_model_log_prefixes: dict[str, tuple[str, list[dict[str, str]]]] = {}
         self.diagnostic_last_snapshot = None
         self.diagnostic_seal_attempted = False
         self.diagnostic_terminal_entered = False
@@ -3046,6 +3049,22 @@ class Journey:
             time.sleep(1)
         raise QualificationFailure("agent_not_ready")
 
+    def wait_for_projection_saved(self, pending_turn_id: str, ready_at: float) -> int:
+        deadline = ready_at + 90
+        projection_status = "pending"
+        while time.monotonic() <= deadline:
+            projection_status = self.db_scalar(
+                "SELECT memory_projection_status FROM world_turns "
+                f"WHERE id = '{pending_turn_id}'"
+            )
+            if projection_status != "pending":
+                break
+            time.sleep(1)
+        observed_at = time.monotonic()
+        if projection_status != "saved" or observed_at > deadline:
+            raise QualificationFailure("pending_projection_recovery_timeout")
+        return round((observed_at - ready_at) * 1000)
+
     def internal_character_context(self, user_id: str, novel_id: str, character_id: str) -> Any:
         raw = run(
             [
@@ -3390,15 +3409,15 @@ class Journey:
                         "byte_count": len(payload), "sha256": sha256_bytes(payload),
                         "format": "utf8_decoded_stripped_stdout",
                     })
-                previous_id, previous_count = self.response_model_log_offsets.get(
-                    service, ("", 0)
+                previous_id, previous = self.response_model_log_prefixes.get(
+                    service, ("", [])
                 )
                 if previous_id != container_id:
-                    previous_count = 0
-                new, total = unseen_response_models(
+                    previous = []
+                new = unseen_response_models(
                     raw,
                     service,
-                    previous_count,
+                    previous,
                     expected_model=self.expected_model,
                     expected_embedding_model=(
                         self.embedding_config["model"]
@@ -3411,7 +3430,7 @@ class Journey:
                     ),
                 )
                 self.response_model_observations.extend(new)
-                self.response_model_log_offsets[service] = (container_id, total)
+                self.response_model_log_prefixes[service] = (container_id, previous + new)
             except (QualificationFailure, OSError, UnicodeError) as error:
                 errors.append(f"{service}:{getattr(error, 'code', 'response_model_log_capture_failed')}")
         self.private_report.setdefault("response_model_marker_counts", {})[
@@ -5261,19 +5280,7 @@ class Journey:
             self.compose("up", "-d", "--no-deps", "agent-service")
             ready_at = self.wait_agent_ready()
             self.diagnostic_checkpoint("after_restart")
-            deadline = ready_at + 90
-            projection_status = "pending"
-            while time.monotonic() <= deadline:
-                projection_status = self.db_scalar(
-                    "SELECT memory_projection_status FROM world_turns "
-                    f"WHERE id = '{pending_turn_id}'"
-                )
-                if projection_status != "pending":
-                    break
-                time.sleep(1)
-            recovery_ms = round((time.monotonic() - ready_at) * 1000)
-            if projection_status != "saved" or recovery_ms > 90_000:
-                raise QualificationFailure("pending_projection_recovery_timeout")
+            recovery_ms = self.wait_for_projection_saved(pending_turn_id, ready_at)
 
             replay_before = self.service_metrics("narrative-service")
             replay, _, _ = self.world_turn(
@@ -6362,16 +6369,16 @@ def self_test(root: Path) -> None:
         )
         observations = response_models_from_logs(model_log, "narrative-service")
         repeated_log = f"{model_log}\n{model_log}"
-        unseen, total = unseen_response_models(
-            repeated_log, "narrative-service", 1
+        unseen = unseen_response_models(
+            repeated_log, "narrative-service", observations
         )
-        assert len(unseen) == 1 and total == 2
-        replaced, total = unseen_response_models(
-            repeated_log, "narrative-service", 0
+        assert unseen == observations
+        replaced = unseen_response_models(
+            repeated_log, "narrative-service", []
         )
-        assert len(replaced) == 2 and total == 2
+        assert replaced == observations * 2
         try:
-            unseen_response_models(model_log, "narrative-service", 2)
+            unseen_response_models(model_log, "narrative-service", observations * 2)
         except QualificationFailure as error:
             assert error.code == "response_model_log_rewound"
         else:
