@@ -750,6 +750,10 @@ Run `pnpm test PlayerEntryForm` to check the original-player form with
 verify that blocked forms make no callback. The template and submit mutations
 are mocked. Browser checks cover the player entry flow against scripted routes.
 
+Run `pnpm test ChatPanel` to check history across chapter, novel, and reader
+identity changes. Use a fresh panel element for each render and rerender.
+Set the separate history permission only in cases that exercise it.
+
 The App route tests cover the signed-out home start action, `/register`, and
 `/login` in English and Simplified Chinese. Preload the real pages during
 suite setup. Wait for the setup query, its scheduled notification, and the
