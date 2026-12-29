@@ -777,6 +777,10 @@ TEST_DATABASE_URL=postgres://test:test@localhost:25432/novelworld_test \
 docker compose -f docker-compose.test.yml down -v
 ```
 
+Run both ignored `world_source_http` tests against freshly migrated PostgreSQL
+when changing next-source progress. The scenario covers saved reads through a
+separate read-only router and joins concurrent advances before checking progress.
+
 Use [the shared PostgreSQL test setup](tests/integration/tests/common/mod.rs)
 for direct connections to the integration test database. Set the connection cap
 explicitly for each fresh pool. Use local setup for specialized connections.
