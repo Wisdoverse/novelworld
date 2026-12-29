@@ -38,6 +38,7 @@ elif a[0] == "exec" and sql is None:
     if (f"\nCOPY staged_erasure {fields} FROM stdin;\n" in payload
             and f"\nINSERT INTO public.erasure_records {fields}\n" in payload):
         stage = "journal"
+        log_path.with_suffix(".sql").write_text(payload)
 elif sql == ("SELECT token || ' parent=' || COALESCE(parent::pg_catalog.text, 'absent')"
              "\n     FROM public.database_lineage"):
     stage = "lineage"
@@ -81,7 +82,12 @@ elif a[0] == "inspect":
         print("true" if scenario == "unrelated_running" else "false"); sys.exit(0)
 elif a[0] == "exec":
     if sql is not None:
-        if "SELECT token FROM" in sql: print("11111111-1111-4111-8111-111111111111")
+        if "SELECT token FROM" in sql:
+            print("33333333-3333-4333-8333-333333333333" if
+                  os.environ["RESTORE_TEST_DISASTER"] == "True" else
+                  "11111111-1111-4111-8111-111111111111")
+        elif "::pg_catalog.timestamptz <=" in sql:
+            print("t")
         elif stage == "lineage": print("22222222-2222-4222-8222-222222222222 parent=11111111-1111-4111-8111-111111111111")
         elif sql.startswith("SELECT "): print("2026-09-01 00:00:01+00")
         elif not sql.startswith(("COPY ", "DROP DATABASE ", "CREATE DATABASE ")): sys.exit(91)
@@ -158,19 +164,25 @@ class RestorePreflight(unittest.TestCase):
         dump = ("COPY public.users (id, role) FROM stdin;\n\\.\n"
                 "COPY public.database_lineage (token, parent) FROM stdin;\n"
                 f"{TOKEN}\t\\N\n\\.\n").encode()
+        cls.manifest = cls.write_artifacts(cls.path, dump, b"")
+
+    @classmethod
+    def write_artifacts(cls, root, dump, erasure):
         fields = ["schema=backup-artifact-v1", "covered_through=2026-09-01 00:00:00+00",
                   f"lineage_token={TOKEN}"]
-        for kind, data in (("dump", dump), ("erasure", b"")):
-            artifact = cls.path / f"{kind}.gz.enc"
+        for kind, data in (("dump", dump), ("erasure", erasure)):
+            artifact = root / f"{kind}.gz.enc"
             subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000",
                             "-salt", "-pass", "env:BACKUP_ENCRYPTION_KEY", "-out", str(artifact)],
                            input=gzip.compress(data), env=cls.env, check=True)
             fields += [f"{kind}={artifact.name}",
                        f"{kind}_sha256={hashlib.sha256(artifact.read_bytes()).hexdigest()}"]
-        cls.manifest = cls.path / "backup.manifest"
-        cls.manifest.write_text("\n".join(fields) + "\n")
+        manifest = root / "backup.manifest"
+        manifest.write_text("\n".join(fields) + "\n")
+        return manifest
 
-    def run_restore(self, scenario, target="nwq-0123456789-postgres", failure=""):
+    def run_restore(self, scenario, target="nwq-0123456789-postgres", failure="",
+                    *, manifest=None, decisions=None):
         case = self.path / (f"{scenario}-{failure}" if failure else scenario)
         case.mkdir()
         env_file = case / "preserved environment.env"
@@ -180,14 +192,80 @@ class RestorePreflight(unittest.TestCase):
         env_file.write_text(original)
         env_file.chmod(0o600)
         log = case / "docker.jsonl"
-        result = subprocess.run(["bash", str(SCRIPT), "--manifest", str(self.manifest),
-                                 "--env-file", str(env_file)],
+        command = ["bash", str(SCRIPT), "--manifest", str(manifest or self.manifest),
+                   "--env-file", str(env_file)]
+        if decisions is not None:
+            decision_file = case / "decisions"
+            decision_file.write_text("operator=fixture\n" + decisions)
+            command += ["--decisions", str(decision_file)]
+        result = subprocess.run(command,
                                 env=dict(self.env, POSTGRES_CONTAINER=target,
                                          RESTORE_TEST_SCENARIO=scenario, RESTORE_TEST_LOG=str(log),
-                                         RESTORE_TEST_FAILURE=failure),
+                                         RESTORE_TEST_FAILURE=failure,
+                                 RESTORE_TEST_DISASTER=str(manifest is not None)),
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         calls, stages = zip(*(json.loads(line) for line in log.read_text().splitlines()))
         return result, calls, tuple(stage for stage in stages if stage), env_file, original
+
+    def test_disaster_decisions_apply_only_to_uncovered_accounts(self):
+        covered, keep, drop, unknown = (
+            f"00000000-0000-4000-8000-{i:012d}" for i in range(1, 5)
+        )
+        artifact = self.path / "subjects"
+        artifact.mkdir()
+        dump = ("COPY public.users (id, role) FROM stdin;\n"
+                f"{covered}\tadmin\n{keep}\tuser\n{drop}\tuser\n\\.\n"
+                "COPY public.database_lineage (token, parent) FROM stdin;\n"
+                f"{TOKEN}\t\\N\n\\.\n").encode()
+        # A novel and an uncovered account deliberately share a UUID.
+        stamp = "2026-09-01 00:00:00+00"
+        fact_rows = [f"novel\t{keep}\t{drop}\t{stamp}\tt",
+                     f"user\t{covered}\t{covered}\t{stamp}\tf"]
+        manifest = self.write_artifacts(artifact, dump, ("\n".join(fact_rows) + "\n").encode())
+        mixed = f"retain {keep}\nerase {drop}\n"
+        for name, decisions, error, erased in (
+            ("absent", None, "supply --decisions", ()),
+            ("missing", f"retain {keep}\nadmin={keep}\n", "undecided", ()),
+            ("duplicate", mixed + f"erase {drop}\n", "same account twice", ()),
+            ("unknown", mixed + f"erase {unknown}\n", "not in the artifact", ()),
+            ("covered", mixed + f"retain {covered}\n", "covered by a collected erasure", ()),
+            ("no-admin", mixed, "leave no administrator", ()),
+            ("erased-admin", mixed + f"admin={drop}\n", "not a retained account", ()),
+            ("promote", mixed + f"admin={keep}\n", None, (drop,)),
+            ("erase-all", f"erase {keep}\nerase {drop}\n", None, (keep, drop)),
+        ):
+            with self.subTest(name=name):
+                result, calls, stages, env_file, original = self.run_restore(
+                    name, manifest=manifest, decisions=decisions,
+                )
+                sql_file = env_file.with_name("docker.sql")
+                if error:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    self.assertFalse(any("DROP DATABASE" in arg for call in calls for arg in call))
+                    self.assertFalse(sql_file.exists())
+                    self.assertEqual(stages, ())
+                    self.assertEqual(env_file.read_text(), original)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(stages, ("schema", "journal", "replay", "lineage"))
+                sql = sql_file.read_text()
+                staged = sql.split("FROM stdin;\n", 1)[1].split("\\.\n", 1)[0].splitlines()
+                self.assertEqual(staged, fact_rows)
+                self.assertEqual(
+                    [line for line in sql.splitlines()
+                     if line.startswith("INSERT INTO public.erasure_records") and " VALUES " in line],
+                    ["INSERT INTO public.erasure_records (subject_type, subject_id, user_id)"
+                     f" VALUES ('user', '{user}', '{user}')"
+                     " ON CONFLICT (subject_type, subject_id) DO NOTHING;" for user in erased],
+                )
+                for account, decision in (
+                    (covered, "replayed"), (keep, "erase" if keep in erased else "retain"),
+                    (drop, "erase"),
+                ):
+                    self.assertIn(f"VALUES ('{account}', '{decision}',", sql)
+                promotion = f"UPDATE public.users SET role = 'admin' WHERE id = '{keep}';"
+                self.assertEqual(promotion in sql, name == "promote")
 
     def test_failed_or_unsafe_discovery_never_reaches_database(self):
         scenarios = ("config_error", "compose_error", "missing_postgres", "ambiguous_postgres",

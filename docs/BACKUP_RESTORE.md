@@ -36,7 +36,7 @@ are declared rather than hidden: a crash during a routine restore
 can escalate the retry to disaster gating with no RTO target, and a
 token-less legacy artifact's restore cannot collect the reachable
 database's export, leaving post-artifact deletions to the disaster
-gate's compensating controls (undecided-erase and owner confirmation).
+gate's account decisions and the operator's independent canonical-erasure evidence.
 
 Status: **approved policy; implementation merged ([PR #120](https://github.com/Wisdoverse/novelworld/pull/120)) and judged against the v2 policy; backup-restore drills pass in required CI ([PR #135](https://github.com/Wisdoverse/novelworld/pull/135)).** This document is the
 versioned recovery policy required by H1 in [`ROADMAP.md`](./ROADMAP.md). It
@@ -173,12 +173,11 @@ The scripted restore procedure, in order:
    and the restore proceeds. When
    it is not — a disaster restore — the script **refuses to complete by
    default**. The only sanctioned continuation is **attest-or-erase**: the
-   script lists every account in the restored data, and
-   for each account the operator, confirming with that account's owner (or
-   as the owner, for their own account), supplies one decision — retain
-   the account together with all of its shelf and private-world state, or erase
-   it. Shared canonical novels are independent subjects and are never inferred
-   deleted from an account decision. An account already covered by a collected erasure record is
+   script lists uncovered accounts. The operator confirms each decision with
+   the account owner, or acts on their own behalf for their own account.
+   Retention covers the account and its shelf and private-world state subject
+   to independent erasures. The other decision erases the account.
+   An account already covered by a collected account erasure record is
    a pre-decided fact: replay enforces it, and no decision may retain or
    designate it. The restore records an automatic attestation row for it
    with decision `replayed`, carrying the same window bounds, inventory,
@@ -186,18 +185,22 @@ The scripted restore procedure, in order:
    preserved without operator burden — the attestation rows, not the
    parent marker, are what distinguish a token-less restore from a
    genesis database. A decision naming such an account is rejected, and
-   the drill asserts the rejection alongside the row. The script then, before any service
-   starts,
-   writes erasure records for every erase-decided account and for every
-   novel not on a retained account's retained list, and replays them, so
-   **no subject is ever served ahead of its decision and nothing deleted
-   is served at all**. The restore does not complete while any account
-   outside the collected records lacks a decision. Each decision is recorded durably in the restored database —
+   the drill asserts the rejection alongside the row. Before services start,
+   the script writes erasure records for every erase-decided account and replays all
+   collected erasures, including independent canonical-novel records. Before
+   starting services, the operator must establish sufficient independent
+   evidence of canonical-novel erasures in the residual window, such as a
+   verified newer erasure export supplied with `--newer-artifact`. Keep services
+   stopped if the evidence is incomplete. The script replays the collected
+   records. The account decision file supplies no canonical erasure evidence.
+   Missing, duplicate, or unknown account decisions block restore.
+   **Erased subjects must never be served.** The restored database records each
+   decision with
    subject identity, decision, residual-window bounds (covered-through
    start and writes-stopped or declared-failure end), the artifact digest
    inventory used as erasure sources, an operator-supplied identity
    string, and a timestamp. This requires no runtime enforcement point:
-   an unretained subject does not exist in the served deployment, stale
+   erased subjects do not exist in the served deployment, stale
    access tokens fail gateway signature validation after rotation, and
    restored refresh tokens were deleted before services started. The procedure's guarantee is conditional on
    truthful decisions, as any recovery procedure is conditional on its
@@ -281,7 +284,7 @@ triggers. Canonical novels are shared, so account deletion removes that user's
 shelf and private world without deleting the canonical asset; canonical-novel
 deletion is a separate explicit operation. A record's
 identifying payload is limited to the subject type and UUIDs (for novels,
-the owning user UUID as well, so the deterministic retained-source object
+the recorded source-owner UUID as well, so the deterministic retained-source object
 key `source-files/{user_id}/{novel_id}` can be reconstructed); its
 operational bookkeeping fields — deletion time, retained-source marker,
 re-queue stamp — contain no content, no email, and no derived data.

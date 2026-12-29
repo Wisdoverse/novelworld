@@ -320,4 +320,34 @@ def badRetain : State := run dump { db := live }
 -- accepts an uncorroborated retain after that journal is lost.
 example : 2 ∈ live.records ∧ 2 ∈ badRetain.db.users ∧ badRetain.stopped = false := by decide
 
+inductive Subject where
+  | account (id : Nat)
+  | canonicalNovel (id : Nat)
+  deriving DecidableEq
+
+def novelID : Subject → Option Nat
+  | .account _ => none
+  | .canonicalNovel id => some id
+
+def replayedNovels (dump : List Nat) (facts : List Subject) : List Nat :=
+  dump.filter fun id => !(facts.filterMap novelID).contains id
+
+theorem account_decisions_preserve_novel_projection
+    (novels erasures : List Nat) (facts : List Subject) :
+    replayedNovels novels (facts ++ erasures.map Subject.account) =
+      replayedNovels novels facts := by
+  have accounts : (erasures.map Subject.account).filterMap novelID = [] := by
+    induction erasures with
+    | nil => rfl
+    | cons id rest ih => simp [novelID]
+  simp [replayedNovels, accounts]
+
+example : replayedNovels [1, 2] [.canonicalNovel 2, .account 1] = [1] := by decide
+
+-- A novel omitted from an account's old retain list can still survive.
+example :
+    let novels := [1]
+    let retained : List Nat := []
+    novels.filter retained.contains ≠ replayedNovels novels [.account 1] := by decide
+
 end ErasureRestore
