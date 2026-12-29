@@ -331,6 +331,10 @@ Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
 to check the SSE decoder and provider parsers at every byte split. This
 synthetic test checks cumulative token accounting and failure handling offline.
 
+Run `cargo test --locked -p llm-client embedding_honors_retry_after_and_records_exact_attempts`
+and `cargo test --locked -p llm-client provider_metrics_count_logical_requests_attempts_usage_and_stream_terminals`
+to check metric counts for selected labels using loopback fixtures.
+
 Run `cargo test --locked -p narrative-service open_world_view_recovers_a_context_valid_active_turn_only`
 to check recovery visibility before and after source admission. The fixture varies the claimed
 turn number, source chapter, and action. The test checks the exact recovery fields and omission
