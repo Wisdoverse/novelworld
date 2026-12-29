@@ -94,6 +94,17 @@ decoded text. It assumes decoded and structurally validated world data,
 well-formed identifiers, correctly scoped repository reads, and the world
 fingerprint as an opaque identity.
 
+The [world action form](../../frontend/src/features/world-action/ui/WorldActionForm.tsx)
+at `78e55dca3e674431849724c21dbc1979c17e6846` applies a separate display
+gate to investigation events. `investigation_event_citations` assumes a
+decoded view with chapter numbers, a matching admitted event ID, and the
+scheduled or delayed status predicate. It proves that a displayed event
+needs both citation lists to be nonempty and every chapter on both sides
+within the effective high water. The `[2, 3]` witness rejects a future
+citation even after a valid prefix. The model omits backend and ingestion
+validation. Run `pnpm test src/features/world-action/ui/WorldActionForm.test.tsx`
+from `frontend` for the rendered option regression.
+
 The Agent
 [`chat_stream_with_expected` and `chat_with_expected`](../../services/agent-service/src/application/handlers/mod.rs)
 compare the final world revision to the claimed revision. A different

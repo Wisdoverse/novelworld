@@ -205,4 +205,21 @@ example : finishChat { staleStream with path := .request, finalRevision := .unav
     .unavailableRevision := by decide
 example : finishChat { staleStream with finalRevision := .read 7 } = .committed := by decide
 
+-- Identity matching and scheduled/delayed status are checked before the citation gate.
+def investigationEvent (matched eligible : Bool) (ceiling : Nat)
+    (current admitted : List Nat) : Bool :=
+  matched && eligible && !current.isEmpty && current.all (· ≤ ceiling)
+    && !admitted.isEmpty && admitted.all (· ≤ ceiling)
+
+theorem investigation_event_citations (matched eligible : Bool) (ceiling : Nat)
+    (current admitted : List Nat)
+    (shown : investigationEvent matched eligible ceiling current admitted = true) :
+    current ≠ [] ∧ (∀ chapter ∈ current, chapter ≤ ceiling) ∧
+    admitted ≠ [] ∧ (∀ chapter ∈ admitted, chapter ≤ ceiling) := by
+  cases current <;> cases admitted <;>
+    simp_all [investigationEvent, List.all_eq_true, and_assoc]
+
+example : investigationEvent true true 2 [2] [2, 3] = false := by decide
+example : investigationEvent true true 2 [2] [2] = true := by decide
+
 end ReaderAuthority
