@@ -124,6 +124,12 @@ are shared across requests and send no trace ID.
 This is local, rotating log inspection; a central collector, archive
 retention, and paging integration are not yet qualified for the supported profile.
 
+Both `/ready` and `/health` return HTTP 200 with `healthy` when all four
+downstream `/ready` probes succeeded and HTTP 503 with `degraded` otherwise.
+The Gateway reuses either result for one second from completion of the probe
+group. Individual probes can finish earlier, and a dependency can change
+before the cached result expires. `/live` reports Gateway liveness independently.
+
 ## D20 rules blocked by reading progress
 
 `422 game_rules_unavailable_at_progress` means a v1 template cites chapters
@@ -481,6 +487,29 @@ publication, and end-to-end latency require separate evidence.
 
 ## First world turn timing
 
+A separate local route screen used the two-chapter capacity fixture on
+PostgreSQL with eight concurrent lanes and 12 alternating pairs, each with a
+fresh environment per arm. At 20 pool connections, the candidate reduced
+ordinary progress GET checkouts from six to four and preserved all six SQL
+statements and their separate autocommit snapshots. Pooled p95 fell from
+7.892827 to 7.133679 ms (9.6182%), below the 10% gate. The median paired p95
+ratio was 1.0816×, with seven wins in 12 pairs and both order medians above
+one. At two connections, ordinary GET p95 fell 20.4493%. No control triggered
+a repeat. The screen rejected the candidate before a whole-turn trial.
+[Local measurement #1028](https://github.com/Wisdoverse/novelworld/issues/1028).
+
+[Local measurement #1062](https://github.com/Wisdoverse/novelworld/issues/1062)
+compared the observing proxy with direct Novel calls in eight alternating pairs
+of the synthetic first-turn fixture. Pooled provider-excluded p95 was
+163.759 ms through the proxy and 102.300 ms direct, with direct lower in all
+eight pairs (1,600 measured turns per path). The preregistered trace, durable
+completion, replay, conflict, and late-rewind controls passed. An offline
+verifier correction separated foreground returns from later observations and
+recognized the rewind PUT. The first pair retained its interruption and all
+original samples. The difference measures the observation path under shared
+local load. It cannot isolate a network hop or establish a product speedup,
+live-provider performance, or qualification.
+
 The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
 used release services from `9ef74fb` and an observing proxy between Narrative
 and Novel. Each batch opened eight fresh timelines. The run excluded one
@@ -506,6 +535,22 @@ All 208 turns, including warm-up, committed once and advanced one step.
 Eight replay and conflicting-key checks passed with zero additional dispatch.
 A rewind during held generation prevented commit.
 [Measurement issue](https://github.com/Wisdoverse/novelworld/issues/758).
+
+A separate local release comparison on migrated PostgreSQL used 12 pairs
+with fresh fixtures per arm. At 262,144 bytes, the saved-progress route
+scored 360 requests per arm. Pooled p95 fell from 8.393798 to 6.239384 ms
+(25.67%), below the 30% threshold. At 4,194,304 bytes, saved-progress p95 fell
+from 38.735667 to 5.646622 ms. The runtime change was rejected.
+[Local measurement #1020](https://github.com/Wisdoverse/novelworld/issues/1020).
+
+The local whole-turn run used four pairs with 200 scored requests per arm
+per pair. Candidate batch 11, slot 7 in the first pair made eight progress
+reads, invalidating the comparison. Each of three separate proxy runs on
+the unmodified baseline used one unheld control and one held schedule.
+The control made seven progress reads at return and after drain. The held
+schedule overlapped foreground work with projection recovery and made eight
+reads at return and nine after drain. Each schedule made one generation call
+and committed one turn.
 
 ## Single-node-v1 SLO and capacity contract
 
@@ -598,6 +643,30 @@ that floor. Even removing all other latency would reduce this p95 by at most
 9.17% with the hold in place. The study retains the current grounding path
 and supplies no before/after prompt comparison. The result applies to this
 fixed-delay fixture and does not establish a live-provider latency bound.
+
+A separate PostgreSQL 18.6 trial used the synthetic 400-chapter book and
+4,001 chunks. The primary query at chapter 400 had 36 scored requests per
+version per cluster. Server execution p95 fell from 5.682216 to 2.922994 s on
+one cluster and from 5.577805 to 2.889291 s on the other. The candidate won all
+24 paired primary blocks. The first cluster's miss p95 rose from 2.127588
+to 2.135949 s. All eight chapter-400 requests
+(four per version) timed out at the two-second Novel client deadline. All
+eight chapter-3 requests grounded successfully, with identical prompts in
+all four pairs. The server timings cover SQL execution only.
+[Ranking SQL measurement #1045](https://github.com/Wisdoverse/novelworld/issues/1045).
+
+A later PostgreSQL 18.6 trial tested skipping trigram scoring when the
+lexical score was at least one. For the single-word query at chapter 400,
+server execution p95 fell from 2,049.926 to 61.570 ms in one cluster and from
+1,942.954 to 58.173 ms in the other. The chapter 3 control p95 rose from 24.214 to
+29.361 ms in the first cluster and fell from 29.086 to 24.561 ms in the
+second. The first increase exceeded both control limits of 10% and 1 ms,
+so the existing query and two-second Novel client deadline stay. In the
+separate Agent client trial, 12 of 16 pairs grounded on both sides with
+identical prompts. All four full-question pairs at chapter 400 fell back
+on both sides. The fixed-delay first-content target of 0.826 s remains below
+the 1.000 s provider hold.
+[Single-word ranking trial #1051](https://github.com/Wisdoverse/novelworld/issues/1051).
 
 ### Decision rule
 
@@ -701,6 +770,17 @@ python3 tools/capacity/run.py \
 The runner uses only the Python standard library. `python3
 tools/capacity/run.py --self-test` verifies policy validation and nearest-rank
 calculation without starting services.
+
+### Required CI verdict measurement
+
+See the [#1081 retrospective](https://github.com/Wisdoverse/novelworld/issues/1081).
+It records 20 matching green first attempts after #987 merged and through #1078.
+It retains two matching failed first attempts separately.
+Workflow creation to the last required context had a median of 937 seconds against the
+702.75-second target. The smoke check was the last prerequisite in all 20 runs.
+A hypothetical complete overlap of the three preflights yields a median of 848.5 seconds,
+with other job completions and final gate lag fixed.
+The study left CI unchanged and measured no candidate workflow.
 
 ### Image-present Compose startup measurement
 

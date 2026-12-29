@@ -23,6 +23,7 @@ use agent_service::{
         },
     },
 };
+use common::fixture_write;
 use common::{connect_test_pool, db_url};
 use narrative_service::domain::{
     entities::{
@@ -501,15 +502,13 @@ async fn shared_novel_has_private_shelves_progress_and_worlds() {
     );
     let repo = NovelPgRepository::new(pool.clone());
     repo.create_import(&novel, &[chapter]).await.unwrap();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE novels SET status = 'ready'::novel_status, total_chapters = 1, \
          parse_error = 'synthetic private failure detail', \
          original_file_key = 'synthetic/private/source' WHERE id = $1",
-    )
-    .bind(novel.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel.id
+    );
 
     assert!(repo
         .find_for_user(uploader, novel.id)
@@ -526,11 +525,11 @@ async fn shared_novel_has_private_shelves_progress_and_worlds() {
     assert!(catalog_novel.parse_error.is_none());
     assert!(catalog_novel.file_key.is_none());
     assert_eq!(catalog_novel.deviation_mode, DeviationMode::Canon);
-    sqlx::query("UPDATE novels SET parse_error = NULL, original_file_key = NULL WHERE id = $1")
-        .bind(novel.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE novels SET parse_error = NULL, original_file_key = NULL WHERE id = $1",
+        novel.id
+    );
     assert!(repo
         .attach_to_user(reader, novel.id, DeviationMode::Remix)
         .await
@@ -548,22 +547,22 @@ async fn shared_novel_has_private_shelves_progress_and_worlds() {
 
     let reader_novel = repo.find_for_user(reader, novel.id).await.unwrap().unwrap();
     assert_eq!(reader_novel.deviation_mode, DeviationMode::Remix);
-    sqlx::query("UPDATE novels SET status = 'error'::novel_status WHERE id = $1")
-        .bind(novel.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE novels SET status = 'error'::novel_status WHERE id = $1",
+        novel.id
+    );
     assert!(!repo
         .find_catalog()
         .await
         .unwrap()
         .iter()
         .any(|candidate| candidate.id == novel.id));
-    sqlx::query("UPDATE novels SET status = 'ready'::novel_status WHERE id = $1")
-        .bind(novel.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE novels SET status = 'ready'::novel_status WHERE id = $1",
+        novel.id
+    );
     let modes: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT user_id, deviation_mode::text FROM reading_progress \
          WHERE novel_id = $1 ORDER BY user_id",
@@ -574,12 +573,12 @@ async fn shared_novel_has_private_shelves_progress_and_worlds() {
     .unwrap();
     assert!(modes.contains(&(uploader, "creative".into())));
     assert!(modes.contains(&(reader, "remix".into())));
-    sqlx::query("DELETE FROM reading_progress WHERE user_id = $1 AND novel_id = $2")
-        .bind(reader)
-        .bind(novel.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "DELETE FROM reading_progress WHERE user_id = $1 AND novel_id = $2",
+        reader,
+        novel.id
+    );
     assert!(repo
         .attach_to_user(reader, novel.id, DeviationMode::Remix)
         .await
@@ -594,17 +593,15 @@ async fn shared_novel_has_private_shelves_progress_and_worlds() {
     );
 
     for (user_id, marker) in [(uploader, "uploader-world"), (reader, "reader-world")] {
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "INSERT INTO world_states (id, user_id, novel_id, state) \
              VALUES ($1, $2, $3, jsonb_build_object('marker', $4::text))",
-        )
-        .bind(Uuid::new_v4())
-        .bind(user_id)
-        .bind(novel.id)
-        .bind(marker)
-        .execute(&pool)
-        .await
-        .unwrap();
+            Uuid::new_v4(),
+            user_id,
+            novel.id,
+            marker
+        );
     }
     let worlds: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT user_id, state->>'marker' FROM world_states WHERE novel_id = $1 ORDER BY user_id",
@@ -646,11 +643,7 @@ async fn shared_novel_has_private_shelves_progress_and_worlds() {
         DeviationMode::Canon
     );
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(uploader)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", uploader);
     assert!(repo.find_by_id(novel.id).await.unwrap().is_some());
     assert!(repo
         .find_for_user(reader, novel.id)
@@ -666,16 +659,8 @@ async fn shared_novel_has_private_shelves_progress_and_worlds() {
         1
     );
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(reader)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM novels WHERE id = $1")
-        .bind(novel.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", reader);
+    fixture_write!(&pool, "DELETE FROM novels WHERE id = $1", novel.id);
 }
 
 #[tokio::test]
@@ -694,16 +679,14 @@ async fn startup_recovery_claims_a_pending_import() {
         .await
         .unwrap();
     // Other recovery fixtures are 500 years old; this job must actually be oldest.
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE novel_import_jobs \
          SET created_at = NOW() - INTERVAL '1000 years', \
              updated_at = NOW() - INTERVAL '1000 years' \
          WHERE novel_id = $1",
-    )
-    .bind(novel.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel.id
+    );
 
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let recovery = blocking_import_handler(&pool, None).spawn_import_recovery(stopped);
@@ -774,11 +757,7 @@ async fn import_acceptance_queues_while_parser_is_busy_without_consuming_a_claim
     let job: (String, i64, bool) = sqlx::query_as("SELECT status, attempt, lease_expires_at IS NOT NULL FROM novel_import_jobs WHERE novel_id = $1")
         .bind(ids[0]).fetch_one(&pool).await.unwrap();
     assert_eq!(job, ("in_progress".into(), 1, true));
-    sqlx::query("DELETE FROM novels WHERE id = ANY($1)")
-        .bind(&ids)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM novels WHERE id = ANY($1)", &ids);
 }
 
 #[tokio::test]
@@ -1061,12 +1040,12 @@ async fn batched_chapter_writer_matches_the_per_row_reference() {
                 .map(|chapter| reference_chunks(&chapter.content).len())
                 .sum();
             assert_eq!(stored["chunks"].as_array().unwrap().len(), expected_chunks);
-            sqlx::query("DELETE FROM novels WHERE id = $1 OR id = $2")
-                .bind(novel.id)
-                .bind(reference)
-                .execute(&pool)
-                .await
-                .unwrap();
+            fixture_write!(
+                &pool,
+                "DELETE FROM novels WHERE id = $1 OR id = $2",
+                novel.id,
+                reference
+            );
         }
     }
 }
@@ -1188,25 +1167,23 @@ async fn import_writer_failure_in_the_final_chunk_batch_rolls_back() {
     ];
     repo.create_import(&previous, &chapters).await.unwrap();
     // Seed a populated source stage so replay must replace the existing aggregate.
-    sqlx::query("UPDATE novel_import_jobs SET stage = 'source' WHERE novel_id = $1")
-        .bind(previous.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE novel_import_jobs SET stage = 'source' WHERE novel_id = $1",
+        previous.id
+    );
     let claim = repo
         .claim_import(previous.id, user_id)
         .await
         .unwrap()
         .unwrap();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO chapter_translations \
          (chapter_id, source_sha256, profile, status, translated_content, completed_at) \
          VALUES ($1, decode(repeat('ab', 32), 'hex'), 'en', 'ready', 'Translated.', NOW())",
-    )
-    .bind(chapters[0].id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        chapters[0].id
+    );
     assert_eq!(claim.stage, ImportStage::Source);
     let before = replacement_state(&pool, previous.id).await;
     assert_eq!(before["chapters"]["chunks"].as_array().unwrap().len(), 4);
@@ -1494,15 +1471,13 @@ async fn durable_import_claim_is_recoverable_and_attempt_fenced() {
         .is_none());
     assert!(repo.renew_import(novel.id, first.attempt).await.unwrap());
 
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE novel_import_jobs \
          SET lease_expires_at = NOW() - INTERVAL '1 second' \
          WHERE novel_id = $1",
-    )
-    .bind(novel.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel.id
+    );
     assert!(repo
         .recoverable_imports(100)
         .await
@@ -1521,20 +1496,20 @@ async fn durable_import_claim_is_recoverable_and_attempt_fenced() {
         .complete_import(novel.id, second.attempt)
         .await
         .is_err());
-    sqlx::query("UPDATE novel_import_jobs SET stage = 'source' WHERE novel_id = $1")
-        .bind(novel.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE novel_import_jobs SET stage = 'source' WHERE novel_id = $1",
+        novel.id
+    );
     assert!(repo
         .record_import_enrichment(novel.id, second.attempt, 1, "world", "genre")
         .await
         .is_err());
-    sqlx::query("UPDATE novel_import_jobs SET stage = 'chapters' WHERE novel_id = $1")
-        .bind(novel.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE novel_import_jobs SET stage = 'chapters' WHERE novel_id = $1",
+        novel.id
+    );
     let chapter_repo = ChapterPgRepository::new(pool.clone());
     assert!(!chapter_repo
         .replace_import_nodes(
@@ -1591,14 +1566,8 @@ async fn durable_import_claim_is_recoverable_and_attempt_fenced() {
         .complete_import(novel.id, second.attempt)
         .await
         .is_err());
-    sqlx::query(
-        "INSERT INTO canon_story_models (novel_id, model_version, schema_version, prompt_version, content) \
-         VALUES ($1, 1, 1, 'durable-import-test-v1', '{}'::jsonb)",
-    )
-    .bind(novel.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+    fixture_write!(&pool, "INSERT INTO canon_story_models (novel_id, model_version, schema_version, prompt_version, content) \
+         VALUES ($1, 1, 1, 'durable-import-test-v1', '{}'::jsonb)", novel.id);
     assert!(!repo.complete_import(novel.id, first.attempt).await.unwrap());
     assert_eq!(acknowledged("import"), 0);
     let before_commit = acknowledged("import");
@@ -1641,11 +1610,7 @@ async fn durable_import_claim_is_recoverable_and_attempt_fenced() {
         samples,
         ["novelworld_durable_commit_acknowledgements_total{operation=\"import\"} 1"]
     );
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
     assert!(sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM novel_import_jobs WHERE novel_id = $1)",
     )
@@ -1663,28 +1628,25 @@ async fn seed_gapped_novel(
 ) -> (Uuid, Uuid) {
     let user_id = insert_test_user(pool, "gapped-import").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        pool,
         "INSERT INTO novels (id, user_id, title, world_summary, genre, total_chapters, status) \
          VALUES ($1, $2, 'Gapped legacy novel', 'world', 'genre', 2, $3::novel_status)",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .bind(novel_status)
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        novel_id,
+        user_id,
+        novel_status
+    );
+    fixture_write!(
+        pool,
         "INSERT INTO chapters (novel_id, chapter_number, content) \
          VALUES ($1, 1, 'A durable first chapter.'), ($1, 3, 'A durable third chapter.')",
-    )
-    .bind(novel_id)
-    .execute(pool)
-    .await
-    .unwrap();
+        novel_id
+    );
     if let Some((stage, status)) = job {
         // Recovery orders candidates by age, so the pending job is claimed
         // before any leftover import of a neighbouring test.
-        sqlx::query(
+        fixture_write!(
+            pool,
             "INSERT INTO novel_import_jobs \
                  (novel_id, stage, status, attempt, lease_expires_at, failure_code, created_at) \
              VALUES ($1, $2, $3, \
@@ -1692,13 +1654,10 @@ async fn seed_gapped_novel(
                      CASE WHEN $3 = 'in_progress' THEN NOW() + INTERVAL '2 minutes' END, \
                      CASE WHEN $3 = 'failed' THEN 'legacy_chapters_invalid' END, \
                      NOW() - INTERVAL '500 years')",
-        )
-        .bind(novel_id)
-        .bind(stage)
-        .bind(status)
-        .execute(pool)
-        .await
-        .unwrap();
+            novel_id,
+            stage,
+            status
+        );
     }
     (user_id, novel_id)
 }
@@ -1855,22 +1814,18 @@ impl SourceFileStorage for CleanupWinsDuringPut {
 
 async fn insert_test_user(pool: &PgPool, label: &str) -> Uuid {
     let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("{label}-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        pool,
+        "INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)",
+        user_id,
+        format!("{label}-{user_id}@test.invalid"),
+        "not-a-real-password-hash"
+    );
     user_id
 }
 
 async fn delete_fixture_user(pool: &PgPool, user_id: Uuid) {
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(pool)
-        .await
-        .unwrap();
+    fixture_write!(pool, "DELETE FROM users WHERE id = $1", user_id);
 }
 
 #[tokio::test]
@@ -1879,24 +1834,20 @@ async fn chapter_translation_cache_is_durable_single_owner_fenced_and_cascades()
     let user_id = insert_test_user(&pool, "chapter-translation-cache").await;
     let novel_id = Uuid::new_v4();
     let chapter_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, 'Translation cache contract', 1, 'ready')",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        novel_id,
+        user_id
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO chapters (id, novel_id, chapter_number, content) \
          VALUES ($1, $2, 1, 'English source')",
-    )
-    .bind(chapter_id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        chapter_id,
+        novel_id
+    );
 
     let repository = PgChapterTranslationRepository::new(pool.clone());
     let second_instance = PgChapterTranslationRepository::new(pool.clone());
@@ -1964,16 +1915,14 @@ async fn chapter_translation_cache_is_durable_single_owner_fenced_and_cascades()
         repository.begin(retry_key).await.unwrap(),
         BeginChapterTranslation::InProgress { .. }
     ));
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE chapter_translations SET retry_after_at = NOW() - INTERVAL '1 second' \
          WHERE chapter_id = $1 AND source_sha256 = $2 AND profile = $3",
-    )
-    .bind(chapter_id)
-    .bind(&retry_hash)
-    .bind("zh-cn-v1")
-    .execute(&pool)
-    .await
-    .unwrap();
+        chapter_id,
+        &retry_hash,
+        "zh-cn-v1"
+    );
     let reclaimed_attempt = match second_instance.begin(retry_key).await.unwrap() {
         BeginChapterTranslation::Acquired { attempt } => attempt,
         outcome => panic!("unexpected reclaimed outcome: {outcome:?}"),
@@ -2002,16 +1951,14 @@ async fn chapter_translation_cache_is_durable_single_owner_fenced_and_cascades()
         second_instance.begin(orphan_key).await.unwrap(),
         BeginChapterTranslation::InProgress { .. }
     ));
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE chapter_translations SET lease_expires_at = NOW() - INTERVAL '1 second' \
          WHERE chapter_id = $1 AND source_sha256 = $2 AND profile = $3",
-    )
-    .bind(chapter_id)
-    .bind(&orphan_hash)
-    .bind("zh-cn-v1")
-    .execute(&pool)
-    .await
-    .unwrap();
+        chapter_id,
+        &orphan_hash,
+        "zh-cn-v1"
+    );
     let orphan_reclaimed_attempt = match second_instance.begin(orphan_key).await.unwrap() {
         BeginChapterTranslation::Acquired { attempt } => attempt,
         outcome => panic!("unexpected orphan reclaim outcome: {outcome:?}"),
@@ -2030,11 +1977,7 @@ async fn chapter_translation_cache_is_durable_single_owner_fenced_and_cascades()
         .await
         .unwrap());
 
-    sqlx::query("DELETE FROM chapters WHERE id = $1")
-        .bind(chapter_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM chapters WHERE id = $1", chapter_id);
     assert!(repository.find_ready(key).await.unwrap().is_none());
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
@@ -2054,15 +1997,13 @@ async fn narrative_node_first_writer_is_immutable_under_concurrent_and_repeated_
     let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "private-node-first-writer").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, 'Private branch race', 1, 'ready')",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_id,
+        user_id
+    );
 
     let mut first = NarrativeNode::new(
         novel_id,
@@ -2144,11 +2085,7 @@ async fn narrative_node_first_writer_is_immutable_under_concurrent_and_repeated_
     assert_eq!(durable.choices[0].text, left.choices[0].text);
     assert_eq!(durable.created_at, left.created_at);
 
-    sqlx::query("DELETE FROM novels WHERE id = $1")
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM novels WHERE id = $1", novel_id);
     delete_fixture_user(&pool, user_id).await;
 }
 
@@ -2300,11 +2237,7 @@ async fn boundary_repair_budget_protects_durable_chapters_and_lore_chunks() {
                 Some("Import exceeded the processing budget; re-upload a shorter source")
             );
         }
-        sqlx::query("DELETE FROM novels WHERE id = $1")
-            .bind(novel_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(&pool, "DELETE FROM novels WHERE id = $1", novel_id);
     }
     delete_fixture_user(&pool, user_id).await;
 }
@@ -2497,16 +2430,14 @@ async fn replayed_chapter_replacement_is_fenced_and_replaces_legacy_rows() {
     assert_eq!(claim.stage, ImportStage::Source);
 
     // Legacy partial/gapped chapters that the replay must replace.
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO chapters (id, novel_id, chapter_number, content) \
          VALUES ($1, $2, 1, 'Legacy first chapter'), ($3, $2, 3, 'Legacy gapped chapter')",
-    )
-    .bind(Uuid::new_v4())
-    .bind(novel.id)
-    .bind(Uuid::new_v4())
-    .execute(&pool)
-    .await
-    .unwrap();
+        Uuid::new_v4(),
+        novel.id,
+        Uuid::new_v4()
+    );
 
     let replayed = vec![
         Chapter::new(novel.id, 1, None, "Replayed first chapter".repeat(4)),
@@ -2758,10 +2689,8 @@ async fn import_claims_are_capped_and_terminate_with_budget_exhausted() {
                     .record_import_enrichment(id, final_claim.attempt, 1, "world", "genre")
                     .await
                     .unwrap());
-                sqlx::query(
-                    "INSERT INTO canon_story_models (novel_id, model_version, schema_version, prompt_version, content)
-                     VALUES ($1, 1, 1, 'durable-import-test-v1', '{}'::jsonb)",
-                ).bind(id).execute(&pool).await.unwrap();
+                fixture_write!(&pool, "INSERT INTO canon_story_models (novel_id, model_version, schema_version, prompt_version, content)
+                     VALUES ($1, 1, 1, 'durable-import-test-v1', '{}'::jsonb)", id);
                 assert!(!contender
                     .complete_import(id, final_claim.attempt - 1)
                     .await
@@ -2856,20 +2785,18 @@ async fn complete_import_rejects_gapped_chapters_with_matching_count() {
     let pool = connect_test_pool(2).await;
     let (_, novel_id) =
         seed_gapped_novel(&pool, "parsing", Some(("enriched", "in_progress"))).await;
-    sqlx::query("INSERT INTO characters (novel_id, name) VALUES ($1, 'Gapped hero')")
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
+    fixture_write!(
+        &pool,
+        "INSERT INTO characters (novel_id, name) VALUES ($1, 'Gapped hero')",
+        novel_id
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO canon_story_models \
              (novel_id, model_version, schema_version, prompt_version, content) \
          VALUES ($1, 1, 1, 'gapped-import-test-v1', '{}'::jsonb)",
-    )
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_id
+    );
 
     let repo = NovelPgRepository::new(pool.clone());
     assert!(repo.complete_import(novel_id, 1).await.is_err());
@@ -2884,36 +2811,32 @@ async fn complete_import_rejects_gapped_chapters_with_matching_count() {
 
     // Contiguous again, but tabs and newlines survive a default BTRIM(): a
     // chapter that carries no readable character must still block publication.
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE chapters SET chapter_number = 2, content = $2 \
          WHERE novel_id = $1 AND chapter_number = 3",
-    )
-    .bind(novel_id)
-    .bind("\t\n \t")
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_id,
+        "\t\n \t"
+    );
     assert!(repo.complete_import(novel_id, 1).await.is_err());
 
     // Non-ASCII whitespace survives a POSIX [:space:] test under LC_CTYPE=C,
     // while Rust str::trim() strips it: publication must agree with Rust
     // regardless of the database locale.
-    sqlx::query("UPDATE chapters SET content = $2 WHERE novel_id = $1 AND chapter_number = 2")
-        .bind(novel_id)
-        .bind("\u{00a0}\u{3000}")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE chapters SET content = $2 WHERE novel_id = $1 AND chapter_number = 2",
+        novel_id,
+        "\u{00a0}\u{3000}"
+    );
     assert!(repo.complete_import(novel_id, 1).await.is_err());
 
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE chapters SET content = 'A durable second chapter.' \
          WHERE novel_id = $1 AND chapter_number = 2",
-    )
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_id
+    );
     assert_eq!(acknowledged("import"), 0);
     assert!(repo.complete_import(novel_id, 1).await.unwrap());
     let (status, stage): (String, String) = sqlx::query_as(
@@ -2978,15 +2901,13 @@ async fn import_character_snapshot_is_atomic_and_attempt_fenced() {
         .await
         .unwrap());
 
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE novel_import_jobs \
          SET lease_expires_at = NOW() - INTERVAL '1 second' \
          WHERE novel_id = $1",
-    )
-    .bind(novel.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel.id
+    );
     let second = novel_repo
         .claim_import(novel.id, user_id)
         .await
@@ -3104,16 +3025,14 @@ async fn source_file_cleanup_waits_for_shared_novel_deletion() {
         format!("source-files/{}", "x".repeat(1_024)),
     ];
     for unmanaged_key in &unmanaged_keys {
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "INSERT INTO novels (id, user_id, title, original_file_key) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(user_id)
-        .bind("Unmanaged source")
-        .bind(unmanaged_key)
-        .execute(&pool)
-        .await
-        .unwrap();
+            Uuid::new_v4(),
+            user_id,
+            "Unmanaged source",
+            unmanaged_key
+        );
     }
     assert!(!sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM source_file_deletions WHERE object_key = $1)",
@@ -3123,11 +3042,7 @@ async fn source_file_cleanup_waits_for_shared_novel_deletion() {
     .await
     .unwrap());
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
     assert!(!deletions
         .due(100)
         .await
@@ -3141,11 +3056,7 @@ async fn source_file_cleanup_waits_for_shared_novel_deletion() {
             .await
             .unwrap()
     );
-    sqlx::query("DELETE FROM novels WHERE id = $1")
-        .bind(novel.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM novels WHERE id = $1", novel.id);
     let deletion = deletions
         .due(100)
         .await
@@ -3262,14 +3173,12 @@ async fn acceptance_failure_requeues_cleanup_after_a_late_put() {
 
     // If an older cleanup worker finishes after this restored intent is
     // claimed again, its token must not consume the newer claim.
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE source_file_deletions SET next_attempt_at = '-infinity'::timestamptz \
          WHERE object_key = $1",
-    )
-    .bind(&object_key)
-    .execute(&pool)
-    .await
-    .unwrap();
+        &object_key
+    );
     let deletions = PgSourceFileDeletionRepository::new(pool.clone());
     let reclaimed = deletions.due(1).await.unwrap();
     assert_eq!(reclaimed.len(), 1);
@@ -3310,29 +3219,27 @@ async fn canon_story_models_are_versioned_and_immutable() {
     let pool = connect_test_pool(2).await;
     let user_id = insert_test_user(&pool, "canon-contract").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 1, 'ready')",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .bind("Canon contract")
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO chapters (novel_id, chapter_number, content) VALUES ($1, 1, $2)")
-        .bind(novel_id)
-        .bind("The journey begins.")
-        .execute(&pool)
-        .await
-        .unwrap();
+        novel_id,
+        user_id,
+        "Canon contract"
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO chapters (novel_id, chapter_number, content) VALUES ($1, 1, $2)",
+        novel_id,
+        "The journey begins."
+    );
     let character_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, 'Hero')")
-        .bind(character_id)
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, 'Hero')",
+        character_id,
+        novel_id
+    );
 
     let source = SourceEvidence {
         provenance: vec![SourceCitation {
@@ -3387,26 +3294,24 @@ async fn canon_story_models_are_versioned_and_immutable() {
         created_at: std::time::SystemTime::UNIX_EPOCH.into(),
     };
     let repository = PgCanonStoryModelRepository::new(pool.clone());
-    sqlx::query("UPDATE novels SET total_chapters = 2, status = 'parsing' WHERE id = $1")
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
+    fixture_write!(
+        &pool,
+        "UPDATE novels SET total_chapters = 2, status = 'parsing' WHERE id = $1",
+        novel_id
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO novel_import_jobs ( \
              novel_id, stage, status, attempt, lease_expires_at \
          ) VALUES ($1, 'enriched', 'in_progress', 2, NOW() + INTERVAL '2 minutes')",
-    )
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_id
+    );
     assert!(repository.insert_import(&model, 2).await.is_err());
-    sqlx::query("UPDATE novels SET total_chapters = 1 WHERE id = $1")
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE novels SET total_chapters = 1 WHERE id = $1",
+        novel_id
+    );
     let mut fabricated = model.clone();
     fabricated.content.events[0].evidence.provenance[0].excerpt = "Invented evidence".into();
     assert!(repository.insert_import(&fabricated, 2).await.is_err());
@@ -3565,32 +3470,28 @@ fn test_game_rule_template(novel_id: Uuid) -> GameRuleTemplate {
 async fn seed_game_rule_model(pool: &PgPool, label: &str) -> (Uuid, Uuid) {
     let user_id = insert_test_user(pool, label).await;
     let novel_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        pool,
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 1, 'ready')",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .bind(format!("{label} novel"))
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        novel_id,
+        user_id,
+        format!("{label} novel")
+    );
+    fixture_write!(
+        pool,
         "INSERT INTO canon_story_models \
          (novel_id, model_version, schema_version, prompt_version, content) \
          VALUES ($1, 1, 1, 'game-rule-contract-v1', $2)",
-    )
-    .bind(novel_id)
-    .bind(serde_json::json!({
-        "arcs":[],"events":[],"locations":[],"factions":[],"world_rules":[],
-        "character_goals":[],"relationships":[],"deaths":[],"unresolved_threads":[],
-        "ending":{"summary":"Test ending","character_states":{},"faction_states":{},
-            "location_states":{},"unresolved_thread_ids":[],
-            "evidence":{"provenance":[],"confidence":1.0}}
-    }))
-    .execute(pool)
-    .await
-    .unwrap();
+        novel_id,
+        serde_json::json!({
+            "arcs":[],"events":[],"locations":[],"factions":[],"world_rules":[],
+            "character_goals":[],"relationships":[],"deaths":[],"unresolved_threads":[],
+            "ending":{"summary":"Test ending","character_states":{},"faction_states":{},
+                "location_states":{},"unresolved_thread_ids":[],
+                "evidence":{"provenance":[],"confidence":1.0}}
+        })
+    );
     (user_id, novel_id)
 }
 
@@ -3748,8 +3649,7 @@ async fn concurrent_game_rule_versions_have_one_owner_and_never_refill_budget() 
         ) => (BASIC_GAME_RULE_PROMPT_VERSION, GAME_RULE_PROMPT_VERSION),
         other => panic!("cross-prompt ownership was not serialized: {other:?}"),
     };
-    sqlx::query("UPDATE novel_game_rule_templates SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE novel_id = $1 AND prompt_version = $2")
-        .bind(novel).bind(owner).execute(&pool).await.unwrap();
+    fixture_write!(&pool, "UPDATE novel_game_rule_templates SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE novel_id = $1 AND prompt_version = $2", novel, owner);
     assert!(!repo
         .renew_game_rule_generation(novel, 1, owner, 1)
         .await
@@ -3864,12 +3764,12 @@ async fn missing_basic_mechanics_preflight_consumes_no_claim_or_provider_call() 
                 .unwrap());
         }
         for status in ["parsing", "error"] {
-            sqlx::query("UPDATE novels SET status = $2::novel_status WHERE id = $1")
-                .bind(novel)
-                .bind(status)
-                .execute(&pool)
-                .await
-                .unwrap();
+            fixture_write!(
+                &pool,
+                "UPDATE novels SET status = $2::novel_status WHERE id = $1",
+                novel,
+                status
+            );
             assert!(matches!(handler.request_game_rule_template(user, novel, BASIC_GAME_RULE_PROMPT_VERSION).await,
                 Err(novel_service::application::handlers::GameRuleTemplateRequestError::CanonUnavailable)));
             let count: i64 = sqlx::query_scalar(
@@ -3917,15 +3817,13 @@ async fn game_rule_generation_is_single_owner_fenced_bounded_and_immutable() {
         .await
         .unwrap());
 
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE novel_game_rule_templates \
          SET lease_expires_at = NOW() - INTERVAL '1 second' \
          WHERE novel_id = $1 AND canon_model_version = 1",
-    )
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_id
+    );
     let reclaimed = match repository
         .begin_game_rule_generation(novel_id, 1, GAME_RULE_PROMPT_VERSION)
         .await
@@ -4031,15 +3929,13 @@ async fn game_rule_generation_is_single_owner_fenced_bounded_and_immutable() {
         final_claim,
         BeginGameRuleGeneration::Acquired { attempt: 3 }
     ));
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE novel_game_rule_templates \
          SET lease_expires_at = NOW() - INTERVAL '1 second' \
          WHERE novel_id = $1 AND canon_model_version = 1",
-    )
-    .bind(exhausted_novel)
-    .execute(&pool)
-    .await
-    .unwrap();
+        exhausted_novel
+    );
     assert!(matches!(
         repository
             .begin_game_rule_generation(exhausted_novel, 1, GAME_RULE_PROMPT_VERSION)
@@ -4105,26 +4001,8 @@ async fn reading_progress_creation_and_identity_transition_are_atomic() {
     let visible_character_id = Uuid::new_v4();
     let unknown_character_id = Uuid::new_v4();
     let invalid_character_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO novels (id, user_id, title, total_chapters, deviation_mode) VALUES ($1, $2, $3, 5, 'creative')",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .bind("Progress contract")
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO characters (id, novel_id, name, first_appearance_chapter) VALUES ($1, $2, 'Future', 5), ($3, $2, 'Unknown', NULL), ($4, $2, 'Invalid', 0), ($5, $2, 'Visible', 1)",
-    )
-    .bind(future_character_id)
-    .bind(novel_id)
-    .bind(unknown_character_id)
-    .bind(invalid_character_id)
-    .bind(visible_character_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+    fixture_write!(&pool, "INSERT INTO novels (id, user_id, title, total_chapters, deviation_mode) VALUES ($1, $2, $3, 5, 'creative')", novel_id, user_id, "Progress contract");
+    fixture_write!(&pool, "INSERT INTO characters (id, novel_id, name, first_appearance_chapter) VALUES ($1, $2, 'Future', 5), ($3, $2, 'Unknown', NULL), ($4, $2, 'Invalid', 0), ($5, $2, 'Visible', 1)", future_character_id, novel_id, unknown_character_id, invalid_character_id, visible_character_id);
 
     let repository = PgReadingProgressRepository::new(pool.clone());
     let (left, right) = tokio::join!(
@@ -4320,20 +4198,20 @@ async fn permanent_candidate_buckets_bound_legacy_without_starving_uuid_v5() {
     let user_id = insert_test_user(&pool, "memory-buckets").await;
     let novel_id = Uuid::new_v4();
     let character_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)")
-        .bind(novel_id)
-        .bind(user_id)
-        .bind("Memory bucket contract")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, $3)")
-        .bind(character_id)
-        .bind(novel_id)
-        .bind("Memory Witness")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)",
+        novel_id,
+        user_id,
+        "Memory bucket contract"
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, $3)",
+        character_id,
+        novel_id,
+        "Memory Witness"
+    );
 
     let repository = PgMemoryRepository::new(pool.clone());
     for index in 0..11 {
@@ -4398,25 +4276,25 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
     let conversation_character_id = Uuid::new_v4();
     let reader_a = Uuid::new_v4();
     let reader_b = Uuid::new_v4();
-    sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)")
-        .bind(novel_id)
-        .bind(user_id)
-        .bind("Identity-scoped chat history")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)",
+        novel_id,
+        user_id,
+        "Identity-scoped chat history"
+    );
     for (id, name) in [
         (conversation_character_id, "Conversation Character"),
         (reader_a, "Reader A"),
         (reader_b, "Reader B"),
     ] {
-        sqlx::query("INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, $3)")
-            .bind(id)
-            .bind(novel_id)
-            .bind(name)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(
+            &pool,
+            "INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, $3)",
+            id,
+            novel_id,
+            name
+        );
     }
 
     let chat_repo = PgChatRepository::new(pool.clone());
@@ -4575,100 +4453,74 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             [character_message, user_message],
         ));
     }
-    sqlx::query(
-        "INSERT INTO chat_messages (character_id, user_id, novel_id, role, content, chapter_context) VALUES ($1, $2, $3, 'user', $4, 1)",
-    )
-    .bind(conversation_character_id)
-    .bind(user_id)
-    .bind(novel_id)
-    .bind("LEGACY-NULL-TURN-MARKER")
-    .execute(&pool)
-    .await
-    .unwrap();
+    fixture_write!(&pool, "INSERT INTO chat_messages (character_id, user_id, novel_id, role, content, chapter_context) VALUES ($1, $2, $3, 'user', $4, 1)", conversation_character_id, user_id, novel_id, "LEGACY-NULL-TURN-MARKER");
     let legacy_turn_id = Uuid::new_v4();
     let legacy_fingerprint = vec![91_u8; 32];
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO chat_turns (\
              id, user_id, character_id, novel_id, request_fingerprint, chapter_context, \
              reader_identity, reader_identity_type, deviation_mode, status, completed_at) \
          VALUES ($1, $2, $3, $4, $5, 1, 'Self Reader', 'self', 'canon', \
                  'completed', NOW())",
-    )
-    .bind(legacy_turn_id)
-    .bind(user_id)
-    .bind(conversation_character_id)
-    .bind(novel_id)
-    .bind(&legacy_fingerprint)
-    .execute(&pool)
-    .await
-    .unwrap();
+        legacy_turn_id,
+        user_id,
+        conversation_character_id,
+        novel_id,
+        &legacy_fingerprint
+    );
     for (role, content) in [
         ("user", "LEGACY-UNPROVEN-TURN-MARKER"),
         ("character", "LEGACY-UNPROVEN-RESPONSE-MARKER"),
     ] {
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "INSERT INTO chat_messages (\
                  turn_id, character_id, user_id, novel_id, role, content, \
                  reader_identity, chapter_context) \
              VALUES ($1, $2, $3, $4, $5, $6, 'Self Reader', 1)",
-        )
-        .bind(legacy_turn_id)
-        .bind(conversation_character_id)
-        .bind(user_id)
-        .bind(novel_id)
-        .bind(role)
-        .bind(content)
-        .execute(&pool)
-        .await
-        .unwrap();
+            legacy_turn_id,
+            conversation_character_id,
+            user_id,
+            novel_id,
+            role,
+            content
+        );
     }
     let mismatched_turn_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO chat_turns (\
              id, user_id, character_id, novel_id, request_fingerprint, chapter_context, \
              persona_source_chapter_high_water, reader_identity, reader_identity_type, \
              deviation_mode, status, completed_at) \
          VALUES ($1, $2, $3, $4, $5, 2, 1, 'Self Reader', 'self', 'canon', \
                  'completed', NOW())",
-    )
-    .bind(mismatched_turn_id)
-    .bind(user_id)
-    .bind(conversation_character_id)
-    .bind(novel_id)
-    .bind(vec![92_u8; 32])
-    .execute(&pool)
-    .await
-    .unwrap();
+        mismatched_turn_id,
+        user_id,
+        conversation_character_id,
+        novel_id,
+        vec![92_u8; 32]
+    );
     for (role, content) in [
         ("user", "MISMATCHED-FUTURE-TURN-MARKER"),
         ("character", "MISMATCHED-FUTURE-RESPONSE-MARKER"),
     ] {
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "INSERT INTO chat_messages (\
                  turn_id, character_id, user_id, novel_id, role, content, \
                  reader_identity, chapter_context) \
              VALUES ($1, $2, $3, $4, $5, $6, 'Self Reader', 1)",
-        )
-        .bind(mismatched_turn_id)
-        .bind(conversation_character_id)
-        .bind(user_id)
-        .bind(novel_id)
-        .bind(role)
-        .bind(content)
-        .execute(&pool)
-        .await
-        .unwrap();
+            mismatched_turn_id,
+            conversation_character_id,
+            user_id,
+            novel_id,
+            role,
+            content
+        );
     }
-    sqlx::query(
-        "INSERT INTO chat_messages (character_id, user_id, novel_id, role, content, chapter_context) VALUES ($1, $2, $3, 'user', $4, NULL)",
-    )
-    .bind(conversation_character_id)
-    .bind(user_id)
-    .bind(novel_id)
-    .bind("LEGACY-NULL-CHAPTER-MARKER")
-    .execute(&pool)
-    .await
-    .unwrap();
+    fixture_write!(&pool, "INSERT INTO chat_messages (character_id, user_id, novel_id, role, content, chapter_context) VALUES ($1, $2, $3, 'user', $4, NULL)", conversation_character_id, user_id, novel_id, "LEGACY-NULL-CHAPTER-MARKER");
 
     let assert_messages = |actual: Vec<ChatMessage>, expected: Vec<&ChatMessage>, case: &str| {
         assert_eq!(actual.len(), expected.len(), "{case}");
@@ -4833,29 +4685,27 @@ async fn production_repositories_match_fresh_schema() {
     let novel_id = Uuid::new_v4();
     let chapter_id = Uuid::new_v4();
     let character_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)")
-        .bind(novel_id)
-        .bind(user_id)
-        .bind("Repository contract")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
+    fixture_write!(
+        &pool,
+        "INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)",
+        novel_id,
+        user_id,
+        "Repository contract"
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO chapters (id, novel_id, chapter_number, content) VALUES ($1, $2, 1, $3)",
-    )
-    .bind(chapter_id)
-    .bind(novel_id)
-    .bind("A chapter long enough for persistence testing.")
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, $3)")
-        .bind(character_id)
-        .bind(novel_id)
-        .bind("Contract Character")
-        .execute(&pool)
-        .await
-        .unwrap();
+        chapter_id,
+        novel_id,
+        "A chapter long enough for persistence testing."
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, $3)",
+        character_id,
+        novel_id,
+        "Contract Character"
+    );
 
     let memory_repo = PgMemoryRepository::new(pool.clone());
     let mut memory = Memory::new_permanent(
@@ -4914,17 +4764,7 @@ async fn production_repositories_match_fresh_schema() {
     );
     unscoped_memory.chapter_number = None;
     assert!(memory_repo.save(&unscoped_memory).await.is_err());
-    sqlx::query(
-        "INSERT INTO character_memories (id, character_id, user_id, novel_id, layer, content, importance, chapter_number) VALUES ($1, $2, $3, $4, 'permanent', $5, 10, NULL)",
-    )
-    .bind(unscoped_memory.id)
-    .bind(character_id)
-    .bind(user_id)
-    .bind(novel_id)
-    .bind("Legacy memory without provenance")
-    .execute(&pool)
-    .await
-    .unwrap();
+    fixture_write!(&pool, "INSERT INTO character_memories (id, character_id, user_id, novel_id, layer, content, importance, chapter_number) VALUES ($1, $2, $3, $4, 'permanent', $5, 10, NULL)", unscoped_memory.id, character_id, user_id, novel_id, "Legacy memory without provenance");
     // A fresh adapter instance models an agent-service restart. Permanent facts
     // remain directly retrievable without an embedding; pgvector is only the
     // optional semantic-search projection.
@@ -4999,19 +4839,17 @@ async fn production_repositories_match_fresh_schema() {
     proven_mid.content = "derived summary with proven persona sources".into();
     proven_mid.persona_source_chapter_high_water = Some(1);
     restarted_memory_repo.save(&proven_mid).await.unwrap();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO character_memories (\
              id, character_id, user_id, novel_id, layer, content, importance, chapter_number) \
          VALUES ($1, $2, $3, $4, 'mid', $5, 6, 1)",
-    )
-    .bind(unproven_mid.id)
-    .bind(character_id)
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(&unproven_mid.content)
-    .execute(&pool)
-    .await
-    .unwrap();
+        unproven_mid.id,
+        character_id,
+        user_id,
+        novel_id,
+        &unproven_mid.content
+    );
     let mid_memories = restarted_memory_repo
         .find_by_layer(character_id, user_id, novel_id, MemoryLayer::Mid, 1, 10, 0)
         .await
@@ -5026,22 +4864,20 @@ async fn production_repositories_match_fresh_schema() {
     proven_long.embedding = Some(embedding.clone());
     restarted_memory_repo.save(&proven_long).await.unwrap();
     let legacy_long_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO character_memories (\
              id, character_id, user_id, novel_id, layer, content, importance, \
              chapter_number, embedding) \
          SELECT $1, $2, $3, $4, 'long', $5, 6, 1, embedding \
          FROM character_memories WHERE id = $6",
-    )
-    .bind(legacy_long_id)
-    .bind(character_id)
-    .bind(user_id)
-    .bind(novel_id)
-    .bind("legacy semantic memory without persona provenance")
-    .bind(memory.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        legacy_long_id,
+        character_id,
+        user_id,
+        novel_id,
+        "legacy semantic memory without persona provenance",
+        memory.id
+    );
     let semantic = restarted_memory_repo
         .search_similar(character_id, user_id, novel_id, &embedding, 1, 10)
         .await
@@ -5216,17 +5052,7 @@ async fn production_repositories_match_fresh_schema() {
         world_revision: [23; 32],
         ..claim.clone()
     };
-    sqlx::query(
-        "INSERT INTO chat_turns (id, user_id, character_id, novel_id, request_fingerprint, chapter_context, persona_source_chapter_high_water, reader_identity, reader_identity_type, deviation_mode, status, failure_code) VALUES ($1, $2, $3, $4, $5, 1, 1, 'Reader', 'self', 'canon', 'failed', 'legacy_failure')",
-    )
-    .bind(legacy_failed_claim.id)
-    .bind(user_id)
-    .bind(character_id)
-    .bind(novel_id)
-    .bind(&legacy_failed_claim.request_fingerprint)
-    .execute(&pool)
-    .await
-    .unwrap();
+    fixture_write!(&pool, "INSERT INTO chat_turns (id, user_id, character_id, novel_id, request_fingerprint, chapter_context, persona_source_chapter_high_water, reader_identity, reader_identity_type, deviation_mode, status, failure_code) VALUES ($1, $2, $3, $4, $5, 1, 1, 'Reader', 'self', 'canon', 'failed', 'legacy_failure')", legacy_failed_claim.id, user_id, character_id, novel_id, &legacy_failed_claim.request_fingerprint);
     let legacy_attempt = match chat_repo.begin_turn(&legacy_failed_claim).await.unwrap() {
         BeginChatTurn::Acquired {
             claim: persisted,
@@ -5357,13 +5183,11 @@ async fn production_repositories_match_fresh_schema() {
             BeginChatTurn::Acquired { attempt: 1, .. }
         )
     ));
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE chat_turns SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1",
-    )
-    .bind(reclaim_claim.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        reclaim_claim.id
+    );
     let refreshed_reclaim_claim = ChatTurnClaim {
         world_revision: [3; 32],
         ..reclaim_claim.clone()
@@ -5453,13 +5277,11 @@ async fn production_repositories_match_fresh_schema() {
             retry_after_seconds: 1..=120
         }
     ));
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE chat_turns SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1",
-    )
-    .bind(active_claim.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        active_claim.id
+    );
     let next_attempt = match chat_repo.begin_turn(&next_claim).await.unwrap() {
         BeginChatTurn::Acquired { attempt, .. } => attempt,
         result => panic!("unexpected next turn reservation: {result:?}"),
@@ -5496,13 +5318,11 @@ async fn production_repositories_match_fresh_schema() {
         chat_repo.begin_turn(&expired_other_claim).await.unwrap(),
         BeginChatTurn::Acquired { attempt: 1, .. }
     ));
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE chat_turns SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1",
-    )
-    .bind(expired_other_claim.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        expired_other_claim.id
+    );
     let recovered_failed_attempt = match chat_repo.begin_turn(&failed_claim).await.unwrap() {
         BeginChatTurn::Acquired { attempt, .. } => attempt,
         result => panic!("failed key was not recovered: {result:?}"),
@@ -5681,15 +5501,13 @@ async fn production_repositories_match_fresh_schema() {
     );
 
     let choice_repo = PgUserChoiceRepository::new(pool.clone());
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO player_chapters (user_id, novel_id, chapter_number, content, origin) \
          VALUES ($1, $2, 1, '旧的续写章节。', 'continuation')",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        user_id,
+        novel_id
+    );
     let initial_choice_fingerprint = world_state_repo
         .get_or_create(user_id, novel_id)
         .await
@@ -5736,15 +5554,13 @@ async fn production_repositories_match_fresh_schema() {
         persisted_player_chapter,
         ("原著开篇。角色决定留下。".into(), "choice".into())
     );
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE player_chapters SET content = '遗留续写正文。', origin = 'continuation' \
          WHERE user_id = $1 AND novel_id = $2 AND chapter_number = 1",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        user_id,
+        novel_id
+    );
     let legacy_replay = choice_repo.commit_choice(&draft).await.unwrap();
     assert!(legacy_replay
         .player_chapter_content
@@ -5825,15 +5641,13 @@ async fn production_repositories_match_fresh_schema() {
         });
     }
     let before_player_chapter_conflict = raw_world_state(&pool, user_id, novel_id).await;
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO player_chapters (user_id, novel_id, chapter_number, content, origin) \
          VALUES ($1, $2, 2, '另一条已提交分支。', 'choice')",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        user_id,
+        novel_id
+    );
     let player_chapter_conflict = choice_repo
         .commit_choice(&more_drafts[0])
         .await
@@ -5873,15 +5687,13 @@ async fn production_repositories_match_fresh_schema() {
         .unwrap(),
         ("另一条已提交分支。".into(), "choice".into())
     );
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "DELETE FROM player_chapters \
          WHERE user_id = $1 AND novel_id = $2 AND chapter_number = 2",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        user_id,
+        novel_id
+    );
     let second = choice_repo.commit_choice(&more_drafts[0]).await.unwrap();
     let stale_third = choice_repo
         .commit_choice(&more_drafts[1])
@@ -5967,14 +5779,7 @@ async fn production_repositories_match_fresh_schema() {
     let after_rejected_choice = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(after_rejected_choice, valid_state);
 
-    sqlx::query(
-        "UPDATE world_states SET state = jsonb_set(state, '{player_entity,unknown}', 'true'::jsonb) WHERE user_id = $1 AND novel_id = $2",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+    fixture_write!(&pool, "UPDATE world_states SET state = jsonb_set(state, '{player_entity,unknown}', 'true'::jsonb) WHERE user_id = $1 AND novel_id = $2", user_id, novel_id);
     let malformed_player_state = raw_world_state(&pool, user_id, novel_id).await;
     more_drafts[2].expected_world_state_fingerprint = WorldState {
         user_id,
@@ -6002,22 +5807,15 @@ async fn production_repositories_match_fresh_schema() {
         .unwrap(),
         0
     );
-    sqlx::query("UPDATE world_states SET state = $3 WHERE user_id = $1 AND novel_id = $2")
-        .bind(user_id)
-        .bind(novel_id)
-        .bind(&valid_state)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE world_states SET state = $3 WHERE user_id = $1 AND novel_id = $2",
+        user_id,
+        novel_id,
+        &valid_state
+    );
 
-    sqlx::query(
-        "UPDATE world_states SET state = '{\"choices\":{}}'::jsonb WHERE user_id = $1 AND novel_id = $2",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+    fixture_write!(&pool, "UPDATE world_states SET state = '{\"choices\":{}}'::jsonb WHERE user_id = $1 AND novel_id = $2", user_id, novel_id);
     let malformed_choices_state = raw_world_state(&pool, user_id, novel_id).await;
     more_drafts[2].expected_world_state_fingerprint = WorldState {
         user_id,
@@ -6046,13 +5844,13 @@ async fn production_repositories_match_fresh_schema() {
         .unwrap(),
         0
     );
-    sqlx::query("UPDATE world_states SET state = $3 WHERE user_id = $1 AND novel_id = $2")
-        .bind(user_id)
-        .bind(novel_id)
-        .bind(valid_state)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE world_states SET state = $3 WHERE user_id = $1 AND novel_id = $2",
+        user_id,
+        novel_id,
+        valid_state
+    );
     more_drafts[2].expected_world_state_fingerprint = world_state_repo
         .get_or_create(user_id, novel_id)
         .await
@@ -6276,21 +6074,21 @@ async fn production_repositories_match_fresh_schema() {
         .await
         .unwrap()
         .is_none());
-    sqlx::query("UPDATE world_turns SET action = '{\"kind\":\"travel\"}'::jsonb WHERE id = $1")
-        .bind(claim.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE world_turns SET action = '{\"kind\":\"travel\"}'::jsonb WHERE id = $1",
+        claim.id
+    );
     assert!(world_turn_repo
         .recoverable_turn(user_id, novel_id)
         .await
         .is_err());
-    sqlx::query("UPDATE world_turns SET action = $2 WHERE id = $1")
-        .bind(claim.id)
-        .bind(serde_json::to_value(&action).unwrap())
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE world_turns SET action = $2 WHERE id = $1",
+        claim.id,
+        serde_json::to_value(&action).unwrap()
+    );
     let competing = WorldTurnClaim {
         id: Uuid::new_v4(),
         request_fingerprint: vec![8; 32],
@@ -6536,16 +6334,14 @@ async fn player_checkpoint_race_elects_exactly_one_timeline() {
     let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "player-race").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 2, 'ready')",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .bind("Player checkpoint race")
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_id,
+        user_id,
+        "Player checkpoint race"
+    );
     let repo = PgWorldStateRepository::new(pool.clone());
     repo.get_or_create(user_id, novel_id).await.unwrap();
     let at_chapter_one = PlayerEntity::new(
@@ -6602,16 +6398,14 @@ async fn open_world_and_choice_race_linearizes_without_partial_commit() {
     let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "choice-world-race").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 1, 'ready')",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .bind("Choice and world race")
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_id,
+        user_id,
+        "Choice and world race"
+    );
 
     let world_repo = PgWorldStateRepository::new(pool.clone());
     world_repo.get_or_create(user_id, novel_id).await.unwrap();
@@ -6756,16 +6550,14 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
     let pool = connect_test_pool(4).await;
     let user_id = insert_test_user(&pool, "legacy-orphan-choice").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 7, 'ready')",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .bind("Legacy orphan choice")
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_id,
+        user_id,
+        "Legacy orphan choice"
+    );
 
     let world_repo = PgWorldStateRepository::new(pool.clone());
     let node_repo = PgNarrativeNodeRepository::new(pool.clone());
@@ -6799,15 +6591,13 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
 
     // Supported legacy shape: the durable choice survived, but its JSONB
     // projection did not. No authority boundary may seal or mutate this state.
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE world_states SET state = jsonb_set(state, '{choices}', '[]'::jsonb) \
          WHERE user_id = $1 AND novel_id = $2",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        user_id,
+        novel_id
+    );
     let corrupted_before = raw_world_state(&pool, user_id, novel_id).await;
 
     let player = PlayerEntity::new(
@@ -6914,16 +6704,14 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
         serde_json::json!(["not-an-object"]),
         serde_json::json!([keyed_choice.clone(), keyed_choice.clone()]),
     ] {
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "UPDATE world_states SET state = jsonb_set(state, '{choices}', $3) \
              WHERE user_id = $1 AND novel_id = $2",
-        )
-        .bind(user_id)
-        .bind(novel_id)
-        .bind(malformed_choices)
-        .execute(&pool)
-        .await
-        .unwrap();
+            user_id,
+            novel_id,
+            malformed_choices
+        );
         let state_before = raw_world_state(&pool, user_id, novel_id).await;
 
         assert!(matches!(
@@ -6996,21 +6784,19 @@ async fn world_turn_complete_rechecks_durable_choice_projection() {
         .await
         .unwrap();
     let choice_transition = transition(7, "这条旧选择没有 JSONB 投影。");
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO user_choices (\
              user_id, novel_id, node_id, chapter_number, choice_index, \
              choice_text, consequence, transition\
          ) VALUES ($1, $2, $3, 7, 0, $4, $5, $6)",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(node.id)
-    .bind("Late branch")
-    .bind(&choice_transition.rendered_narrative)
-    .bind(serde_json::to_value(&choice_transition).unwrap())
-    .execute(&pool)
-    .await
-    .unwrap();
+        user_id,
+        novel_id,
+        node.id,
+        "Late branch",
+        &choice_transition.rendered_narrative,
+        serde_json::to_value(&choice_transition).unwrap()
+    );
 
     let error = turn_repo
         .complete_turn(&claim, attempt, &world_turn_transition(), &context)
@@ -7051,30 +6837,26 @@ async fn world_turn_complete_rechecks_durable_choice_projection() {
 async fn seed_ready_novel(pool: &PgPool, email_prefix: &str, title: &str) -> (Uuid, Uuid) {
     let user_id = insert_test_user(pool, email_prefix).await;
     let novel_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        pool,
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 1, 'ready')",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .bind(title)
-    .execute(pool)
-    .await
-    .unwrap();
+        novel_id,
+        user_id,
+        title
+    );
     (user_id, novel_id)
 }
 
 async fn seed_character(pool: &PgPool, novel_id: Uuid) -> Uuid {
     let character_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        pool,
         "INSERT INTO characters (id, novel_id, name, first_appearance_chapter) \
          VALUES ($1, $2, 'Revision Witness', 1)",
-    )
-    .bind(character_id)
-    .bind(novel_id)
-    .execute(pool)
-    .await
-    .unwrap();
+        character_id,
+        novel_id
+    );
     character_id
 }
 
@@ -7115,21 +6897,19 @@ async fn postgres_memory_layer_pages_partition_the_visible_order() {
         (reader, book, target, "mid", None, None),
         (reader, book, target, "mid", Some(1), None),
     ] {
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "INSERT INTO character_memories
                  (user_id, novel_id, character_id, layer, chapter_number,
                   persona_source_chapter_high_water, importance, content)
              VALUES ($1, $2, $3, $4::memory_layer, $5, $6, 10, 'Hidden memory')",
-        )
-        .bind(reader)
-        .bind(book)
-        .bind(target)
-        .bind(layer)
-        .bind(chapter)
-        .bind(source)
-        .execute(&pool)
-        .await
-        .unwrap();
+            reader,
+            book,
+            target,
+            layer,
+            chapter,
+            source
+        );
     }
 
     let expected: Vec<_> = [22, 0]
@@ -7183,12 +6963,12 @@ async fn postgres_memory_layer_pages_partition_the_visible_order() {
             .collect::<Vec<_>>()
     );
 
-    sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
-        .bind(reader)
-        .bind(other_reader)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "DELETE FROM users WHERE id IN ($1, $2)",
+        reader,
+        other_reader
+    );
 }
 
 #[tokio::test]
@@ -7333,7 +7113,8 @@ async fn postgres_chat_and_memory_provenance_is_noninterfering() {
         ("failed", Some(1), "failed-turn"),
     ] {
         let turn = Uuid::new_v4();
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "INSERT INTO chat_turns
                  (id, user_id, novel_id, character_id, request_fingerprint, chapter_context,
                   persona_source_chapter_high_water, reader_identity_type, deviation_mode,
@@ -7341,30 +7122,25 @@ async fn postgres_chat_and_memory_provenance_is_noninterfering() {
              VALUES ($1, $2, $3, $4, sha256(convert_to($5, 'UTF8')), 1, $6, 'self', 'canon', $7,
                      CASE WHEN $7 = 'completed' THEN NOW() END,
                      CASE WHEN $7 = 'failed' THEN 'synthetic_failure' END)",
-        )
-        .bind(turn)
-        .bind(reader)
-        .bind(book)
-        .bind(target)
-        .bind(marker)
-        .bind(source)
-        .bind(status)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
+            turn,
+            reader,
+            book,
+            target,
+            marker,
+            source,
+            status
+        );
+        fixture_write!(
+            &pool,
             "INSERT INTO chat_messages
                  (turn_id, user_id, novel_id, character_id, role, content, chapter_context)
              VALUES ($1, $2, $3, $4, 'user', $5, 1)",
-        )
-        .bind(turn)
-        .bind(reader)
-        .bind(book)
-        .bind(target)
-        .bind(marker)
-        .execute(&pool)
-        .await
-        .unwrap();
+            turn,
+            reader,
+            book,
+            target,
+            marker
+        );
     }
     check_chat().await;
 
@@ -7458,6 +7234,51 @@ async fn postgres_chat_and_memory_provenance_is_noninterfering() {
     .unwrap();
     assert_eq!(inserted.rows_affected(), 1);
     check_memory().await;
+
+    for (layer, marker, importance, source, angle) in [
+        (MemoryLayer::Mid, "mid-nearest", 8, Some(1), 0.0),
+        (MemoryLayer::Short, "short-near", 8, None, 0.25),
+        (MemoryLayer::Permanent, "legacy-permanent", 7, None, 0.5),
+        (MemoryLayer::Permanent, "visible-permanent", 8, None, 1.5),
+    ] {
+        let mut row = Memory::new_permanent(target, reader, book, marker.into(), importance, 1);
+        row.layer = layer;
+        row.persona_source_chapter_high_water = source;
+        let mut embedding = query_vector.clone();
+        embedding[1] = angle;
+        row.embedding = Some(embedding);
+        memory.save(&row).await.unwrap();
+    }
+    let mid = memory
+        .find_by_layer(target, reader, book, MemoryLayer::Mid, 1, 2, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        mid.iter()
+            .map(|row| row.content.as_str())
+            .collect::<Vec<_>>(),
+        ["mid-nearest"]
+    );
+
+    let expected = [
+        (&MemoryLayer::Long, "visible-similar"),
+        (&MemoryLayer::Permanent, "visible-permanent"),
+        (&MemoryLayer::Long, "visible-important"),
+    ];
+    for limit in 0..=expected.len() + 1 {
+        let found = memory
+            .search_similar(target, reader, book, &query_vector, 1, limit)
+            .await
+            .unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|row| (&row.layer, row.content.as_str()))
+                .collect::<Vec<_>>(),
+            expected[..limit.min(expected.len())],
+            "semantic eligibility before LIMIT {limit}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -7631,11 +7452,7 @@ async fn player_creation_row_lock_wait_is_bounded_and_writes_nothing() {
             .player_entity()
             .unwrap()
             .is_some());
-        sqlx::query("DELETE FROM novels WHERE id = $1")
-            .bind(novel_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(&pool, "DELETE FROM novels WHERE id = $1", novel_id);
         delete_fixture_user(&pool, user_id).await;
     }
 }
@@ -7686,11 +7503,7 @@ async fn world_entry_row_lock_wait_is_bounded_and_writes_nothing() {
             .unwrap();
         assert!(started.open_world().unwrap().is_some());
         assert_eq!(world_writer_settings(&pool).await, session);
-        sqlx::query("DELETE FROM novels WHERE id = $1")
-            .bind(novel_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(&pool, "DELETE FROM novels WHERE id = $1", novel_id);
         delete_fixture_user(&pool, user_id).await;
     }
 }
@@ -8014,11 +7827,11 @@ async fn world_turn_confirmation_is_scoped_read_only_and_tracks_reclaims() {
     assert_eq!(confirm().await.status, WorldTurnStatus::InProgress);
     assert_eq!(snapshot().await.unwrap(), reclaimed);
 
-    sqlx::query("DELETE FROM users WHERE id = ANY($1)")
-        .bind(vec![user_id, other_user_id])
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "DELETE FROM users WHERE id = ANY($1)",
+        vec![user_id, other_user_id]
+    );
 }
 
 #[tokio::test]
@@ -8079,11 +7892,7 @@ async fn world_turn_confirmation_reads_projection_states_without_returning_conte
             })
         );
         assert_eq!(snapshot().await.unwrap(), finished);
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(user_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
     }
     scan_guard.rollback().await.unwrap();
 }
@@ -8303,11 +8112,7 @@ async fn world_turn_pending_projection_blocks_only_new_keys_until_terminal() {
             "a failed turn must not be a projection candidate"
         );
 
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(user_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
         scan_guard.rollback().await.unwrap();
     }
 }
@@ -8327,12 +8132,12 @@ async fn pending_projection_scan_rotates_past_an_unresolved_batch() {
             .await
             .unwrap();
         let scan_position = chrono::DateTime::from_timestamp(-2_208_988_800 + ordinal, 0).unwrap();
-        sqlx::query("UPDATE world_turns SET updated_at = $2 WHERE id = $1")
-            .bind(claim.id)
-            .bind(scan_position)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(
+            &pool,
+            "UPDATE world_turns SET updated_at = $2 WHERE id = $1",
+            claim.id,
+            scan_position
+        );
         turns.push((claim.id, user_id, novel_id));
     }
 
@@ -8360,11 +8165,7 @@ async fn pending_projection_scan_rotates_past_an_unresolved_batch() {
             .finish_memory_projection(turn_id, user_id, novel_id, MemoryProjectionStatus::Skipped,)
             .await
             .unwrap());
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(user_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
     }
     scan_guard.rollback().await.unwrap();
 }
@@ -8384,19 +8185,19 @@ async fn malformed_pending_projection_does_not_block_a_valid_candidate() {
             .await
             .unwrap();
         let scan_position = chrono::DateTime::from_timestamp(-5_364_662_400 + ordinal, 0).unwrap();
-        sqlx::query("UPDATE world_turns SET updated_at = $2 WHERE id = $1")
-            .bind(claim.id)
-            .bind(scan_position)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(
+            &pool,
+            "UPDATE world_turns SET updated_at = $2 WHERE id = $1",
+            claim.id,
+            scan_position
+        );
         turns.push((claim.id, user_id, novel_id));
     }
-    sqlx::query("UPDATE world_turns SET result = '{}'::jsonb WHERE id = $1")
-        .bind(turns[0].0)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "UPDATE world_turns SET result = '{}'::jsonb WHERE id = $1",
+        turns[0].0
+    );
 
     let mut valid_seen = false;
     for _ in 0..20 {
@@ -8432,11 +8233,7 @@ async fn malformed_pending_projection_does_not_block_a_valid_candidate() {
         .await
         .unwrap());
     for (_, user_id, _) in turns {
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(user_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
     }
     scan_guard.rollback().await.unwrap();
 }
@@ -8691,13 +8488,11 @@ async fn world_turn_adjudication_reclaim_fences_old_attempt_and_preserves_frozen
         ..world_turn_claim(user_id, novel_id)
     };
     let attempt = world_turn_acquire(&repo, &claim).await;
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE world_turns SET lease_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
-    )
-    .bind(claim.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        claim.id
+    );
     assert!(repo
         .settle_adjudication(&claim, attempt, AdjudicationDecision::AutomaticSuccess)
         .await
@@ -8814,13 +8609,11 @@ async fn world_turn_expired_lease_is_reclaimed_or_superseded() {
         result => panic!("unexpected reservation: {result:?}"),
     };
     // Force lease expiry instead of waiting out the 2-minute lease.
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE world_turns SET lease_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
-    )
-    .bind(claim.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        claim.id
+    );
     // Same-key reclaim bumps the attempt atomically.
     let reclaimed = match repo.begin_turn(&claim).await.unwrap() {
         BeginWorldTurn::Acquired { attempt, .. } => attempt,
@@ -8828,13 +8621,11 @@ async fn world_turn_expired_lease_is_reclaimed_or_superseded() {
     };
     assert_eq!(reclaimed, attempt + 1);
     // A fresh key while an expired active row exists supersedes it.
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE world_turns SET lease_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
-    )
-    .bind(claim.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        claim.id
+    );
     let fresh = WorldTurnClaim {
         id: Uuid::new_v4(),
         ..claim.clone()
@@ -8872,13 +8663,11 @@ async fn world_turn_failed_key_reclaim_supersedes_expired_other_owner() {
         ..failed.clone()
     };
     assert_eq!(world_turn_acquire(&repo, &active).await, 1);
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE world_turns SET lease_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
-    )
-    .bind(active.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        active.id
+    );
 
     let recovered_attempt = match repo.begin_turn(&failed).await.unwrap() {
         BeginWorldTurn::Acquired { attempt, .. } => attempt,
@@ -9235,12 +9024,12 @@ async fn check_reader_journal_order(pool: &sqlx::PgPool, order: [usize; 7]) {
             authorities[index]
         );
     }
-    sqlx::query("DELETE FROM users WHERE id = $1 OR id = $2")
-        .bind(reader)
-        .bind(owner)
-        .execute(pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        pool,
+        "DELETE FROM users WHERE id = $1 OR id = $2",
+        reader,
+        owner
+    );
 }
 
 static SUMMARY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -9262,24 +9051,24 @@ impl TextSummarizer for RecordingSummary {
 
 async fn summary_test_scope(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
     let (user, novel, character) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'synthetic')")
-        .bind(user)
-        .bind(format!("summary-{user}@test.invalid"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Summary lifecycle')")
-        .bind(novel)
-        .bind(user)
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, 'Summary witness')")
-        .bind(character)
-        .bind(novel)
-        .execute(pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        pool,
+        "INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'synthetic')",
+        user,
+        format!("summary-{user}@test.invalid")
+    );
+    fixture_write!(
+        pool,
+        "INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Summary lifecycle')",
+        novel,
+        user
+    );
+    fixture_write!(
+        pool,
+        "INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, 'Summary witness')",
+        character,
+        novel
+    );
     (user, novel, character)
 }
 
@@ -9369,9 +9158,7 @@ async fn summary_windows_recover_unsent_sources_and_fence_terminal_outcomes() {
 
     // A legacy completed row and a new character turn never enter the epoch.
     let legacy = Uuid::new_v4();
-    sqlx::query("INSERT INTO chat_turns (id, user_id, novel_id, character_id, request_fingerprint, world_revision, chapter_context, persona_source_chapter_high_water, reader_identity_type, deviation_mode, status, completed_at) VALUES ($1,$2,$3,$4,$5,$5,1,1,'self','canon','completed',NOW())")
-        .bind(legacy).bind(scope.0).bind(scope.1).bind(scope.2).bind(vec![1u8;32])
-        .execute(&pool).await.unwrap();
+    fixture_write!(&pool, "INSERT INTO chat_turns (id, user_id, novel_id, character_id, request_fingerprint, world_revision, chapter_context, persona_source_chapter_high_water, reader_identity_type, deviation_mode, status, completed_at) VALUES ($1,$2,$3,$4,$5,$5,1,1,'self','canon','completed',NOW())", legacy, scope.0, scope.1, scope.2, vec![1u8;32]);
     let (character_claim, _) = commit_summary_test_turn(&repository, scope, 99, 1, true).await;
     let mut claims = Vec::new();
     for number in 1..=10 {
@@ -9406,13 +9193,11 @@ async fn summary_windows_recover_unsent_sources_and_fence_terminal_outcomes() {
     let owners: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
     assert_eq!(owners.len(), 1);
     let stale = owners[0].clone();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE chat_turns SET summary_lease_expires_at = NOW() - INTERVAL '1 second' WHERE id=$1",
-    )
-    .bind(first.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        first.id
+    );
     assert!(!repository.start_summary_dispatch(&stale).await.unwrap());
     assert!(!repository.defer_window(&stale, true).await.unwrap());
     assert!(!repository
@@ -9505,13 +9290,11 @@ async fn summary_windows_recover_unsent_sources_and_fence_terminal_outcomes() {
     let result = dispatched
         .memory("bounded summary".into(), &sources)
         .unwrap();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE chat_turns SET summary_lease_expires_at = NOW() - INTERVAL '1 second' WHERE id=$1",
-    )
-    .bind(dispatched.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        dispatched.id
+    );
     assert!(!repository
         .finish_summary(&dispatched, &result)
         .await
@@ -9575,11 +9358,7 @@ async fn summary_windows_recover_unsent_sources_and_fence_terminal_outcomes() {
             &repository.summary_sources(&owner).await.unwrap(),
         )
         .unwrap();
-    sqlx::query("DELETE FROM users WHERE id=$1")
-        .bind(scope.0)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id=$1", scope.0);
     assert!(!repository.finish_summary(&owner, &result).await.unwrap());
     let remaining: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM chat_turns WHERE user_id=$1), (SELECT COUNT(*) FROM character_memories WHERE user_id=$1)")
         .bind(scope.0).fetch_one(&pool).await.unwrap();
@@ -10012,8 +9791,7 @@ async fn summary_worker_preserves_eligibility_and_optional_cache_boundaries() {
             summary.inputs.lock().unwrap().is_empty(),
             "rewind defers regardless of cache status"
         );
-        sqlx::query("UPDATE chat_turns SET summary_next_attempt_at=NOW() WHERE user_id=$1 AND summary_state='pending'")
-            .bind(scope.0).execute(&pool).await.unwrap();
+        fixture_write!(&pool, "UPDATE chat_turns SET summary_next_attempt_at=NOW() WHERE user_id=$1 AND summary_state='pending'", scope.0);
     }
     // Even a plausible same-novel response with the wrong character ID is refused.
     reading.0.lock().unwrap().current_chapter = 3;
@@ -10031,8 +9809,7 @@ async fn summary_worker_preserves_eligibility_and_optional_cache_boundaries() {
         .unwrap();
     assert!(summary.inputs.lock().unwrap().is_empty());
     handler.character_repo = original;
-    sqlx::query("UPDATE chat_turns SET summary_next_attempt_at=NOW() WHERE user_id=$1 AND summary_state='pending'")
-        .bind(scope.0).execute(&pool).await.unwrap();
+    fixture_write!(&pool, "UPDATE chat_turns SET summary_next_attempt_at=NOW() WHERE user_id=$1 AND summary_state='pending'", scope.0);
     // A switched identity is valid but cannot authorize self-memory projection.
     {
         let mut current = reading.0.lock().unwrap();
@@ -10051,8 +9828,7 @@ async fn summary_worker_preserves_eligibility_and_optional_cache_boundaries() {
         current.reader_character_id = None;
         current.reader_identity = Some("Reader".into());
     }
-    sqlx::query("UPDATE chat_turns SET summary_next_attempt_at=NOW() WHERE user_id=$1 AND summary_state='pending'")
-        .bind(scope.0).execute(&pool).await.unwrap();
+    fixture_write!(&pool, "UPDATE chat_turns SET summary_next_attempt_at=NOW() WHERE user_id=$1 AND summary_state='pending'", scope.0);
     handler
         .recover_summary_windows(&repository, &stopped)
         .await
@@ -10113,12 +9889,10 @@ async fn summary_worker_invalid_sources_outputs_and_collision_are_terminal() {
             .find(|w| w.user_id == scope.0)
             .unwrap();
         if case == "source" {
-            sqlx::query("DELETE FROM chat_messages WHERE id=(SELECT id FROM chat_messages WHERE user_id=$1 LIMIT 1)")
-                .bind(scope.0).execute(&pool).await.unwrap();
+            fixture_write!(&pool, "DELETE FROM chat_messages WHERE id=(SELECT id FROM chat_messages WHERE user_id=$1 LIMIT 1)", scope.0);
         }
         if case == "collision" {
-            sqlx::query("INSERT INTO character_memories (id,user_id,novel_id,character_id,layer,content,importance,chapter_number,persona_source_chapter_high_water) VALUES ($1,$2,$3,$4,'mid','existing fact',6,1,1)")
-                .bind(window.memory_id).bind(scope.0).bind(scope.1).bind(scope.2).execute(&pool).await.unwrap();
+            fixture_write!(&pool, "INSERT INTO character_memories (id,user_id,novel_id,character_id,layer,content,importance,chapter_number,persona_source_chapter_high_water) VALUES ($1,$2,$3,$4,'mid','existing fact',6,1,1)", window.memory_id, scope.0, scope.1, scope.2);
         }
         let summary = Arc::new(RecordingSummary {
             inputs: Mutex::new(vec![]),
@@ -10139,8 +9913,7 @@ async fn summary_worker_invalid_sources_outputs_and_collision_are_terminal() {
                 stored.0, "existing fact",
                 "a fixed-ID collision cannot UPSERT private memory"
             );
-            sqlx::query("UPDATE chat_turns SET summary_lease_expires_at=NOW()-INTERVAL '1 second' WHERE id=$1")
-                .bind(window.id).execute(&pool).await.unwrap();
+            fixture_write!(&pool, "UPDATE chat_turns SET summary_lease_expires_at=NOW()-INTERVAL '1 second' WHERE id=$1", window.id);
         }
         handler
             .recover_summary_windows(&repository, &stopped)
@@ -10177,11 +9950,7 @@ async fn private_series_rules_preserve_provenance_budget_and_erasure() {
     let (user, source) = seed_game_rule_model(&pool, "series-contract").await;
     let other = insert_test_user(&pool, "series-contract-other").await;
     world_series_contract::run(&pool, user, other, source).await;
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user);
     for sql in [
         "SELECT COUNT(*) FROM user_world_series WHERE user_id = $1",
         "SELECT COUNT(*) FROM user_novel_world_series WHERE user_id = $1",
@@ -10209,11 +9978,7 @@ async fn community_series_consensus_preserves_consent_privacy_and_erasure() {
         donors.push(insert_test_user(&pool, &format!("community-donor-{i}")).await);
     }
     let target = community_series_contract::run(&pool, recipient, &donors, source).await;
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(donors[2])
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", donors[2]);
     let consent_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM world_series_contributions WHERE user_id = $1")
             .bind(donors[2])
@@ -10384,11 +10149,11 @@ async fn world_source_busy_preserves_outstanding_turn_authority() {
                 if !expire {
                     return blocked;
                 }
-                sqlx::query("UPDATE world_turns SET lease_expires_at = 'epoch' WHERE id = $1")
-                    .bind(claim.id)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+                fixture_write!(
+                    &pool,
+                    "UPDATE world_turns SET lease_expires_at = 'epoch' WHERE id = $1",
+                    claim.id
+                );
                 // Observe the expired owner before any replacement request runs.
                 check_busy(Occupancy::Expired, attempt).await
             };
@@ -10616,12 +10381,12 @@ async fn world_source_exact_replay_keeps_history_new_turn_uses_new_source_and_er
         .iter()
         .any(|record| record.kind == "world_source_operation"
             && record.data["id"] == key.to_string()));
-    sqlx::query("DELETE FROM world_states WHERE user_id=$1 AND novel_id=$2")
-        .bind(user)
-        .bind(novel)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "DELETE FROM world_states WHERE user_id=$1 AND novel_id=$2",
+        user,
+        novel
+    );
     assert_eq!(reader.get(user, novel).await.unwrap(), None);
     assert_eq!(
         reader
@@ -10649,13 +10414,11 @@ async fn world_source_completion_reclaim_and_supersession_share_world_first_lock
         let claim = world_turn_claim(user, novel);
         let attempt = world_turn_acquire(&turns, &claim).await;
         if mode != "complete" {
-            sqlx::query(
+            fixture_write!(
+                &pool,
                 "UPDATE world_turns SET lease_expires_at=NOW()-INTERVAL '1 second' WHERE id=$1",
-            )
-            .bind(claim.id)
-            .execute(&pool)
-            .await
-            .unwrap();
+                claim.id
+            );
         }
         let mut guard = pool.begin().await.unwrap();
         sqlx::query("SELECT 1 FROM world_states WHERE user_id=$1 AND novel_id=$2 FOR UPDATE")
@@ -10957,13 +10720,11 @@ async fn world_source_complete_and_expired_reclaim_database_queue_has_no_reverse
         let claim = world_turn_claim(user, novel);
         let turns = PgWorldTurnRepository::new(pool.clone());
         let attempt = world_turn_acquire(&turns, &claim).await;
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "UPDATE world_turns SET lease_expires_at=NOW()-INTERVAL '1 second' WHERE id=$1",
-        )
-        .bind(claim.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+            claim.id
+        );
         let reclaim_name = format!("nw467-reclaim-{}", Uuid::new_v4());
         let complete_name = format!("nw467-complete-{}", Uuid::new_v4());
         let reclaim_pool = source_race_pool(&reclaim_name).await;
@@ -11090,37 +10851,31 @@ async fn seed_enriched_canon_import(
 ) -> (Uuid, Uuid, Vec<Character>, CanonSourceChunk) {
     let user_id = insert_test_user(pool, label).await;
     let novel_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        pool,
         "INSERT INTO novels (id, user_id, title, world_summary, genre, total_chapters, status) \
          VALUES ($1, $2, $3, 'world', 'genre', 1, 'error'::novel_status)",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .bind(PROMPT_UPGRADE_TITLE)
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO chapters (novel_id, chapter_number, content) VALUES ($1, 1, $2)")
-        .bind(novel_id)
-        .bind(PROMPT_UPGRADE_SOURCE)
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query(
+        novel_id,
+        user_id,
+        PROMPT_UPGRADE_TITLE
+    );
+    fixture_write!(
+        pool,
+        "INSERT INTO chapters (novel_id, chapter_number, content) VALUES ($1, 1, $2)",
+        novel_id,
+        PROMPT_UPGRADE_SOURCE
+    );
+    fixture_write!(
+        pool,
         "INSERT INTO characters (novel_id, name, first_appearance_chapter) VALUES ($1, 'Vey', 1)",
-    )
-    .bind(novel_id)
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        novel_id
+    );
+    fixture_write!(
+        pool,
         "INSERT INTO novel_import_jobs (novel_id, stage, status, attempt, failure_code) \
          VALUES ($1, 'enriched', 'failed', 0, 'canon_analysis_failed')",
-    )
-    .bind(novel_id)
-    .execute(pool)
-    .await
-    .unwrap();
+        novel_id
+    );
     let characters = CharacterPgRepository::new(pool.clone())
         .find_by_novel(novel_id)
         .await
@@ -11143,19 +10898,17 @@ async fn seed_prompt_checkpoint(
     source_content: &str,
     extraction_json: &str,
 ) {
-    sqlx::query(
+    fixture_write!(
+        pool,
         "INSERT INTO canon_extraction_checkpoints ( \
              novel_id, model_version, prompt_version, chapter_number, chunk_index, \
              is_final, source_content, extraction \
          ) VALUES ($1, 1, $2, 1, 0, TRUE, $3, $4::text::jsonb)",
-    )
-    .bind(novel_id)
-    .bind(prompt_version)
-    .bind(source_content)
-    .bind(extraction_json)
-    .execute(pool)
-    .await
-    .unwrap();
+        novel_id,
+        prompt_version,
+        source_content,
+        extraction_json
+    );
 }
 
 #[tokio::test]
@@ -11205,19 +10958,17 @@ async fn canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints()
             model
         });
         if let Some(model) = &existing_model {
-            sqlx::query(
+            fixture_write!(
+                &pool,
                 "INSERT INTO canon_story_models \
                      (id, novel_id, model_version, schema_version, prompt_version, content) \
                  VALUES ($1, $2, 1, $3, $4, $5::text::jsonb)",
-            )
-            .bind(model.id)
-            .bind(novel_id)
-            .bind(model.schema_version)
-            .bind(&model.prompt_version)
-            .bind(serde_json::to_string(&model.content).unwrap())
-            .execute(&pool)
-            .await
-            .unwrap();
+                model.id,
+                novel_id,
+                model.schema_version,
+                &model.prompt_version,
+                serde_json::to_string(&model.content).unwrap()
+            );
         }
         if let Some(version) = chunk_checkpoint {
             seed_prompt_checkpoint(&pool, novel_id, version, &chunk.content, &chunk_json).await;
