@@ -291,6 +291,38 @@ Run the focused check with the pinned Lean toolchain.
 lean -j1 -DwarningAsError=true tools/lean/ReaderProgressFirst.lean
 ```
 
+## Sealed world origin
+
+[WorldOrigin.lean](./WorldOrigin.lean) models the membership check inside
+[`WorldSession::validate`](../../services/narrative-service/src/domain/entities/world_session.rs)
+from source revision `4721d1a68ea00054c5982a5d83abec0fe672d4ad` and the
+forward scan in [#1129](https://github.com/Wisdoverse/novelworld/issues/1129).
+Under stable full-record equality, searching the remaining suffix and
+then the saved prefix on a miss preserves the stock membership decision,
+including reorders and duplicates. Ordered subsequences need at most one
+pass. A distinct prefix of 256 records needs 256 comparisons instead of
+32,896. A two-record swap at the start of 256 can take 257 instead of
+three. The model counts comparisons and assumes standard list iteration.
+
+The Rust validator test crosses 14,641 hard-rule list pairs with unique
+occurrence IDs. It includes valid reorders and requires the exact
+sealed-origin error for same-ID rewrites. The runtime controls remove the
+saved-prefix fallback or compare only hard-rule IDs. The separate extracted
+helper replay checks 14,641 pure list pairs, including repeated records.
+
+The frozen offline run measured complete `WorldSession::validate` with
+24 scored pairs per workload. Median paired candidate-to-stock thread
+CPU ratios were 0.691 for ordered extension (0.673 AB, 0.703 BA) and
+0.611 at 256 (0.594 AB, 0.616 BA), with 24/24 wins each. The two-record
+swap control was 0.961 (0.973 AB, 0.932 BA). No workload reached the
+registered regression veto. These local runs cover validation and make
+no storage, provider, or whole-turn performance claim.
+
+```bash
+lean -j1 -DwarningAsError=true tools/lean/WorldOrigin.lean
+cargo test --locked -p narrative-service --lib domain::entities::world_session::tests::sealed_origin_membership_matches_stock_for_tiny_rules -- --exact
+```
+
 ## Source drift
 
 Compare each linked owner against the sync revision when changing its guards.
