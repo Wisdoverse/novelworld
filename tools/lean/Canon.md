@@ -58,6 +58,31 @@ Each element contributes a four-byte length field. The model adds the fixed
 fields and UTF-8 text bytes. The two-row witness fits only if headers are
 incorrectly omitted.
 
+## Optional references
+
+[CanonReferences.lean](./CanonReferences.lean) models `resolve_name` in the
+[Canon extractor](../../services/novel-service/src/domain/services/canon_story_extractor.rs).
+At baseline `8cc5890e128aa324f98491318841c63f1f28a676`, the fallback collects
+all matching keys. The bounded resolver has SHA-256
+`835d979bfa7afc1027a077111cd369d696074099b4264f5ad3d6a8b622e48a7c`,
+computed from the function declaration through its closing brace and newline.
+The model assumes exact lookup of a normalized key and one hit per catalog
+key where either normalized name contains the other. The Rust tests check
+whitespace, case, both containment directions, and separate catalogs.
+
+For every finite hit list, the first two hits suffice. An exact match
+takes priority. Two hits are ambiguous even when they carry the same ID.
+Changing `take 2` to `take 1` breaks the equivalence and ambiguity theorems.
+Assembly resolves locations and factions against separate whole-book catalogs.
+Events preserve the order and repetitions of resolved IDs. Model validation
+rejects repeated IDs. Ending states keep the last value per ID. Evidence
+from unresolved states still contributes to the ending.
+
+Run `cargo test --locked -p novel-service --lib optional_reference` to check
+the generated catalogs. The #990 evidence patch adds a two-chapter case
+that parses, assembles, and validates both namespaces. Lean checks the
+selection law after matching.
+
 ## Character mentions
 
 [CanonMentions.lean](./CanonMentions.lean) follows `source_name_offset` and
@@ -199,3 +224,26 @@ matching, including first-hit and partial tie order, mixed-width UTF-8,
 and the parsed reply. `chunk_parser_preserves_first_rejection_with_multiple_faults`
 checks validation order when multiple checks would fail. The proof abstracts
 over the decoder, search algorithm, and parser checks.
+
+## Account export confidence
+
+[CanonExport.lean](./CanonExport.lean) models the confidence aggregation in
+the [Novel export query](../../services/novel-service/src/infrastructure/persistence/account_export.rs)
+under issue #1031. The fact sections follow
+[`CanonStoryContent` at 5bd4712](https://github.com/Wisdoverse/novelworld/blob/5bd4712069b76c05fd2b655e9c7e9d75a1e4e9db/services/novel-service/src/domain/entities/canon_story_model.rs#L23-L34).
+`label_canon_iff` requires schema v1, no recursive low-confidence veto,
+a nonempty list, and a passing confidence flag on every flattened item.
+The SQL maps malformed sections to a failing item, and omitted sections and
+empty arrays contribute none. `reported_confidence_required` models SQL
+`COALESCE` by mapping missing evidence to false. Dropping missing evidence
+would incorrectly accept a pair with one passing fact and one missing fact.
+The proof assumes the JSON traversal and
+numeric comparison supply those flags. It does not validate extraction
+quality or SQL execution.
+
+Run `lean -DwarningAsError=true tools/lean/CanonExport.lean`.
+The PostgreSQL selector
+`production_account_exports_are_complete_scoped_deterministic_and_secret_free`
+in `cargo test --locked -p integration-tests --test account_export`
+exercises JSON types, decimal boundaries, section shapes, and unchanged
+export data.
