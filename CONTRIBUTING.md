@@ -464,9 +464,11 @@ cargo test --locked -p integration-tests --test repository_contracts source_stag
 ```
 
 Run `cargo test --locked -p integration-tests --test legacy_migration -- --test-threads=1`
-against disposable PostgreSQL with `psql` installed. The stored turn, choice,
-and template cases test INSERT and UPDATE against fresh and upgraded schemas,
-with one sample per JSON kind (null, boolean, number, string, array, object).
+against disposable PostgreSQL with `psql` installed. Shared setup uses fixed
+fixture database names, explicit schemas, and the original pool limits. The
+stored turn, choice, and template cases test INSERT and UPDATE against fresh
+and upgraded schemas, with one sample per JSON kind (null, boolean, number,
+string, array, object).
 SQL NULL and absent choice keys are separate cases from JSON null. This finite
 domain establishes the tested stored shapes. Arbitrary JSON semantics and
 concurrent migration safety need separate evidence.
