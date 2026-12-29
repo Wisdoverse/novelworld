@@ -130,6 +130,41 @@ describe('WorldActionForm', () => {
     expect(screen.queryByRole('option', { name: '主线事件：未准入事件' })).toBeNull();
   });
 
+  const boundary = [2];
+  const citationCases = [[], [2, 3]].flatMap(citations => [
+    { current: citations, admitted: boundary, status: 'scheduled' as const, visible: false },
+    { current: boundary, admitted: citations, status: 'delayed' as const, visible: false },
+  ]);
+
+  it.each([
+    ...citationCases,
+    ...(['scheduled', 'delayed', 'occurred'] as const).map(status => ({
+      current: boundary, admitted: boundary, status, visible: status !== 'occurred',
+    })),
+  ])('checks investigation citations $current / $admitted ($status)', ({
+    current, admitted, status, visible,
+  }) => {
+    const { entry_context: context, canonical_events: events } = view.session;
+    render(<WorldActionForm
+      view={{
+        ...view,
+        session: {
+          ...view.session,
+          entry_context: {
+            ...context,
+            scheduled_events: [{ ...context.scheduled_events[0], source_chapters: admitted }],
+          },
+          canonical_events: [{ ...events[0], source_chapters: current, status }],
+        },
+      }}
+      isPending={false}
+      onSubmit={vi.fn()}
+    />);
+    openAdvanced();
+    fireEvent.change(screen.getByLabelText('行动'), { target: { value: 'investigate' } });
+    expect(Boolean(screen.queryByRole('option', { name: '主线事件：围城开始' }))).toBe(visible);
+  });
+
   it('submits free input with no target and no kind-selection step', async () => {
     const onSubmit = vi.fn().mockResolvedValue(undefined);
     render(<WorldActionForm view={view} isPending={false} onSubmit={onSubmit} />);

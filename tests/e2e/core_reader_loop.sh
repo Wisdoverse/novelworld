@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+unset PYTHONOPTIMIZE
 trap 'printf "core reader journey failed at line %s\n" "$LINENO" >&2' ERR
 
 container_prefix=${E2E_CONTAINER_PREFIX:-novel}
@@ -291,8 +292,20 @@ python3 -c "import json,sys; value=json.load(sys.stdin); session=value['session'
 
 pause
 same_open_world=$("${curl_cmd[@]}" "${auth[@]}" -X POST "$api/narrative/$novel_id/world")
-printf '%s\n%s\n' "$same_open_world" "$open_world" |
-  python3 -c 'import json,sys; assert json.loads(sys.stdin.readline()) == json.loads(sys.stdin.readline())'
+python3 -c '
+import json, sys
+
+def comparable(stream):
+    return json.dumps(json.load(stream), sort_keys=True, allow_nan=False)
+
+try:
+    with open(sys.argv[1], "rb") as admitted:
+        same = comparable(admitted) == comparable(sys.stdin.buffer)
+except (OSError, ValueError):
+    sys.exit("invalid JSON in same-source world comparison")
+if not same:
+    sys.exit("same-source world view changed")
+' "$account_export_file" <<<"$same_open_world"
 
 world_turn_one_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
 world_action_one="{\"expected_turn_number\":0,\"expected_source_chapter\":2,\"kind\":\"investigate\",\"target_id\":\"$canon_event_id\",\"intent\":\"查清北塔换防并阻止伏击\"}"

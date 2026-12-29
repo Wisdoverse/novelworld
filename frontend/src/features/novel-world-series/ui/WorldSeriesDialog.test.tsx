@@ -95,20 +95,20 @@ const target = {
 };
 const source = { ...target, id: 'source-book', title: '来源书' };
 
-function dialogElement() {
+function dialogElement(novel = target) {
   return (
     <WorldSeriesDialog
       principalId="reader-1"
       isPrincipalCurrent={() => mocks.userId === 'reader-1'}
-      novel={target}
-      readyNovels={[target, source]}
+      novel={novel}
+      readyNovels={[novel, source]}
       onClose={vi.fn()}
     />
   );
 }
 
-function renderDialog() {
-  return render(dialogElement());
+function renderDialog(novel = target) {
+  return render(dialogElement(novel));
 }
 
 describe('WorldSeriesDialog', () => {
@@ -303,11 +303,30 @@ describe('WorldSeriesDialog', () => {
     expect(mocks.associate).not.toHaveBeenCalled();
   });
 
-  it('does not use an arbitrary uploaded title as a new series name', () => {
-    renderDialog();
-    fireEvent.click(screen.getByRole('button', { name: '创建系列' }));
-    expect((screen.getByLabelText('系列名称') as HTMLInputElement).value).toBe('');
-  });
+  it.each([target.title, '来源书', 'A Tale: Volume 2'])(
+    'requires an entered name and confirmation when the uploaded title is %s', async (title) => {
+      renderDialog({ ...target, title });
+      fireEvent.click(screen.getByRole('button', { name: '创建系列' }));
+      const name = screen.getByLabelText('系列名称') as HTMLInputElement;
+      const confirm = screen.getByRole('button', { name: '创建系列并关联来源书与当前书' });
+      fireEvent.change(screen.getByLabelText('系列来源书（未来 D20 规则来源）'),
+        { target: { value: 'source-book' } });
+      expect(name.value).toBe('');
+      expect(confirm.hasAttribute('disabled')).toBe(true);
+      fireEvent.click(confirm);
+      expect(mocks.create).not.toHaveBeenCalled();
+      expect(mocks.associate).not.toHaveBeenCalled();
+
+      fireEvent.change(name, { target: { value: '读者命名' } });
+      expect(mocks.create).not.toHaveBeenCalled();
+      expect(mocks.associate).not.toHaveBeenCalled();
+      fireEvent.click(confirm);
+      await waitFor(() => expect(mocks.create).toHaveBeenCalledExactlyOnceWith({
+        name: '读者命名', background: null, source_novel_id: 'source-book',
+      }));
+      await waitFor(() => expect(mocks.associate).toHaveBeenCalledExactlyOnceWith(series.id));
+    },
+  );
 
   it('creates a background-only series without silently generating D20 rules', async () => {
     mocks.create.mockResolvedValueOnce({ ...series, source_template: null });

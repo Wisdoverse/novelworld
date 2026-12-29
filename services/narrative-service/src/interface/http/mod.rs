@@ -269,6 +269,14 @@ fn error_response(
         .into_response()
 }
 
+fn missing_user_identity_response() -> Response {
+    error_response(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Missing or invalid user identity",
+    )
+}
+
 fn narrative_error_response(error: NarrativeError) -> axum::response::Response {
     let (status, code, message) = match error {
         NarrativeError::NotFound => (StatusCode::NOT_FOUND, "not_found", "Resource not found"),
@@ -454,11 +462,7 @@ async fn get_player_entry(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let Some(user_id) = extract_user_id(&headers) else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid user identity",
-        );
+        return missing_user_identity_response();
     };
     match state
         .handler
@@ -477,11 +481,7 @@ async fn put_player_entry(
     Json(req): Json<CreatePlayerEntityRequest>,
 ) -> impl IntoResponse {
     let Some(user_id) = extract_user_id(&headers) else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid user identity",
-        );
+        return missing_user_identity_response();
     };
     let command = CreatePlayerEntityCommand {
         checkpoint_chapter: req.checkpoint_chapter,
@@ -516,11 +516,7 @@ async fn request_game_rule_template(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let Some(user_id) = extract_user_id(&headers) else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid user identity",
-        );
+        return missing_user_identity_response();
     };
     match state
         .handler
@@ -538,15 +534,8 @@ async fn get_effective_chapter(
     Path((novel_id, chapter)): Path<(Uuid, i32)>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let user_id = match extract_user_id(&headers) {
-        Some(id) => id,
-        None => {
-            return error_response(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid user identity",
-            );
-        }
+    let Some(user_id) = extract_user_id(&headers) else {
+        return missing_user_identity_response();
     };
 
     match state
@@ -565,15 +554,8 @@ async fn get_branch_node(
     Path((novel_id, chapter)): Path<(Uuid, i32)>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let user_id = match extract_user_id(&headers) {
-        Some(id) => id,
-        None => {
-            return error_response(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid user identity",
-            );
-        }
+    let Some(user_id) = extract_user_id(&headers) else {
+        return missing_user_identity_response();
     };
 
     match state
@@ -597,15 +579,8 @@ async fn submit_choice(
     headers: HeaderMap,
     Json(req): Json<SubmitChoiceRequest>,
 ) -> impl IntoResponse {
-    let user_id = match extract_user_id(&headers) {
-        Some(id) => id,
-        None => {
-            return error_response(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid user identity",
-            );
-        }
+    let Some(user_id) = extract_user_id(&headers) else {
+        return missing_user_identity_response();
     };
     match state
         .handler
@@ -623,15 +598,8 @@ async fn get_world_state(
     Path(novel_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let user_id = match extract_user_id(&headers) {
-        Some(id) => id,
-        None => {
-            return error_response(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid user identity",
-            );
-        }
+    let Some(user_id) = extract_user_id(&headers) else {
+        return missing_user_identity_response();
     };
 
     match state.handler.get_world_state(user_id, novel_id).await {
@@ -646,11 +614,7 @@ async fn start_open_world(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let Some(user_id) = extract_user_id(&headers) else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid user identity",
-        );
+        return missing_user_identity_response();
     };
     match state.handler.start_open_world(user_id, novel_id).await {
         Ok(mut view) => {
@@ -667,11 +631,7 @@ async fn get_open_world(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let Some(user_id) = extract_user_id(&headers) else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid user identity",
-        );
+        return missing_user_identity_response();
     };
     match state.handler.get_open_world(user_id, novel_id).await {
         Ok(mut view) => {
@@ -702,11 +662,7 @@ async fn confirm_world_turn(
             Ok(confirmation) => Json(confirmation).into_response(),
             Err(error) => narrative_error_response(error),
         },
-        None => error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid user identity",
-        ),
+        None => missing_user_identity_response(),
     }
 }
 
@@ -731,11 +687,7 @@ async fn confirm_world_source(
                 "Operation ID must be a canonical UUID v4",
             ),
         },
-        None => error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid user identity",
-        ),
+        None => missing_user_identity_response(),
     }
 }
 
@@ -753,11 +705,7 @@ async fn suggest_world_action(
     Json(request): Json<ActionSuggestionRequest>,
 ) -> Response {
     let Some(user_id) = extract_user_id(&headers) else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid user identity",
-        );
+        return missing_user_identity_response();
     };
     let Some(suggester) = state.action_suggester.as_deref() else {
         return error_response(
@@ -814,11 +762,7 @@ async fn advance_world_source(
     Json(command): Json<WorldSourceCommand>,
 ) -> Response {
     let Some(user_id) = extract_user_id(&headers) else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid user identity",
-        );
+        return missing_user_identity_response();
     };
     let operation_id = match extract_idempotency_key(&headers) {
         Ok(key) => key,
@@ -841,11 +785,7 @@ async fn submit_world_turn(
     Json(request): Json<WorldTurnRequest>,
 ) -> impl IntoResponse {
     let Some(user_id) = extract_user_id(&headers) else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid user identity",
-        );
+        return missing_user_identity_response();
     };
     let turn_id = match extract_idempotency_key(&headers) {
         Ok(turn_id) => turn_id,
