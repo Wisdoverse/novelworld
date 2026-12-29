@@ -655,6 +655,19 @@ eight chapter-3 requests grounded successfully, with identical prompts in
 all four pairs. The server timings cover SQL execution only.
 [Ranking SQL measurement #1045](https://github.com/Wisdoverse/novelworld/issues/1045).
 
+A later PostgreSQL 18.6 trial tested skipping trigram scoring when the
+lexical score was at least one. For the single-word query at chapter 400,
+server execution p95 fell from 2,049.926 to 61.570 ms in one cluster and from
+1,942.954 to 58.173 ms in the other. The chapter 3 control p95 rose from 24.214 to
+29.361 ms in the first cluster and fell from 29.086 to 24.561 ms in the
+second. The first increase exceeded both control limits of 10% and 1 ms,
+so the existing query and two-second Novel client deadline stay. In the
+separate Agent client trial, 12 of 16 pairs grounded on both sides with
+identical prompts. All four full-question pairs at chapter 400 fell back
+on both sides. The fixed-delay first-content target of 0.826 s remains below
+the 1.000 s provider hold.
+[Single-word ranking trial #1051](https://github.com/Wisdoverse/novelworld/issues/1051).
+
 ### Decision rule
 
 A passing report keeps the current architecture. It does not justify a durable
