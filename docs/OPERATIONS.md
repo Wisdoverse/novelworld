@@ -498,6 +498,18 @@ one. At two connections, ordinary GET p95 fell 20.4493%. No control triggered
 a repeat. The screen rejected the candidate before a whole-turn trial.
 [Local measurement #1028](https://github.com/Wisdoverse/novelworld/issues/1028).
 
+[Local measurement #1062](https://github.com/Wisdoverse/novelworld/issues/1062)
+compared the observing proxy with direct Novel calls in eight alternating pairs
+of the synthetic first-turn fixture. Pooled provider-excluded p95 was
+163.759 ms through the proxy and 102.300 ms direct, with direct lower in all
+eight pairs (1,600 measured turns per path). The preregistered trace, durable
+completion, replay, conflict, and late-rewind controls passed. An offline
+verifier correction separated foreground returns from later observations and
+recognized the rewind PUT. The first pair retained its interruption and all
+original samples. The difference measures the observation path under shared
+local load. It cannot isolate a network hop or establish a product speedup,
+live-provider performance, or qualification.
+
 The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
 used release services from `9ef74fb` and an observing proxy between Narrative
 and Novel. Each batch opened eight fresh timelines. The run excluded one
