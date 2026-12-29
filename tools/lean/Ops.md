@@ -51,6 +51,13 @@ serialized cache decision supplied with a complete refresh. It abstracts the
 mutex, cancellation scheduling, HTTP calls, and reachability at response time.
 The Gateway tests exercise the real router over all masks and poll a
 canceled refresh without publishing it.
+Fresh-hit checks assume adjacent calls occur within one cache lifetime.
+The expiry checks backdate the cached timestamp.
+
+```bash
+cargo test --locked -p gateway --bin gateway authz_matrix_tests::readiness_routes_report_every_dependency_mask -- --exact
+cargo test --locked -p gateway --bin gateway observability_tests::readiness_cache_tracks_snapshot_age_and_canceled_refresh -- --exact
+```
 
 ## Local embedding prestart
 
