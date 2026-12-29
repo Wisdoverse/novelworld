@@ -243,6 +243,9 @@ fn lore_search_terms(query: &str) -> Vec<String> {
         if !terms.contains(&normalized) {
             terms.push(normalized);
         }
+        if terms.len() == MAX_TERMS {
+            break;
+        }
 
         if !cleaned.is_ascii() {
             let chars: Vec<char> = cleaned.chars().collect();
@@ -255,9 +258,6 @@ fn lore_search_terms(query: &str) -> Vec<String> {
                     return terms;
                 }
             }
-        }
-        if terms.len() == MAX_TERMS {
-            break;
         }
     }
 
@@ -713,6 +713,70 @@ mod tests {
         assert_eq!((chapters.len(), chunk_count), (400, 4_001));
         // Per-row writes used 400 + 400 + 4,001 = 4,801 statements.
         assert!(chapter_statements + chunk_statements <= 48);
+    }
+
+    #[test]
+    fn lore_search_keeps_the_first_32_distinct_candidates() {
+        fn expected(query: &str) -> Vec<String> {
+            let candidates = query.split_whitespace().flat_map(|word| {
+                let cleaned: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
+                let mut candidates = Vec::new();
+                if cleaned.chars().count() >= 2 {
+                    candidates.push(cleaned.to_lowercase());
+                    if !cleaned.is_ascii() {
+                        candidates.extend(
+                            cleaned
+                                .chars()
+                                .zip(cleaned.chars().skip(1))
+                                .map(|(left, right)| String::from_iter([left, right])),
+                        );
+                    }
+                }
+                candidates
+            });
+            let mut seen = std::collections::HashSet::new();
+            candidates
+                .filter(|term| seen.insert(term.clone()))
+                .take(32)
+                .collect()
+        }
+
+        let mut queries = Vec::new();
+        for count in [0, 28, 29, 30, 31, 32, 33] {
+            for tail in [
+                "蛇怪山",
+                "蛇怪 蛇怪山",
+                "İb ÉA Ωq",
+                "é e a! ÉA éa? a―b AB",
+                "蛇 蛇怪！蛇怪 湖山 水山 蛇怪山",
+            ] {
+                let prefix = (0..count).map(|n| format!("{n:02} ")).collect::<String>();
+                queries.push(prefix + tail);
+            }
+        }
+        let cjk = |range: std::ops::Range<u32>| {
+            range
+                .map(|n| char::from_u32(0x4e00 + n).unwrap())
+                .collect::<String>()
+        };
+        let long = format!("{} {}", cjk(0..31), cjk(31..999));
+        assert_eq!(long.chars().count(), 1_000);
+        queries.push(long);
+
+        let mismatches: Vec<_> = queries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, query)| {
+                let actual = lore_search_terms(query);
+                let expected = expected(query);
+                (actual != expected)
+                    .then(|| (index, query.chars().count(), actual.len(), expected.len()))
+            })
+            .collect();
+        assert!(
+            mismatches.is_empty(),
+            "(case, query scalars, actual terms, expected terms): {mismatches:?}"
+        );
     }
 
     #[test]
