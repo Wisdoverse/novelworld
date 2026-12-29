@@ -231,16 +231,17 @@ describe('world source authority recovery', () => {
     }
   });
 
-  it.each(['route key', 'identity', 'unmount', 'preexisting character', 'cached character', 'preexisting equal', 'preexisting rewind', 'saved rewind', 'turn', 'source', 'state timestamp', 'equal'] as const)(
+  it.each(['route key', 'identity', 'unmount', 'preexisting character', 'cached character', 'preexisting equal', 'preexisting rewind', 'saved rewind', 'turn', 'source', 'state timestamp', 'view timestamp', 'equal'] as const)(
     'rechecks successful recovery after cancellation with %s', async fence => {
-      const now = '2026-11-29T11:00:00Z';
-      const later = '2026-11-29T11:00:01Z';
+      const now = '2026-11-29T11:00:00.123100Z';
+      const incoming = { ...expanded, world_state: { ...expanded.world_state, updated_at: now } };
+      const later = '2026-11-29T11:00:00.123100001Z';
       const saved = { ...progress, current_chapter: 2, last_read_at: now };
       const pending = awaitingTurnSource();
       storePendingWorldSource('user', 'novel', pending);
       api.savedProgress.mockResolvedValue(saved);
       const result = { operation_id: pending.idempotencyKey, previous_source_chapter: 1, source_chapter: 2 };
-      api.source.mockResolvedValue({ ...result, view: expanded });
+      api.source.mockResolvedValue({ ...result, view: incoming });
 
       const cancelled = deferred();
       const release = deferred();
@@ -264,11 +265,11 @@ describe('world source authority recovery', () => {
         : fence === 'preexisting character' || fence === 'cached character'
           ? { ...saved, reader_identity_type: 'character', reader_character_id: 'character' }
           : saved;
-      const cachedWorld = { ...expanded, session: {
+      const cachedWorld = { ...incoming, world_state: { ...incoming.world_state, updated_at: fence === 'view timestamp' ? later : now }, session: {
         ...expanded.session, turn_number: fence === 'turn' ? 20 : 19,
         source_context: { ...expanded.session.source_context, unlocked_through_chapter: fence === 'source' ? 3 : 2 },
       } };
-      const cachedState = fence === 'state timestamp' ? { ...expanded.world_state, updated_at: later } : expanded.world_state;
+      const cachedState = fence === 'state timestamp' ? { ...incoming.world_state, updated_at: later } : incoming.world_state;
       try {
         if (fence === 'preexisting equal') client.setQueryData(progressKey, cachedProgress);
         if (fence === 'preexisting rewind' || fence === 'preexisting character') {
@@ -802,6 +803,65 @@ describe('automatic world source progression', () => {
     expect(api.source).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
   });
+
+  it.each([false, true].flatMap(manual => [
+    { manual, cachedTime: '11:00:00.123100001Z', freshTime: '11:00:00.123100Z', cachedMode: 'self', freshMode: 'self', retain: true },
+    { manual, cachedTime: '11:00:00.123100Z', freshTime: '11:00:00.123100001Z', cachedMode: 'self', freshMode: 'self', retain: false },
+    { manual, cachedTime: '11:00:00.123Z', freshTime: '11:00:00.123000000Z', cachedMode: 'self', freshMode: 'self', retain: false },
+    { manual, cachedTime: '11:00:00Z', freshTime: '11:00:00.000000Z', cachedMode: 'character', freshMode: 'self', retain: true },
+    { manual, cachedTime: '11:00:00Z', freshTime: '11:00:00.000000Z', cachedMode: 'character', freshMode: 'character', retain: false },
+    { manual, cachedTime: '11:59:59.999999999Z', freshTime: '12:00:00Z', cachedMode: 'self', freshMode: 'self', retain: false },
+  ] as const))(
+    'orders receipt progress (manual=$manual, cached=$cachedTime/$cachedMode, fresh=$freshTime/$freshMode)',
+    async ({ manual, cachedTime, freshTime, cachedMode, freshMode, retain }) => {
+      const { idempotencyKey, request } = awaitingTurnSource();
+      const result = { operation_id: idempotencyKey, previous_source_chapter: 1, source_chapter: 2 };
+      storePendingWorldSource('user', 'novel', { idempotencyKey, request, result });
+      api.confirm.mockResolvedValue({ ...result, expected_turn_number: 19 });
+      api.world.mockResolvedValue(expanded);
+      const savedRead = deferred();
+      api.savedProgress.mockReturnValue(savedRead.promise);
+      const navigate = vi.fn();
+      const hook = renderHook(() => useWorldSourceProgression({
+        novelId: 'novel', progress: { ...progress, current_chapter: 2 }, routeChapter: manual ? 2 : 1, navigate,
+      }), { wrapper });
+      try {
+        if (manual) {
+          expect(api.confirm).not.toHaveBeenCalled();
+          await act(async () => hook.result.current.recover());
+        }
+        await waitFor(() => expect(api.savedProgress).toHaveBeenCalledOnce());
+        const key = ['reading-progress', 'novel'];
+        const cached = { ...progress, last_read_at: `2026-11-29T${cachedTime}`,
+          reader_identity_type: cachedMode };
+        const fresh = { ...progress, current_chapter: 2,
+          last_read_at: `2026-11-29T${freshTime}`, reader_identity_type: freshMode };
+        if (manual) {
+          const cancel = client.cancelQueries.bind(client);
+          vi.spyOn(client, 'cancelQueries').mockImplementation(async filters => {
+            await cancel(filters);
+            if (filters?.queryKey?.[0] === key[0]) client.setQueryData(key, cached);
+          });
+        } else {
+          client.setQueryData(key, cached);
+        }
+        await act(async () => savedRead.resolve(fresh));
+        await waitFor(() => expect(hook.result.current.isConfirming).toBe(false));
+        expect.soft(client.getQueryData(key)).toEqual(retain ? cached : fresh);
+        if (retain || freshMode === 'character') {
+          expect(navigate).not.toHaveBeenCalled();
+          expect(readPendingWorldSource('user', 'novel')).toMatchObject({ idempotencyKey, request, result });
+        } else {
+          expect(navigate).toHaveBeenCalledExactlyOnceWith('/reader/novel/2#latest-world-narrative');
+        }
+        expect(api.source).not.toHaveBeenCalled();
+      } finally {
+        hook.unmount();
+        vi.mocked(client.cancelQueries).mockRestore?.();
+        client.clear();
+      }
+    },
+  );
 
   it('cancels a stale bootstrap read before releasing the source lock', async () => {
     const idempotencyKey = 'a733c562-44d3-4ae0-83b8-33a28c7be35a';
