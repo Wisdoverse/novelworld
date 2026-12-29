@@ -163,6 +163,41 @@ revision, its cases are in `changed_branch_revision_after_provider_commits_no_me
 `equivalent_visible_context_with_new_revision_streams_no_done_or_commit`, and
 `unavailable_final_revision_commits_no_messages`.
 
+## Stored world decoding
+
+[WorldDecode.lean](./WorldDecode.lean) checks the source chapter high-water
+and visibility decision after decoding. The model takes the choice maximum
+and the exact validated player and session results, including errors, as
+inputs. If the owned and borrowed decoders agree, the maximum and the
+visibility result agree for every saved chapter. The player error has
+precedence over the session error. The model does not establish Serde
+agreement, validator behavior, or any authority read.
+[High-water calculation at 7f4278c8](https://github.com/Wisdoverse/novelworld/blob/7f4278c8d6e1665ee609a2df3c9daa006baac637/services/narrative-service/src/domain/entities/narrative_node.rs#L144-L164)
+and [visibility check](https://github.com/Wisdoverse/novelworld/blob/7f4278c8d6e1665ee609a2df3c9daa006baac637/services/narrative-service/src/application/handlers/mod.rs#L783-L839).
+
+The #1118 equivalence replay checks 33 fixed cases and 34,992 single-leaf
+replacements across two synthetic states. It compares exact typed results
+or errors and verifies that decoding leaves the inputs intact.
+
+The allocation laws separate common work and owned output from transient
+work in each decoder. In the accepted [#1118](https://github.com/Wisdoverse/novelworld/issues/1118)
+offline run, borrowing preserved both owned outputs and reduced allocation
+requests and requested bytes in the complete high-water call. The table
+reports original → borrowed. CPU and wall columns are medians of paired
+borrowed-to-original ratios over 24 scored pairs per input.
+
+| State | Input bytes | Requests | Requested bytes | Thread CPU ratio | Wall ratio | Faster CPU pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Absent | 177 | 0 → 0 | 0 → 0 | 0.987527 | 0.990378 | 17/24 |
+| Small | 2,211 | 210 → 89 | 18,334 → 5,702 | 0.592803 | 0.592990 | 24/24 |
+| Typical | 22,831 | 2,278 → 950 | 214,586 → 60,363 | 0.576389 | 0.457772 | 24/24 |
+| Populated | 177,934 | 16,934 → 6,718 | 1,656,958 → 461,928 | 0.559581 | 0.492282 | 24/24 |
+
+In the populated case the player and session retained 28,084 and 197,950
+bytes at return in both arms. The result supports this local decoder change.
+It does not measure storage, network, provider, or whole-turn performance.
+Use #1118 for the frozen inputs, measurements, and concrete equivalence checks.
+
 ## Player entry
 
 [ReaderEntry.lean](./ReaderEntry.lean) models the button and submit handler
