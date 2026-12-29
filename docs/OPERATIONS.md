@@ -626,6 +626,17 @@ that floor. Even removing all other latency would reduce this p95 by at most
 and supplies no before/after prompt comparison. The result applies to this
 fixed-delay fixture and does not establish a live-provider latency bound.
 
+A separate PostgreSQL 18.6 trial used the synthetic 400-chapter book and
+4,001 chunks. The primary query at chapter 400 had 36 scored requests per
+version per cluster. Server execution p95 fell from 5.682216 to 2.922994 s on
+one cluster and from 5.577805 to 2.889291 s on the other. The candidate won all
+24 paired primary blocks. The first cluster's miss p95 rose from 2.127588
+to 2.135949 s. All eight chapter-400 requests
+(four per version) timed out at the two-second Novel client deadline. All
+eight chapter-3 requests grounded successfully, with identical prompts in
+all four pairs. The server timings cover SQL execution only.
+[Ranking SQL measurement #1045](https://github.com/Wisdoverse/novelworld/issues/1045).
+
 ### Decision rule
 
 A passing report keeps the current architecture. It does not justify a durable
