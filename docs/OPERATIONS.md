@@ -740,6 +740,17 @@ The runner uses only the Python standard library. `python3
 tools/capacity/run.py --self-test` verifies policy validation and nearest-rank
 calculation without starting services.
 
+### Required CI verdict measurement
+
+See the [#1081 retrospective](https://github.com/Wisdoverse/novelworld/issues/1081).
+It records 20 matching green first attempts after #987 merged and through #1078.
+It retains two matching failed first attempts separately.
+Workflow creation to the last required context had a median of 937 seconds against the
+702.75-second target. The smoke check was the last prerequisite in all 20 runs.
+A hypothetical complete overlap of the three preflights yields a median of 848.5 seconds,
+with other job completions and final gate lag fixed.
+The study left CI unchanged and measured no candidate workflow.
+
 ### Image-present Compose startup measurement
 
 Narrative, Agent, and Gateway each have a 15-second health check start period.
