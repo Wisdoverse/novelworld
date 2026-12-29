@@ -838,6 +838,24 @@ in five, six, and six of eight pairs, respectively. The runs measure synthetic
 lookup CPU. Scheduling contention limits elapsed-time conclusions.
 [Protocol, ranges, and reproduction archive](https://github.com/Wisdoverse/novelworld/issues/823)
 
+### Character list route measurement
+
+The single registered comparison used 12 alternating pairs on the Novel
+Axum router for `GET /novels/{id}/characters?chapter_chat=true` with local
+PostgreSQL 18.6. The sequential primary fixture had 50 names near the start
+of a 256 KiB chapter at progress 2 of 3. Pooled request p95 was 213.836218 ms
+on the baseline and 208.157384 ms with a request-local ASCII fold. The fold
+missed the 30% reduction target and won 4 of 12 pairs.
+
+Three controls exceeded the 5% pooled regression limit and had median
+paired p95 ratios above one in both orders. Pooled p95 rose 33.1% for the
+11,026-byte chapter at concurrency eight, 9.6% for the single-name lookup
+at concurrency one, and 59.5% for the completed reader at concurrency
+eight. CPU pressure (some avg10) ranged from 80.62% to 97.58% at cell edges.
+Shared-host scheduling limits attribution of the latency differences.
+The fold was rejected.
+[Registration, results, and reproduction instructions](https://github.com/Wisdoverse/novelworld/issues/1082).
+
 ### Scanned character profile merge CPU
 
 Import merges character profiles in source order before it ranks and retains
