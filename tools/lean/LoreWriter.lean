@@ -122,4 +122,48 @@ theorem skipped_blank_leaves_no_writer_index_gap :
     List.length_nil, Nat.reduceAdd, windows]
   decide
 
+-- Each candidate is either a normalized word or a raw bigram in emission order.
+def distinctFrom [DecidableEq α] (seen : List α) : List α → List α
+  | [] => []
+  | term :: rest =>
+    if term ∈ seen then distinctFrom seen rest
+    else term :: distinctFrom (term :: seen) rest
+
+def boundedTerms [DecidableEq α] : Nat → List α → List α → List α
+  | 0, _, _ => []
+  | _ + 1, _, [] => []
+  | budget + 1, seen, term :: rest =>
+    if term ∈ seen then boundedTerms (budget + 1) seen rest
+    else term :: boundedTerms budget (term :: seen) rest
+
+theorem bounded_terms_are_ordered_prefix [DecidableEq α]
+    (candidates seen : List α) (budget : Nat) :
+    boundedTerms budget seen candidates = (distinctFrom seen candidates).take budget := by
+  induction candidates generalizing seen budget with
+  | nil => cases budget <;> simp [boundedTerms, distinctFrom]
+  | cons term rest ih =>
+    cases budget with
+    | zero => simp [boundedTerms]
+    | succ budget => by_cases present : term ∈ seen <;> simp [boundedTerms, distinctFrom, present, ih]
+
+theorem bounded_terms_respect_limit [DecidableEq α]
+    (candidates seen : List α) (budget : Nat) :
+    (boundedTerms budget seen candidates).length ≤ budget := by
+  simpa [bounded_terms_are_ordered_prefix] using
+    Nat.min_le_left budget (distinctFrom seen candidates).length
+
+def insertNew (terms : List Nat) (term : Nat) : List Nat :=
+  if term ∈ terms then terms else terms ++ [term]
+
+def legacyBigrams (limit : Nat) (terms : List Nat) : List Nat → List Nat
+  | [] => terms
+  | bigram :: rest =>
+    let next := insertNew terms bigram
+    if next.length = limit then next else legacyBigrams limit next rest
+
+theorem legacy_word_then_bigrams_can_overflow :
+    let seen := List.range 31
+    (legacyBigrams 32 (insertNew seen 31) [32, 33]).length = 34 ∧
+      boundedTerms 1 seen [31, 32, 33] = [31] := by decide
+
 end NovelWorld.LoreWriter

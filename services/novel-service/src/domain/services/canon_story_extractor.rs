@@ -1605,6 +1605,20 @@ mod tests {
     use super::*;
     use crate::domain::value_objects::CharacterRole;
 
+    fn source_chunk(
+        chapter_number: i32,
+        chunk_index: usize,
+        is_final: bool,
+        content: impl Into<String>,
+    ) -> CanonSourceChunk {
+        CanonSourceChunk {
+            chapter_number,
+            chunk_index,
+            is_final,
+            content: content.into(),
+        }
+    }
+
     fn extracted_evidence(excerpt: &str) -> ExtractedEvidence {
         ExtractedEvidence {
             excerpt: excerpt.into(),
@@ -1681,12 +1695,7 @@ mod tests {
 
     #[test]
     fn failed_responses_expose_only_fixed_diagnostic_categories() {
-        let chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: false,
-            content: "The hero enters the tower.".into(),
-        };
+        let chunk = source_chunk(1, 0, false, "The hero enters the tower.");
         assert_eq!(
             parse_chunk("private prose", &chunk)
                 .unwrap_err()
@@ -1842,23 +1851,18 @@ mod tests {
 
     #[test]
     fn chunk_parser_rejects_invented_evidence_forward_causes_and_unknown_fields() {
-        let chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: false,
-            content: "The hero enters the tower.".into(),
-        };
+        let chunk = source_chunk(1, 0, false, "The hero enters the tower.");
         let valid = base_extraction("The hero enters the tower.", false);
         let valid_json = serde_json::to_string(&valid).unwrap();
         parse_chunk(&valid_json, &chunk).unwrap();
         assert!(parse_chunk(&format!("```json\n{valid_json}\n```"), &chunk).is_err());
 
-        let two_event_chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: false,
-            content: "The hero becomes commander of the Wardens. Years later, her victory ends the siege.".into(),
-        };
+        let two_event_chunk = source_chunk(
+            1,
+            0,
+            false,
+            "The hero becomes commander of the Wardens. Years later, her victory ends the siege.",
+        );
         let mut two_events = base_extraction("The hero becomes commander of the Wardens.", false);
         two_events.events.push(ExtractedEvent {
             summary: "The hero's later victory ends the siege.".into(),
@@ -1874,12 +1878,12 @@ mod tests {
         )
         .unwrap();
 
-        let independent_chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: false,
-            content: "The north gate collapses. The river changes course.".into(),
-        };
+        let independent_chunk = source_chunk(
+            1,
+            0,
+            false,
+            "The north gate collapses. The river changes course.",
+        );
         let mut independent_events = base_extraction("The north gate collapses.", false);
         independent_events.events.push(ExtractedEvent {
             summary: "The river changes course.".into(),
@@ -1895,12 +1899,12 @@ mod tests {
         )
         .unwrap();
 
-        let discontinuous_chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: false,
-            content: "从今夜起，你也是守塔人。风穿过石阶。塔里安静下来".into(),
-        };
+        let discontinuous_chunk = source_chunk(
+            1,
+            0,
+            false,
+            "从今夜起，你也是守塔人。风穿过石阶。塔里安静下来",
+        );
         let discontinuous = base_extraction("从今夜起，你也是守塔人。塔里安静下来", false);
         assert!(parse_chunk(
             &serde_json::to_string(&discontinuous).unwrap(),
@@ -1936,12 +1940,7 @@ mod tests {
         .unwrap();
         assert_eq!(bounded.events[0].characters.len(), 16);
 
-        let punctuation_chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: false,
-            content: "英雄说：“出发！”".into(),
-        };
+        let punctuation_chunk = source_chunk(1, 0, false, "英雄说：“出发！”");
         let normalized = base_extraction("英雄说: \"出发!\"", false);
         let repaired = parse_chunk(
             &serde_json::to_string(&normalized).unwrap(),
@@ -1956,12 +1955,12 @@ mod tests {
             normalized.arc.evidence.excerpt
         );
 
-        let partial_chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: false,
-            content: "英雄率领三千精兵来到城下，立即下令全军发动进攻。".into(),
-        };
+        let partial_chunk = source_chunk(
+            1,
+            0,
+            false,
+            "英雄率领三千精兵来到城下，立即下令全军发动进攻。",
+        );
         let partial = base_extraction("英雄率领三千精兵来到城下，随即下令全军发动进攻。", false);
         let repaired =
             parse_chunk(&serde_json::to_string(&partial).unwrap(), &partial_chunk).unwrap();
@@ -2079,12 +2078,7 @@ mod tests {
     #[test]
     fn chunk_parser_preserves_first_rejection_with_multiple_faults() {
         let excerpt = "The gate opens.";
-        let chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: true,
-            content: excerpt.into(),
-        };
+        let chunk = source_chunk(1, 0, true, excerpt);
         let mut reply = base_extraction(excerpt, true);
         let check = |reply: &ChunkExtraction, reason| {
             let error = parse_chunk(&serde_json::to_string(reply).unwrap(), &chunk).unwrap_err();
@@ -2166,11 +2160,11 @@ mod tests {
             let quotes = (0..13)
                 .map(|index| format!("篇{seed}，第{index}幕：英雄跨过石桥到达高塔"))
                 .collect::<Vec<_>>();
-            let chunk = CanonSourceChunk {
-                chapter_number: 1,
-                chunk_index: 0,
-                is_final: true,
-                content: format!(
+            let chunk = source_chunk(
+                1,
+                0,
+                true,
+                format!(
                     "{}。{}",
                     quotes
                         .iter()
@@ -2180,7 +2174,7 @@ mod tests {
                         .join("。"),
                     quotes.join("!").replace('，', " ").replace('：', "、"),
                 ),
-            };
+            );
 
             let mut input = template.clone();
             let mut index = 0;
@@ -2275,12 +2269,12 @@ mod tests {
 
     #[test]
     fn ending_evidence_accepts_both_key_orders_and_rejects_each_discontinuous_quote() {
-        let chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: true,
-            content: "夜雨过后城门打开。信使穿过广场。钟声停止人群离开。".into(),
-        };
+        let chunk = source_chunk(
+            1,
+            0,
+            true,
+            "夜雨过后城门打开。信使穿过广场。钟声停止人群离开。",
+        );
         let valid = base_extraction("夜雨过后城门打开。", true);
         let quotes = [
             "夜雨过后城门打开。",
@@ -2347,12 +2341,7 @@ mod tests {
         character.aliases = (0..MAX_CHARACTER_CONTEXT_BYTES)
             .map(|index| format!("alias-{index}"))
             .collect();
-        let chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: true,
-            content: "source".into(),
-        };
+        let chunk = source_chunk(1, 0, true, "source");
 
         let prompt = build_prompt("Novel", &chunk, &[]).unwrap();
         assert_eq!(CANON_CHUNK_PROMPT_VERSION, "canon-chunk-v13");
@@ -2443,12 +2432,7 @@ mod tests {
             "Rin predicts that a violet bell will stop time.",
             "Lio says to Vale, \"My uncle made this lantern.\" Vale carries it.",
         ];
-        let prompt_chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: false,
-            content: source.into(),
-        };
+        let prompt_chunk = source_chunk(1, 0, false, source);
         let prompt = build_prompt("Novel", &prompt_chunk, &[]).unwrap();
         let (guidance, supplied) = prompt.split_once("<SOURCE>\n").unwrap();
         for example in examples {
@@ -2513,12 +2497,7 @@ mod tests {
     #[test]
     fn event_selection_input_preserves_source_boundaries_and_global_indexes() {
         assert!(build_event_selection_prompt("Novel", &[]).is_none());
-        let first = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: false,
-            content: "First source.".into(),
-        };
+        let first = source_chunk(1, 0, false, "First source.");
         let mut extraction = base_extraction("First source.", false);
         assert!(
             build_event_selection_prompt("Novel", &[(first.clone(), extraction.clone())]).is_none()
@@ -2697,12 +2676,7 @@ mod tests {
                     });
                 }
                 (
-                    CanonSourceChunk {
-                        chapter_number,
-                        chunk_index,
-                        is_final,
-                        content,
-                    },
+                    source_chunk(chapter_number, chunk_index, is_final, content),
                     extraction,
                 )
             })
@@ -2775,12 +2749,12 @@ mod tests {
 
     #[test]
     fn event_grouping_is_strict_source_bound_and_preserves_causal_deaths() {
-        let chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: true,
-            content: "The hero enters. The gate falls. The city surrenders.".into(),
-        };
+        let chunk = source_chunk(
+            1,
+            0,
+            true,
+            "The hero enters. The gate falls. The city surrenders.",
+        );
         let mut extraction = base_extraction("The hero enters.", true);
         extraction.events.push(ExtractedEvent {
             summary: "The gate falls.".into(),
@@ -2867,18 +2841,8 @@ mod tests {
 
     #[test]
     fn event_grouping_rejects_cross_chunk_and_composes_a_local_beat() {
-        let first_chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: false,
-            content: "First source.".into(),
-        };
-        let second_chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 1,
-            is_final: true,
-            content: "Second source.".into(),
-        };
+        let first_chunk = source_chunk(1, 0, false, "First source.");
+        let second_chunk = source_chunk(1, 1, true, "Second source.");
         let mut chunks = vec![
             (first_chunk, base_extraction("First source.", false)),
             (second_chunk, base_extraction("Second source.", true)),
@@ -2918,12 +2882,7 @@ mod tests {
         assert!(apply_event_selection(&mut chunks, &cross_chunk).is_err());
         assert_eq!(serde_json::to_value(&chunks[1].1).unwrap(), before);
 
-        let chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: true,
-            content: "First source. Second source.".into(),
-        };
+        let chunk = source_chunk(1, 0, true, "First source. Second source.");
         let mut extraction = base_extraction("First source.", true);
         extraction.events.push(ExtractedEvent {
             summary: "Independent event.".into(),
@@ -2945,12 +2904,7 @@ mod tests {
 
     #[test]
     fn event_grouping_falls_back_without_truncating_bounded_facts() {
-        let chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: true,
-            content: "First source. Second source.".into(),
-        };
+        let chunk = source_chunk(1, 0, true, "First source. Second source.");
         let mut extraction = base_extraction("First source.", true);
         extraction.events[0].summary = "a".repeat(1_100);
         extraction.events.push(ExtractedEvent {
@@ -2987,12 +2941,7 @@ mod tests {
                 })
                 .collect();
             chunks.push((
-                CanonSourceChunk {
-                    chapter_number,
-                    chunk_index: 0,
-                    is_final: chapter_number == 3,
-                    content: "source".into(),
-                },
+                source_chunk(chapter_number, 0, chapter_number == 3, "source"),
                 extraction,
             ));
         }
@@ -3080,12 +3029,7 @@ mod tests {
                         evidence: extracted_evidence("source"),
                     })
                     .collect();
-                let chunk = CanonSourceChunk {
-                    chapter_number,
-                    chunk_index: 0,
-                    is_final: chapter_number == 13,
-                    content: "source".into(),
-                };
+                let chunk = source_chunk(chapter_number, 0, chapter_number == 13, "source");
                 (chunk, extraction)
             })
             .collect::<Vec<_>>();
@@ -3213,19 +3157,9 @@ mod tests {
         let novel_id = Uuid::new_v4();
         let hero = Character::new(novel_id, "Hero".into(), CharacterRole::Protagonist);
         let villain = Character::new(novel_id, "Villain".into(), CharacterRole::Antagonist);
-        let first_chunk = CanonSourceChunk {
-            chapter_number: 1,
-            chunk_index: 0,
-            is_final: false,
-            content: "The hero enters the tower.".into(),
-        };
+        let first_chunk = source_chunk(1, 0, false, "The hero enters the tower.");
         let first = base_extraction("The hero enters the tower.", false);
-        let final_chunk = CanonSourceChunk {
-            chapter_number: 2,
-            chunk_index: 0,
-            is_final: true,
-            content: "The villain falls at the tower.".into(),
-        };
+        let final_chunk = source_chunk(2, 0, true, "The villain falls at the tower.");
         let mut final_extraction = base_extraction("The villain falls at the tower.", true);
         final_extraction.character_states.push(ExtractedState {
             name: "Villain".into(),
@@ -3288,12 +3222,7 @@ mod tests {
     fn event_grouping_uses_shortest_overlapping_alternative_at_scalar_limit() {
         for gap in [1_996, 1_997, 1_998] {
             let excerpt = format!("哈哈{}终", "门".repeat(gap));
-            let chunk = CanonSourceChunk {
-                chapter_number: 1,
-                chunk_index: 0,
-                is_final: true,
-                content: format!("哈{excerpt}"),
-            };
+            let chunk = source_chunk(1, 0, true, format!("哈{excerpt}"));
             let mut extraction = base_extraction("哈哈", true);
             extraction
                 .events
@@ -3485,15 +3414,7 @@ mod tests {
                 candidate(action, action, vec![]),
                 candidate(component, component, vec![0]),
             ];
-            let mut chunks = vec![(
-                CanonSourceChunk {
-                    chapter_number: 1,
-                    chunk_index: 0,
-                    is_final: true,
-                    content: source.clone(),
-                },
-                extraction,
-            )];
+            let mut chunks = vec![(source_chunk(1, 0, true, source.clone()), extraction)];
             let selection = parse_event_selection("{\"groups\":[[0,1]]}", &chunks).unwrap();
             apply_event_selection(&mut chunks, &selection).unwrap();
             let events = &chunks[0].1.events;
@@ -3519,15 +3440,7 @@ mod tests {
             ),
             candidate("The tower burns.", "The tower burns.", vec![1]),
         ];
-        let mut chunks = vec![(
-            CanonSourceChunk {
-                chapter_number: 1,
-                chunk_index: 0,
-                is_final: true,
-                content: source.into(),
-            },
-            extraction.clone(),
-        )];
+        let mut chunks = vec![(source_chunk(1, 0, true, source), extraction.clone())];
         let selection = parse_event_selection("{\"groups\":[[0],[1],[2]]}", &chunks).unwrap();
         apply_event_selection(&mut chunks, &selection).unwrap();
         let events = &chunks[0].1.events;
@@ -3576,24 +3489,8 @@ mod tests {
             final_source,
         )];
         let chunks = vec![
-            (
-                CanonSourceChunk {
-                    chapter_number: 1,
-                    chunk_index: 0,
-                    is_final: false,
-                    content: first_source.into(),
-                },
-                first,
-            ),
-            (
-                CanonSourceChunk {
-                    chapter_number: 2,
-                    chunk_index: 0,
-                    is_final: true,
-                    content: final_source.into(),
-                },
-                last,
-            ),
+            (source_chunk(1, 0, false, first_source), first),
+            (source_chunk(2, 0, true, final_source), last),
         ];
         let characters = vec![hero.clone(), villain.clone()];
         let model = assemble_model(novel_id, 1, &chunks, &characters).unwrap();
@@ -3646,24 +3543,8 @@ mod tests {
             relationship(" The hero employs Ward as a clerk. ", clerk),
         ];
         let chunks = vec![
-            (
-                CanonSourceChunk {
-                    chapter_number: 1,
-                    chunk_index: 0,
-                    is_final: false,
-                    content: clerk.into(),
-                },
-                first,
-            ),
-            (
-                CanonSourceChunk {
-                    chapter_number: 2,
-                    chunk_index: 0,
-                    is_final: true,
-                    content: final_source.clone(),
-                },
-                last,
-            ),
+            (source_chunk(1, 0, false, clerk), first),
+            (source_chunk(2, 0, true, final_source.clone()), last),
         ];
         let characters = vec![hero.clone(), ward.clone()];
         let model = assemble_model(novel_id, 1, &chunks, &characters).unwrap();
