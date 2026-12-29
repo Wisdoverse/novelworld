@@ -33,6 +33,14 @@ const terminalTurn = {
   journal: [{ turn_id: 'turn-19', turn_number: 19, expected_source_chapter: 1, memory_projection_status: 'saved' }],
   session: { ...view.session, canonical_events: [] },
 } as unknown as OpenWorldView;
+function awaitingTurnSource() {
+  return {
+    idempotencyKey: 'a733c562-44d3-4ae0-83b8-33a28c7be35a',
+    awaitingTurn: true,
+    request: { expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 },
+  };
+}
+
 let client: QueryClient;
 function wrapper({ children }: PropsWithChildren) { return <QueryClientProvider client={client}>{children}</QueryClientProvider>; }
 function deferred() {
@@ -98,11 +106,7 @@ describe('world source authority recovery', () => {
   ])('preserves Busy recovery with $order bootstrap and $outcome read', async ({ order, outcome }) => {
     const scope = { user_id: progress.user_id, novel_id: progress.novel_id };
     client.setDefaultOptions({ queries: { retry: false, staleTime: 30_000 } });
-    const pending = {
-      idempotencyKey: 'a733c562-44d3-4ae0-83b8-33a28c7be35a',
-      awaitingTurn: true,
-      request: { expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 },
-    };
+    const pending = awaitingTurnSource();
     storePendingWorldSource(scope.user_id, scope.novel_id, pending);
     const turnId = 'ed8cbd3f-a179-4108-8525-cb99eec065f9';
     const before = {
@@ -164,11 +168,7 @@ describe('world source authority recovery', () => {
   it.each(['early', 'late'])('keeps a successful source recovery with %s bootstrap', async order => {
     const scope = { user_id: progress.user_id, novel_id: progress.novel_id };
     const saved = { ...progress, current_chapter: 2 };
-    const pending = {
-      idempotencyKey: 'a733c562-44d3-4ae0-83b8-33a28c7be35a',
-      awaitingTurn: true,
-      request: { expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 },
-    };
+    const pending = awaitingTurnSource();
     storePendingWorldSource(scope.user_id, scope.novel_id, pending);
     client.setDefaultOptions({ queries: { retry: false, staleTime: 30_000 } });
     const before = {
@@ -236,11 +236,7 @@ describe('world source authority recovery', () => {
       const now = '2026-11-29T11:00:00Z';
       const later = '2026-11-29T11:00:01Z';
       const saved = { ...progress, current_chapter: 2, last_read_at: now };
-      const pending = {
-        idempotencyKey: 'a733c562-44d3-4ae0-83b8-33a28c7be35a',
-        awaitingTurn: true,
-        request: { expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 },
-      };
+      const pending = awaitingTurnSource();
       storePendingWorldSource('user', 'novel', pending);
       api.savedProgress.mockResolvedValue(saved);
       const result = { operation_id: pending.idempotencyKey, previous_source_chapter: 1, source_chapter: 2 };
@@ -324,11 +320,7 @@ describe('world source authority recovery', () => {
 
   it.each(['player', 'world_state'] as const)('does not publish a successful response with foreign %s', async field => {
     const saved = { ...progress, current_chapter: 2 };
-    const pending = {
-      idempotencyKey: 'a733c562-44d3-4ae0-83b8-33a28c7be35a',
-      awaitingTurn: true,
-      request: { expected_turn_number: 19, expected_source_chapter: 1, target_chapter: 2 },
-    };
+    const pending = awaitingTurnSource();
     storePendingWorldSource('user', 'novel', pending);
     const result = { operation_id: pending.idempotencyKey, previous_source_chapter: 1, source_chapter: 2 };
     api.source.mockResolvedValue({ ...result, view: { ...expanded, [field]: { ...expanded[field], user_id: 'other' } } });

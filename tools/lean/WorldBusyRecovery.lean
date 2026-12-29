@@ -62,9 +62,9 @@ example :
     let confirmed := recoverBusy startup (some ⟨19, 1, 0, true⟩) true
     (finishBootstrap confirmed startup.view).view.recoverable = true := by decide
 
-def publishSource (cache : Cache) (confirmed : Revision) (current : Bool)
+def publishSource (cache : Cache) (confirmed : Revision) (current cachedSelf : Bool)
     (freshProgress cachedProgress : Nat) : Cache :=
-  if current && decide (cachedProgress ≤ freshProgress) then
+  if current && cachedSelf && decide (cachedProgress ≤ freshProgress) then
     recoverBusy cache (some confirmed) true
   else cache
 
@@ -72,7 +72,7 @@ theorem cancelled_read_cannot_readmit (cache : Cache) (old confirmed : Revision)
     (freshProgress cachedProgress : Nat) (progressIsCurrent : cachedProgress ≤ freshProgress)
     (worldIsCurrent : newer cache.view confirmed = false)
     (turnSource entrySource : Nat) (advanced : turnSource < confirmed.source) :
-    let published := publishSource cache confirmed true freshProgress cachedProgress
+    let published := publishSource cache confirmed true true freshProgress cachedProgress
     permitsAdmission false true (some turnSource) entrySource
       (finishBootstrap published old).view.source = false := by
   simpa [publishSource, progressIsCurrent,
@@ -80,9 +80,18 @@ theorem cancelled_read_cannot_readmit (cache : Cache) (old confirmed : Revision)
     old_turn_cannot_admit_after_expansion (some turnSource) entrySource confirmed.source advanced
 
 theorem newer_progress_blocks_source_publication (cache : Cache) (confirmed : Revision)
-    (current : Bool) (freshProgress cachedProgress : Nat) (newer : freshProgress < cachedProgress) :
-    publishSource cache confirmed current freshProgress cachedProgress = cache := by
+    (current cachedSelf : Bool) (freshProgress cachedProgress : Nat) (newer : freshProgress < cachedProgress) :
+    publishSource cache confirmed current cachedSelf freshProgress cachedProgress = cache := by
   simp [publishSource, Nat.not_le_of_lt newer]
+
+theorem cached_character_blocks_source_publication (cache : Cache) (confirmed : Revision)
+    (current : Bool) (freshProgress cachedProgress : Nat) :
+    publishSource cache confirmed current false freshProgress cachedProgress = cache := by
+  simp [publishSource]
+
+example :
+    publishSource startup ⟨19, 2, 1, false⟩ true true 10 10 =
+      ⟨⟨19, 2, 1, false⟩, false⟩ := by decide
 
 example :
     let retained : Cache := ⟨⟨19, 2, 1, false⟩, true⟩

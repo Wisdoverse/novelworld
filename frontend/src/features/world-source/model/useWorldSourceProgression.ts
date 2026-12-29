@@ -240,9 +240,16 @@ export function useWorldSourceProgression({ novelId, userId, progress, routeChap
     if (freshProgress.current_chapter < Math.max(source, automatic ? operation.originChapter ?? source : source)) {
       throw new UiMessageError({ key: "Reading progress is behind the world's current source. Restore progress before confirming." });
     }
-    if (hasNewerProgress(freshProgress) || hasNewerWorld(view, userId)) return;
+    const canPublish = () => {
+      const cached = queryClient.getQueryData<ReadingProgress>(progressKey);
+      // Identity changes do not advance last_read_at.
+      const characterMode = cached?.user_id === userId && cached.novel_id === novelId
+        && cached.reader_identity_type === 'character';
+      return isCurrent() && !characterMode && !hasNewerProgress(freshProgress) && !hasNewerWorld(view, userId);
+    };
+    if (!canPublish()) return;
     await cancelSynchronizationReads();
-    if (!isCurrent() || hasNewerProgress(freshProgress) || hasNewerWorld(view, userId)) return;
+    if (!canPublish()) return;
     publishSynchronization(operation, view, freshProgress, admittedChapter);
   };
 

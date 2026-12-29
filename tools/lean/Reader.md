@@ -82,11 +82,15 @@ revision. The model assumes cancellation prevents an earlier read for the
 same query key from writing back and that publication follows the final
 checks synchronously. Given a current successful admission, an older
 bootstrap cannot restore the source that let the same terminal turn admit
-again. A newer cached progress observation blocks publication. The witness
-keeps the bootstrap live and restores the old eligibility. The model does
-not describe network timing or durable writes.
+again. A newer cached progress observation blocks publication. Cached character
+mode also blocks publication at an equal timestamp because
+[`set_identity`](../../services/novel-service/src/infrastructure/persistence/pg_progress_repo.rs#L126-L147)
+does not update `last_read_at`. The model's `cachedSelf` accepts a
+same-scope self observation or the absence of a same-scope cached value.
+The witness keeps the bootstrap live and restores the old eligibility. The
+model does not describe network timing or durable writes.
 
-From the repository root, run:
+Run these checks from the repository root.
 
 ```bash
 lean -j1 -DwarningAsError=true tools/lean/WorldBusyRecovery.lean
