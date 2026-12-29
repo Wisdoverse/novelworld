@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { installStubs } from './stubs';
 import { GAME_RULE_TEMPLATE, NOVEL } from './fixtures';
-import { expectNoA11yViolations, settleAnimations } from './helpers';
+import { expectA11yWithSuccessToast, settleAnimations } from './helpers';
 
 test('create shared background first, then explicitly generate source D20 rules', async ({ page }) => {
   await installStubs(page);
@@ -62,7 +62,7 @@ test('create shared background first, then explicitly generate source D20 rules'
   await page.getByRole('button', { name: '系列管理' }).click();
   await expect(page.getByText('此系列的 D20 基础规则尚未生成。纯叙事模式可先使用共享背景。')).toBeVisible();
   await settleAnimations(page);
-  await expectNoA11yViolations(page);
+  await expectA11yWithSuccessToast(page, '已创建系列并关联《星海拾遗》');
   if (process.env.CAPTURE_DEFERRED_SERIES) {
     await page.getByRole('dialog').screenshot({ path: '../docs/evidence/deferred-series-rules.png' });
   }

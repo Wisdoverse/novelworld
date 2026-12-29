@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { installStubs } from './stubs';
 import { OPEN_WORLD } from './fixtures';
-import { expectNoHorizontalOverflow, settleAnimations, tabTo } from './helpers';
+import { expectNoHorizontalOverflow, settleAnimations, settleChatPanel, tabTo } from './helpers';
 
 // WCAG 1.4.10 reflow proxy at the 320px minimum target width. The assertion
 // measures every element's bounding rect, so body { overflow-x: hidden }
@@ -151,6 +151,7 @@ for (const viewport of [{ width: 320, height: 720 }, { width: 568, height: 320 }
     await drawer.getByRole('button', { name: /林晚/ }).click();
     const chat = page.getByRole('region', { name: '与 林晚 对话' });
     await settleAnimations(page);
+    await settleChatPanel(chat);
     const input = chat.getByRole('textbox');
     await tabTo(page, input);
     await input.fill('一条用于检查窄屏输入的消息');

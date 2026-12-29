@@ -1170,43 +1170,62 @@ mod causality_tests {
         assert_eq!(state.source_chapter_high_water().unwrap(), Some(4));
     }
 
+    fn check_choice_thread_history(legacy: bool) {
+        for previous in [
+            None,
+            Some(serde_json::json!({"status": "open", "origin": "canon", "description": "旧线"})),
+            Some(
+                serde_json::json!({"status": "resolved", "origin": "player", "description": "旧线"}),
+            ),
+            Some(serde_json::json!({"status": "open", "description": "旧线"})),
+        ] {
+            for status in [ThreadStatus::Open, ThreadStatus::Resolved] {
+                let mut state = state_with_player(Uuid::new_v4(), Uuid::new_v4());
+                if legacy {
+                    state.state["choices"] =
+                        serde_json::json!([{"chapter": 1, "choice": "前往城门"}]);
+                }
+                if let Some(previous) = &previous {
+                    state.state["threads"]["siege"] = previous.clone();
+                }
+                let node_id = Uuid::new_v4();
+                let mut change = transition("siege");
+                change.thread_changes[0].status = status;
+                assert!(state
+                    .apply_choice_transition(node_id, 1, 0, "前往城门", &change)
+                    .unwrap());
+                assert_eq!(
+                    state.state["threads"]["siege"],
+                    serde_json::json!({"status": status.to_str(), "origin": "player", "description": "新的事件线"})
+                );
+                let choices = state.state["choices"].as_array().unwrap();
+                assert_eq!(choices.len(), 1);
+                assert_eq!(choices[0]["node_id"], node_id.to_string());
+                assert_eq!(choices[0]["choice_index"], 0);
+                assert_eq!(choices[0]["choice"], "前往城门");
+
+                let committed = state.clone();
+                let replay_text = if legacy {
+                    "前往城门"
+                } else {
+                    "不同文本"
+                };
+                assert!(!state
+                    .apply_choice_transition(node_id, 1, 0, replay_text, &transition("other"))
+                    .unwrap());
+                assert_eq!(state, committed);
+            }
+        }
+    }
+
     #[test]
     fn generated_choice_thread_is_player_provenance_and_exact_replay_is_noop() {
-        let user_id = Uuid::new_v4();
-        let novel_id = Uuid::new_v4();
-        let node_id = Uuid::new_v4();
-        let mut state = state_with_player(user_id, novel_id);
-        state.state["threads"]["siege"] =
-            serde_json::json!({"status": "open", "origin": "canon", "description": "旧线"});
-        let change = transition("siege");
-        assert!(state
-            .apply_choice_transition(node_id, 1, 0, "前往城门", &change)
-            .unwrap());
-        assert_eq!(state.state["threads"]["siege"]["origin"], "player");
-        let committed = state.clone();
-        assert!(!state
-            .apply_choice_transition(node_id, 1, 0, "不同文本", &transition("other"))
-            .unwrap());
-        assert_eq!(state.state, committed.state);
-        assert_eq!(state.updated_at, committed.updated_at);
+        check_choice_thread_history(false);
     }
 
     #[test]
     fn legacy_choice_reconstruction_writes_player_thread_provenance() {
-        let user_id = Uuid::new_v4();
-        let novel_id = Uuid::new_v4();
-        let mut state = state_with_player(user_id, novel_id);
-        state.state["choices"] = serde_json::json!([{"chapter": 1, "choice": "前往城门"}]);
-        let node_id = Uuid::new_v4();
-        assert!(state
-            .apply_choice_transition(node_id, 1, 0, "前往城门", &transition("siege"))
-            .unwrap());
-        assert_eq!(state.state["threads"]["siege"]["origin"], "player");
-        let snapshot = state.state.clone();
-        assert!(!state
-            .apply_choice_transition(node_id, 1, 0, "前往城门", &transition("other"))
-            .unwrap());
-        assert_eq!(state.state, snapshot);
+        check_choice_thread_history(true);
     }
 
     #[test]
