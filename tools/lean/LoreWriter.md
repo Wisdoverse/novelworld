@@ -54,6 +54,29 @@ requested 59,089,376 bytes for the book and 59,043,136 for the long chapter.
 The planner still allocates its batches. These measurements exclude SQL,
 provider time, and cold starts.
 
+## Query ranking
+
+[LoreRank.lean](LoreRank.lean) models the ranking input for the
+[#1045 SQL trial](https://github.com/Wisdoverse/novelworld/issues/1045). The
+baseline is `b01e56a81dd41f1762b2420a6a6edff79af72cf7`. The trial adds
+`OFFSET 0` inside `ranked` after the chapter range restriction. The exact
+SQL literal contents have SHA-256
+`1302af9e3309b2455dc32587daf12a20c4805613b0ca04effbbf7d39032bbb65`.
+
+For a fixed ordered input, pure score, and admission predicate, scoring once
+before filtering gives the same ordered row/score pairs as filtering and
+scoring the retained rows again. The same deterministic rank function and
+limit give the same result. The examples catch an early limit and a strict
+threshold that drops ties. With one evaluation for each of `n` eligible rows
+and one more for each hit in the baseline plan, `n + hits ≤ 2n`.
+
+PostgreSQL specifies no order for rows tied on both score and chapter.
+A limit can select different rows at that boundary. The proof assumes pure
+scoring on the same input. Actual float bits, plan shape, evaluation counts,
+and latency require execution evidence.
+
+Run `lean -j1 -DwarningAsError=true tools/lean/LoreRank.lean`.
+
 ## Executable checks
 
 ```bash

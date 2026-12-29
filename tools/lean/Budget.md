@@ -38,12 +38,29 @@ seal or expiry check.
 
 Run the User domain quote tests with
 `cargo test --locked -p user-service --lib domain::entities::diagnostic_budget::tests`.
-The [receipt-history matrix](../../tests/integration/tests/diagnostic_budget.rs#L291)
+The [receipt-history matrix](../../tests/integration/tests/diagnostic_budget.rs#L294)
 compares the real PostgreSQL adapter against an independent ledger, while the
-[same-receipt settlement race](../../tests/integration/tests/diagnostic_budget.rs#L498)
+[same-receipt settlement race](../../tests/integration/tests/diagnostic_budget.rs#L501)
 exercises the lock boundary with two connections. Run with the disposable
 PostgreSQL setup in [CONTRIBUTING](../../CONTRIBUTING.md#backend) using
 `cargo test --locked -p integration-tests --test diagnostic_budget`.
+
+At `8550fff2`, the [adapter deadline](../../services/user-service/src/infrastructure/persistence/pg_diagnostic_budget.rs#L46-L50)
+wraps the reservation before pool acquisition. The
+[pool acquisition test](../../tests/integration/tests/diagnostic_budget.rs#L610)
+holds the only connection and advances Tokio time from just before to just
+after four seconds. It resumes the clock before querying the ledger.
+The test observes no charge or receipt after releasing the connection,
+then an exact first receipt for a distinct explicit attempt.
+
+The acknowledgement model leaves the serialized ledger step unchanged.
+The theorem identifies the committed grant and its exact quote, and keeps
+both totals within the registered limits. A missing acknowledgement fits
+both a request that never reached a ledger step and an unobserved successful
+commit. A delivered acknowledgement exposes its result. The concrete witness
+shows that a missing acknowledgement cannot establish exhaustion or rollback.
+The model assumes atomic steps and abstracts transport timing and work after
+the test's observations.
 
 ## Budgeted synchronous chat
 
@@ -186,7 +203,7 @@ transport retries, and provider semantic quality are outside this model. See
 [the contract parser](../../services/narrative-service/src/domain/services/narrative_engine.rs#L42-L80),
 and [the LLM adapter](../../services/narrative-service/src/infrastructure/llm/mod.rs#L31-L44).
 
-The [branch repair history matrix from #825](../../services/narrative-service/src/toctou_tests.rs#L3435)
+The [branch repair history matrix from #825](../../services/narrative-service/src/toctou_tests.rs#L3400)
 exercises the transition with bad contract replies, provider failures and late
 authority changes. Run
 `cargo test --locked -p narrative-service --lib toctou_tests::branch_generation_`.

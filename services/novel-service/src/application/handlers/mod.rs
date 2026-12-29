@@ -4,6 +4,7 @@ use futures::{stream, StreamExt};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
     sync::{
@@ -2937,55 +2938,40 @@ impl NovelCommandHandler {
                         }
                         let base_prompt =
                             canon_story_extractor::build_prompt(&title, &chunk, characters)?;
-                        // Live-provider robustness: the extraction LLM is
-                        // stochastic and can produce evidence excerpts that
-                        // violate the strict source-verbatim gate (contiguity,
-                        // truncation, punctuation normalization). The mock is
-                        // deterministic (never exercises this), so the strict
-                        // gate stays intact; a bounded retry lets a valid
-                        // stochastic pass land instead of failing a valid source.
-                        let mut last_error = None;
-                        let mut extraction = None;
-                        let mut prompt = base_prompt.clone();
-                        for attempt in 0..3 {
+                        let mut prompt = Cow::Borrowed(base_prompt.as_str());
+                        let mut attempt = 1;
+                        let extraction = loop {
                             let raw = llm_budget
                                 .chat_json(
                                     llm.as_ref(),
                                     user_id,
                                     NovelLlmTask::CanonExtraction,
-                                    &prompt,
+                                    prompt.as_ref(),
                                 )
                                 .await
                                 .map_err(CanonProviderFailed)?;
                             match parse(&raw) {
-                                Ok(parsed) => {
-                                    extraction = Some(parsed);
-                                    break;
-                                }
+                                Ok(parsed) => break parsed,
                                 Err(error) => {
                                     tracing::warn!(
                                         novel_id = %novel_id,
                                         chapter = chunk.chapter_number,
                                         chunk = chunk.chunk_index,
-                                        attempt = attempt + 1,
+                                        attempt,
                                         reason_code = error.reason_code(),
                                         "canonical extraction response failed validation"
                                     );
-                                    if attempt < 2 {
-                                        prompt =
-                                            canon_retry_prompt(&base_prompt, &error.to_string());
+                                    if attempt == 3 {
+                                        return Err(CanonValidationFailed(error.into()).into());
                                     }
-                                    last_error = Some(error);
+                                    prompt = Cow::Owned(canon_retry_prompt(
+                                        &base_prompt,
+                                        &error.to_string(),
+                                    ));
+                                    attempt += 1;
                                 }
                             }
-                        }
-                        let extraction = extraction.ok_or_else(|| {
-                            CanonValidationFailed(
-                                last_error
-                                    .expect("a failed extraction has a validation error")
-                                    .into(),
-                            )
-                        })?;
+                        };
                         let extraction_json = serde_json::to_string(&extraction)
                             .map_err(|error| CanonCheckpointFailed(error.into()))?;
                         if !canon_repo
@@ -4857,6 +4843,7 @@ mod reading_progress_handler_tests {
     struct CallLog {
         entries: Arc<Mutex<Vec<String>>>,
         renewals: Arc<Mutex<VecDeque<Result<bool>>>>,
+        checkpoint_saved: Arc<tokio::sync::Notify>,
     }
 
     impl CallLog {
@@ -5195,6 +5182,7 @@ mod reading_progress_handler_tests {
                 .lock()
                 .unwrap()
                 .push(checkpoint.extraction_json.to_owned());
+            self.calls.checkpoint_saved.notify_one();
             Ok(true)
         }
         async fn insert_import(&self, model: &CanonStoryModel, attempt: i64) -> Result<bool> {
@@ -6341,7 +6329,46 @@ mod reading_progress_handler_tests {
 
         const CANON_SOURCE: &str = "The bell rang. Tessa closed the gate. The hall fell quiet.";
         const CANON_EXCERPT: &str = "Tessa closed the gate.";
-        const REJECTED_EXCERPTS: [&str; 3] = ["Rain fell.", "The dog barked.", "Tessa left."];
+        const UNREAD_EXCERPT: &str = "Tessa closed the gate. The hall fell quiet.";
+
+        struct CanonRejection {
+            response: String,
+            code: &'static str,
+            reason: &'static str,
+        }
+
+        fn canon_rejections() -> [CanonRejection; 5] {
+            let evidence = |excerpt| CanonRejection {
+                response: canon_response(excerpt, true),
+                code: "evidence_mismatch",
+                reason: "evidence excerpt must be a source-verbatim substring",
+            };
+            [
+                evidence("Rain fell."),
+                evidence("The dog barked."),
+                evidence("Tessa left."),
+                CanonRejection {
+                    response: "{!".into(),
+                    code: "json_syntax",
+                    reason: "chunk JSON is invalid: key must be a string at line 1 column 2",
+                },
+                CanonRejection {
+                    response: canon_response(CANON_EXCERPT, false),
+                    code: "shape_invalid",
+                    reason: "ending presence must match FINAL_CHUNK",
+                },
+            ]
+        }
+
+        fn short_canon_histories(
+            rejections: &[CanonRejection],
+        ) -> impl Iterator<Item = Vec<&CanonRejection>> {
+            std::iter::once(vec![])
+                .chain(rejections.iter().map(|first| vec![first]))
+                .chain(rejections.iter().flat_map(move |first| {
+                    rejections.iter().map(move |second| vec![first, second])
+                }))
+        }
 
         struct ScriptedCanonLlm {
             responses: Mutex<VecDeque<Result<String>>>,
@@ -6361,9 +6388,9 @@ mod reading_progress_handler_tests {
             }
         }
 
-        fn canon_response(excerpt: &str) -> Result<String> {
+        fn canon_response(excerpt: &str, final_chunk: bool) -> String {
             let evidence = serde_json::json!({"excerpt": excerpt, "confidence": 0.9});
-            Ok(serde_json::json!({
+            serde_json::json!({
                 "arc": {
                     "key": "gate",
                     "title": "The gate",
@@ -6380,16 +6407,25 @@ mod reading_progress_handler_tests {
                     "state": "Tessa finished closing the gate.",
                     "evidence": evidence,
                 }],
-                "ending": {"summary": "The gate is closed.", "evidence": evidence},
+                "ending": final_chunk.then(|| serde_json::json!({
+                    "summary": "The gate is closed.", "evidence": evidence,
+                })),
             })
-            .to_string())
+            .to_string()
         }
 
         async fn run_canon_chunk_script(
-            responses: Vec<Result<String>>,
-            expected_dispatches: usize,
+            rejections: &[&CanonRejection],
+            terminal: Option<Result<String>>,
         ) -> Result<()> {
-            let expected_unread = responses.len() - expected_dispatches;
+            let expected_dispatches = rejections.len() + usize::from(terminal.is_some());
+            let unread_reply = canon_response(UNREAD_EXCERPT, true);
+            let responses = rejections
+                .iter()
+                .map(|rejection| Ok(rejection.response.clone()))
+                .chain(terminal)
+                .chain([Ok(unread_reply.clone())])
+                .collect();
             let novel = pending_novel();
             let chapters = [Chapter::new(novel.id, 1, None, CANON_SOURCE.into())];
             let characters = [Character::new(
@@ -6403,9 +6439,15 @@ mod reading_progress_handler_tests {
                 stage: ImportStage::Enriched,
                 attempt: 2,
             };
+            let plan = canon_story_extractor::build_scan_plan(&chapters).unwrap();
+            let [chunk] = plan.as_slice() else {
+                panic!("expected one Canon chunk");
+            };
+            let initial =
+                canon_story_extractor::build_prompt(&novel.title, chunk, &characters).unwrap();
             let (mut handler, calls) = command_handler(novel.clone(), Vec::new());
             let llm = Arc::new(ScriptedCanonLlm {
-                responses: Mutex::new(responses.into()),
+                responses: Mutex::new(responses),
                 prompts: Mutex::default(),
             });
             let canon_repo = Arc::new(TestCanonStoryModelRepository {
@@ -6431,16 +6473,17 @@ mod reading_progress_handler_tests {
 
             let prompts = llm.prompts.lock().unwrap();
             assert_eq!(prompts.len(), expected_dispatches, "Canon chunk dispatches");
-            let (initial, retries) = prompts.split_first().unwrap();
-            assert!(initial.contains(CANON_SOURCE));
-            assert!(!initial.contains("CORRECTION REQUIRED"));
-            let expected_correction = format!(
-                "{initial}\n\nCORRECTION REQUIRED: the previous response was rejected because invalid canonical extraction: evidence excerpt must be a source-verbatim substring. Return a completely new JSON object. Fix that validation error; copy every evidence excerpt directly from SOURCE."
-            );
-            for retry in retries {
+            assert!(prompts[0].contains(CANON_SOURCE));
+            assert!(!prompts[0].contains("CORRECTION REQUIRED"));
+            assert_eq!(prompts[0], initial);
+            for (retry, rejection) in prompts[1..].iter().zip(rejections) {
+                let reason = rejection.reason;
+                let expected = format!(
+                    "{initial}\n\nCORRECTION REQUIRED: the previous response was rejected because invalid canonical extraction: {reason}. Return a completely new JSON object. Fix that validation error; copy every evidence excerpt directly from SOURCE."
+                );
                 assert!(
-                    retry == &expected_correction,
-                    "incorrect Canon correction prompt"
+                    retry == &expected,
+                    "incorrect Canon correction prompt for {reason}"
                 );
             }
             assert_eq!(
@@ -6448,11 +6491,8 @@ mod reading_progress_handler_tests {
                 4 - expected_dispatches
             );
             let unread = llm.responses.lock().unwrap();
-            assert_eq!(unread.len(), expected_unread);
-            let valid = canon_response(CANON_EXCERPT).unwrap();
-            for reply in unread.iter() {
-                assert_eq!(reply.as_ref().unwrap(), &valid);
-            }
+            assert_eq!(unread.len(), 1);
+            assert_eq!(unread[0].as_ref().unwrap(), &unread_reply);
 
             let checkpoints = canon_repo.saved_checkpoints.lock().unwrap();
             let model = canon_repo.model.lock().unwrap();
@@ -6464,18 +6504,20 @@ mod reading_progress_handler_tests {
                     "insert-model",
                     "complete",
                 ]);
-                let [checkpoint] = checkpoints.as_slice() else {
-                    panic!("expected one accepted Canon checkpoint");
-                };
-                let checkpoint: canon_story_extractor::ChunkExtraction =
-                    serde_json::from_str(checkpoint).unwrap();
-                assert_eq!(checkpoint.arc.evidence.excerpt, CANON_EXCERPT);
-                assert_eq!(checkpoint.events.len(), 1);
-                assert_eq!(checkpoint.events[0].evidence.excerpt, CANON_EXCERPT);
-                assert_eq!(checkpoint.ending.unwrap().evidence.excerpt, CANON_EXCERPT);
+                let expected: canon_story_extractor::ChunkExtraction =
+                    serde_json::from_str(&canon_response(CANON_EXCERPT, true)).unwrap();
+                assert_eq!(
+                    checkpoints.as_slice(),
+                    [serde_json::to_string(&expected).unwrap()]
+                );
 
                 let model = model.as_ref().unwrap();
                 assert_eq!(model.novel_id, novel.id);
+                assert_eq!(model.model_version, 1);
+                assert_eq!(
+                    model.prompt_version,
+                    canon_story_extractor::CANON_EXTRACTION_PROMPT_VERSION
+                );
                 assert_eq!(model.content.arcs.len(), 1);
                 assert_eq!(model.content.events.len(), 1);
                 let expected = [SourceCitation {
@@ -6497,16 +6539,156 @@ mod reading_progress_handler_tests {
             result
         }
 
+        const SCAN_ORDER_EVENTS: [&str; 3] = [
+            "Tessa opened the outer gate.",
+            "Tessa raised the bridge.",
+            "Tessa sealed the keep.",
+        ];
+
+        #[derive(Default)]
+        struct GatedCanonScan {
+            releases: [tokio::sync::Notify; 3],
+            grouping: Mutex<Option<serde_json::Value>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmPort for GatedCanonScan {
+            async fn chat_json(&self, _: Uuid, task: NovelLlmTask, prompt: &str) -> Result<String> {
+                assert!(matches!(task, NovelLlmTask::CanonExtraction));
+                if let Some((_, input)) = prompt.split_once("\nSELECTION_INPUT:\n") {
+                    let mut grouping = self.grouping.lock().unwrap();
+                    assert!(grouping.is_none());
+                    *grouping = Some(serde_json::from_str(input)?);
+                    return Ok(r#"{"groups":[[0],[1],[2]]}"#.into());
+                }
+                assert!(
+                    !prompt.contains("CORRECTION REQUIRED"),
+                    "invalid scripted chunk"
+                );
+                let index = SCAN_ORDER_EVENTS
+                    .iter()
+                    .position(|excerpt| prompt.contains(excerpt))
+                    .expect("chunk includes its original marker");
+                self.releases[index].notified().await;
+                let mut reply: serde_json::Value =
+                    serde_json::from_str(&canon_response(SCAN_ORDER_EVENTS[index], index == 2))?;
+                reply["events"][0]["summary"] = SCAN_ORDER_EVENTS[index].into();
+                Ok(reply.to_string())
+            }
+        }
+
+        #[tokio::test]
+        async fn canon_scan_restores_source_order_after_unordered_checkpoints() {
+            for order in [[0, 1, 2], [1, 0, 2]] {
+                let novel = pending_novel();
+                let mut source = String::new();
+                for excerpt in &SCAN_ORDER_EVENTS[..2] {
+                    source.push_str(excerpt);
+                    source.push_str(&"x".repeat(16_000 - excerpt.len()));
+                }
+                source.push_str(SCAN_ORDER_EVENTS[2]);
+                let chapters = [Chapter::new(novel.id, 1, None, source)];
+                let characters = [Character::new(
+                    novel.id,
+                    "Tessa".into(),
+                    CharacterRole::Protagonist,
+                )];
+                let claim = ImportClaim {
+                    novel_id: novel.id,
+                    user_id: novel.user_id,
+                    stage: ImportStage::Enriched,
+                    attempt: 2,
+                };
+                let (mut handler, calls) = command_handler(novel.clone(), Vec::new());
+                let llm = Arc::new(GatedCanonScan::default());
+                let canon = Arc::new(TestCanonStoryModelRepository {
+                    expect_latest: true,
+                    expected_import_attempt: Some(claim.attempt),
+                    saved_checkpoints: Mutex::default(),
+                    model: Mutex::new(None),
+                    calls: calls.clone(),
+                });
+                let handler = Arc::get_mut(&mut handler).unwrap();
+                handler.llm = llm.clone();
+                handler.canon_repo = canon.clone();
+                handler.novel_repo = Arc::new(TestNovelRepository {
+                    expected_completion_attempt: Some(claim.attempt),
+                    novel: novel.clone(),
+                    readers: HashSet::new(),
+                    calls,
+                });
+                let mut scan = Box::pin(handler.complete_canon_async(
+                    &novel,
+                    &chapters,
+                    &characters,
+                    &claim,
+                    Arc::new(ImportLlmDispatchBudget::new(4)),
+                ));
+                for (completed, &index) in order[..2].iter().enumerate() {
+                    llm.releases[index].notify_one();
+                    tokio::select! {
+                        result = &mut scan => panic!("scan ended before checkpoint {index}: {result:?}"),
+                        saved = tokio::time::timeout(
+                            std::time::Duration::from_secs(2), canon.calls.checkpoint_saved.notified(),
+                        ) => saved.expect("released chunk checkpoint"),
+                    }
+                    let checkpoints = canon.saved_checkpoints.lock().unwrap();
+                    assert_eq!(checkpoints.len(), completed + 1);
+                    let saved: canon_story_extractor::ChunkExtraction =
+                        serde_json::from_str(&checkpoints[completed]).unwrap();
+                    assert_eq!(saved.events[0].evidence.excerpt, SCAN_ORDER_EVENTS[index]);
+                    assert!(llm.grouping.lock().unwrap().is_none());
+                }
+                llm.releases[2].notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(2), scan)
+                    .await
+                    .expect("final chunk and grouping")
+                    .unwrap();
+                let checkpoints = canon.saved_checkpoints.lock().unwrap();
+                assert_eq!(
+                    checkpoints.len(),
+                    4,
+                    "three chunks and one grouping checkpoint"
+                );
+                let last: canon_story_extractor::ChunkExtraction =
+                    serde_json::from_str(&checkpoints[2]).unwrap();
+                assert_eq!(last.events[0].evidence.excerpt, SCAN_ORDER_EVENTS[2]);
+                let grouping = llm.grouping.lock().unwrap();
+                let groups = grouping.as_ref().unwrap()["source_chunks"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(groups.len(), 3);
+                let model = canon.model.lock().unwrap();
+                let events = &model.as_ref().unwrap().content.events;
+                assert_eq!(events.len(), 3);
+                for (index, excerpt) in SCAN_ORDER_EVENTS.into_iter().enumerate() {
+                    let chunk = &groups[index];
+                    assert_eq!(chunk["chapter_number"], 1);
+                    assert_eq!(
+                        chunk["chunk_index"], index,
+                        "grouping source order for {order:?}"
+                    );
+                    assert_eq!(chunk["candidates"][0]["index"], index);
+                    assert_eq!(chunk["candidates"][0]["summary"], excerpt);
+                    assert_eq!(chunk["candidates"][0]["evidence_excerpt"], excerpt);
+                    assert_eq!(events[index].id, format!("event-{}", index + 1));
+                    assert_eq!(events[index].sequence, i32::try_from(index).unwrap() + 1);
+                    assert_eq!(events[index].summary, excerpt);
+                    assert_eq!(
+                        events[index].evidence.provenance,
+                        [SourceCitation {
+                            chapter_number: 1,
+                            excerpt: excerpt.into(),
+                        }]
+                    );
+                }
+            }
+        }
+
         #[tokio::test]
         async fn canon_chunk_accepts_verbatim_response_within_three_dispatches() {
-            for rejections in [0, 1, 2] {
-                let responses = REJECTED_EXCERPTS[..rejections]
-                    .iter()
-                    .copied()
-                    .chain([CANON_EXCERPT])
-                    .map(canon_response)
-                    .collect();
-                run_canon_chunk_script(responses, rejections + 1)
+            for history in short_canon_histories(&canon_rejections()) {
+                run_canon_chunk_script(&history, Some(Ok(canon_response(CANON_EXCERPT, true))))
                     .await
                     .unwrap();
             }
@@ -6514,14 +6696,13 @@ mod reading_progress_handler_tests {
 
         #[tokio::test]
         async fn canon_chunk_stops_after_three_rejections() {
-            for first in REJECTED_EXCERPTS {
-                for second in REJECTED_EXCERPTS {
-                    for third in REJECTED_EXCERPTS {
-                        let responses = [first, second, third, CANON_EXCERPT]
-                            .into_iter()
-                            .map(canon_response)
-                            .collect();
-                        let error = run_canon_chunk_script(responses, 3).await.unwrap_err();
+            let rejections = canon_rejections();
+            for first in &rejections {
+                for second in &rejections {
+                    for third in &rejections {
+                        let error = run_canon_chunk_script(&[first, second, third], None)
+                            .await
+                            .unwrap_err();
                         let failure = error.downcast_ref::<CanonValidationFailed>().unwrap();
                         assert_eq!(
                             failure.to_string(),
@@ -6531,10 +6712,10 @@ mod reading_progress_handler_tests {
                             .0
                             .downcast_ref::<canon_story_extractor::CanonExtractionError>()
                             .unwrap();
-                        assert_eq!(validation.reason_code(), "evidence_mismatch");
+                        assert_eq!(validation.reason_code(), third.code);
                         assert_eq!(
                             validation.to_string(),
-                            "invalid canonical extraction: evidence excerpt must be a source-verbatim substring"
+                            format!("invalid canonical extraction: {}", third.reason)
                         );
                     }
                 }
@@ -6543,24 +6724,11 @@ mod reading_progress_handler_tests {
 
         #[tokio::test]
         async fn canon_chunk_stops_on_provider_failure() {
-            let rejection_histories = std::iter::once(vec![])
-                .chain(REJECTED_EXCERPTS.map(|excerpt| vec![excerpt]))
-                .chain(
-                    REJECTED_EXCERPTS
-                        .into_iter()
-                        .flat_map(|first| REJECTED_EXCERPTS.map(|second| vec![first, second])),
-                );
-            for history in rejection_histories {
-                let dispatch = history.len() + 1;
-                let message = format!("connection reset at dispatch {dispatch}");
+            for history in short_canon_histories(&canon_rejections()) {
+                let message = format!("connection reset at dispatch {}", history.len() + 1);
                 let transport =
                     std::io::Error::new(std::io::ErrorKind::ConnectionReset, message.clone());
-                let responses = history
-                    .into_iter()
-                    .map(canon_response)
-                    .chain([Err(transport.into()), canon_response(CANON_EXCERPT)])
-                    .collect();
-                let error = run_canon_chunk_script(responses, dispatch)
+                let error = run_canon_chunk_script(&history, Some(Err(transport.into())))
                     .await
                     .unwrap_err();
                 let failure = error.downcast_ref::<CanonProviderFailed>().unwrap();
