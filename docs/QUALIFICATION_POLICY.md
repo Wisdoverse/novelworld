@@ -639,6 +639,12 @@ provider response or stderr capture. Exclusive 0600 writes and the existing
 cleanup synchronization provide the stated persistence boundary; no independent
 hard filesystem fsync deadline is claimed.
 
+During a journey, each service's parsed response-model markers must extend
+the last accepted sequence for that container ID. A changed ID starts a new
+sequence. A shortened or changed prefix fails collection. This compares
+parsed observations only and cannot establish what the service emitted
+between captures.
+
 Exclusive creation and file/directory fsync of `Started` precede deployment or
 provider work. Any existing ledger, including an empty or truncated file,
 prohibits reuse. The supported cold release provisions the single durable

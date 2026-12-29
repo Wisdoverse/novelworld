@@ -14,7 +14,7 @@ use crate::domain::repositories::{
 };
 use crate::domain::services::narrative_transition::NarrativeTransition;
 
-use super::ensure_choice_projection_consistent;
+use super::{ensure_choice_projection_consistent, pg_world_state_repo::WorldStateRow};
 
 // ─── NarrativeNode persistence ──────────────────────────────────────────────
 
@@ -201,7 +201,7 @@ impl UserChoiceRepository for PgUserChoiceRepository {
         .execute(&mut *transaction)
         .await?;
 
-        let state_row = sqlx::query_as::<_, ChoiceWorldStateRow>(
+        let state_row = sqlx::query_as::<_, WorldStateRow>(
             r#"
             SELECT user_id, novel_id, state, updated_at
             FROM world_states
@@ -493,24 +493,5 @@ impl PlayerChapterRepository for PgPlayerChapterRepository {
         .fetch_optional(&self.pool)
         .await?;
         row.map(PlayerChapter::try_from).transpose()
-    }
-}
-
-#[derive(Debug, FromRow)]
-struct ChoiceWorldStateRow {
-    user_id: Uuid,
-    novel_id: Uuid,
-    state: serde_json::Value,
-    updated_at: DateTime<Utc>,
-}
-
-impl From<ChoiceWorldStateRow> for WorldState {
-    fn from(row: ChoiceWorldStateRow) -> Self {
-        Self {
-            user_id: row.user_id,
-            novel_id: row.novel_id,
-            state: row.state,
-            updated_at: row.updated_at,
-        }
     }
 }

@@ -161,4 +161,76 @@ example : (run 3 (initial false) [.claim, .fail 1, .claim, .fail 2, .claim, .fai
 example : run 3 (initial false) [.claim, .enrich 1, .expire, .enrich 1, .claim] =
     ⟨.live, .enriched, 1, false⟩ := by decide
 
+-- One fixed prepublication workload. A key denotes a matching, accepted checkpoint.
+structure Recovery where
+  lease : State
+  committed : List Nat
+  dispatched : List Nat
+
+inductive RecoveryAction where
+  | expire | claim | lose
+  | request (key : Nat)
+  | commit (token key : Nat)
+
+def recover (cap : Nat) (r : Recovery) : RecoveryAction → Recovery
+  | .expire => { r with lease := step cap r.lease .expire }
+  | .claim => { r with lease := step cap r.lease .claim }
+  | .lose => r
+  | .request key =>
+      if key ∈ r.committed then r else { r with dispatched := key :: r.dispatched }
+  | .commit token key =>
+      if owns r.lease token ∧ r.lease.stage = .enriched then
+        { r with committed := key :: r.committed }
+      else r
+
+theorem expired_checkpoint_owner_can_commit (expired : r.lease.job = .expired)
+    (enriched : r.lease.stage = .enriched) :
+    (recover cap r (.commit r.lease.attempt key)).committed = key :: r.committed := by
+  simp [recover, owns, expired, enriched]
+
+theorem checkpoint_requires_enriched (stage : r.lease.stage ≠ .enriched) :
+    recover cap r (.commit token key) = r := by
+  simp [recover, stage]
+
+theorem takeover_fences_checkpoint (expired : r.lease.job = .expired)
+    (room : r.lease.attempt < cap) :
+    recover cap (recover cap r .claim) (.commit r.lease.attempt key) = recover cap r .claim := by
+  simp [recover, step, claimable, owns, expired, room]
+
+theorem recovery_preserves_reuse (cap : Nat) (r : Recovery) (key : Nat)
+    (committed : key ∈ r.committed) (actions : List RecoveryAction) :
+    let resumed := actions.foldl (recover cap) r
+    key ∈ resumed.committed ∧ resumed.dispatched.count key = r.dispatched.count key := by
+  induction actions generalizing r with
+  | nil => exact ⟨committed, rfl⟩
+  | cons action rest ih =>
+    have preserve : key ∈ (recover cap r action).committed ∧
+        (recover cap r action).dispatched.count key = r.dispatched.count key := by
+      cases action with
+      | expire | claim | lose => exact ⟨committed, rfl⟩
+      | request requested =>
+        by_cases same : requested = key
+        · subst requested
+          simp [recover, committed]
+        · by_cases cached : requested ∈ r.committed <;>
+            simp [recover, cached, committed, same]
+      | commit token saved =>
+        by_cases guard : owns r.lease token ∧ r.lease.stage = .enriched <;>
+          simp [recover, guard, committed]
+    exact ⟨(ih _ preserve.1).1, (ih _ preserve.1).2.trans preserve.2⟩
+
+theorem checkpoint_commit_suppresses_recovery (owned : owns r.lease token)
+    (enriched : r.lease.stage = .enriched) (actions : List RecoveryAction) :
+    let resumed := actions.foldl (recover cap) (recover cap r (.commit token key))
+    resumed.dispatched.count key = r.dispatched.count key := by
+  have stored : key ∈ (recover cap r (.commit token key)).committed := by
+    simp [recover, owned, enriched]
+  simpa [recover, owned, enriched] using
+    (recovery_preserves_reuse cap (recover cap r (.commit token key)) key stored actions).2
+
+-- A dispatch and worker loss before the durable checkpoint commit permit a repeat.
+example :
+    (([.request 7, .lose, .expire, .claim, .request 7] : List RecoveryAction).foldl
+      (recover 3) ⟨⟨.live, .enriched, 1, false⟩, [], []⟩).dispatched = [7, 7] := by decide
+
 end Import

@@ -70,6 +70,41 @@ rejection. The client suite checks replay status 401 and 403 separately.
 pnpm test src/entities/narrative/api.test.ts src/widgets/world-dashboard/ui/WorldDashboard.test.tsx src/shared/api/client.test.ts
 ```
 
+## Successful source recovery
+
+[WorldBusyRecovery.lean](./WorldBusyRecovery.lean) also models #1058.
+The [pre-fix hook](https://github.com/Wisdoverse/novelworld/blob/e9415c492ecdc81bfeb1198fbd08b74f44639807/frontend/src/features/world-source/model/useWorldSourceProgression.ts#L225-L237)
+published a successful source recovery while an older open-world read could
+still finish. The [current hook](../../frontend/src/features/world-source/model/useWorldSourceProgression.ts)
+cancels the exact progress, open-world and world-state queries before
+publication, then rechecks reader and route, progress freshness, and world
+revision. The model assumes cancellation prevents an earlier read for the
+same query key from writing back and that publication follows the final
+checks synchronously. Given a current successful admission, an older
+bootstrap cannot restore the source that let the same terminal turn admit
+again. A newer cached progress observation blocks publication. Cached character
+mode also blocks publication at an equal timestamp because
+[`set_identity`](../../services/novel-service/src/infrastructure/persistence/pg_progress_repo.rs#L126-L147)
+does not update `last_read_at`. The model's `cachedSelf` accepts a
+same-scope self observation or the absence of a same-scope cached value.
+The direct and receipt paths compare the four-digit UTC calendar prefix
+and the right-padded nanosecond fraction. The service emits no fraction
+or three, six, or nine digits followed by `Z`. The model assumes a valid
+calendar prefix that orders whole seconds and a fraction below one second.
+It proves that comparing the two components agrees with comparing the
+full instants. The hook tests cover the wire representation and
+preserve a same-scope cached character when a receipt supplies self.
+These timestamps order observed snapshots rather than database commits.
+The witness keeps the bootstrap live and restores the old eligibility. The
+model does not describe network timing or durable writes.
+
+Run these checks from the repository root.
+
+```bash
+lean -j1 -DwarningAsError=true tools/lean/WorldBusyRecovery.lean
+pnpm --dir frontend test src/features/world-source/model/useWorldSourceProgression.test.tsx
+```
+
 ## Displayed authority and chat revision
 
 [ReaderAuthority.lean](./ReaderAuthority.lean) follows
@@ -93,6 +128,17 @@ the character count, trim equality, and disallowed-control result from
 decoded text. It assumes decoded and structurally validated world data,
 well-formed identifiers, correctly scoped repository reads, and the world
 fingerprint as an opaque identity.
+
+The [world action form](../../frontend/src/features/world-action/ui/WorldActionForm.tsx)
+at `78e55dca3e674431849724c21dbc1979c17e6846` applies a separate display
+gate to investigation events. `investigation_event_citations` assumes a
+decoded view with chapter numbers, a matching admitted event ID, and the
+scheduled or delayed status predicate. It proves that a displayed event
+needs both citation lists to be nonempty and every chapter on both sides
+within the effective high water. The `[2, 3]` witness rejects a future
+citation even after a valid prefix. The model omits backend and ingestion
+validation. Run `pnpm test src/features/world-action/ui/WorldActionForm.test.tsx`
+from `frontend` for the rendered option regression.
 
 The Agent
 [`chat_stream_with_expected` and `chat_with_expected`](../../services/agent-service/src/application/handlers/mod.rs)
@@ -188,6 +234,52 @@ cargo test --locked -p novel-service --lib application::handlers::reading_progre
 The command uses the merged matrix from #865. At the source sync revision,
 its cases are in `relationships_require_exact_full_progress_and_recheck_after_io`
 and `non_ready_novel_never_reads_or_exposes_relationships`.
+
+## Existing-row initialization
+
+[ReaderProgressFirst.lean](./ReaderProgressFirst.lean) covers the #1057
+comparison at source revision `b5d063fe71068b6af90424dd5147e515dd50a891`.
+The ordinary route calls `get_or_create`. The repository inserts with
+`ON CONFLICT DO NOTHING`, then issues a separate SELECT. A read-first
+shortcut returns the first observed row when it exists. Saved progress
+already uses a read-only lookup.
+[Repository](https://github.com/Wisdoverse/novelworld/blob/b5d063fe71068b6af90424dd5147e515dd50a891/services/novel-service/src/infrastructure/persistence/pg_progress_repo.rs#L20-L59)
+and [handler](https://github.com/Wisdoverse/novelworld/blob/b5d063fe71068b6af90424dd5147e515dd50a891/services/novel-service/src/application/handlers/mod.rs#L3881-L3903)
+
+The model fixes the user and novel key and starts with an existing row
+observed by the first SELECT. It takes the scoped row at initialization
+as input. In the blocked cases, READ COMMITTED and the observed wait
+on the writer supply the resolved row. A held lock with no write leaves
+the row as it was. The model assumes successful statements and no later
+same-key write before the final SELECT. IDs and timestamps are opaque
+values. The row includes chapter, identity kind, display name, character
+ID, deviation mode, and both timestamps.
+
+`same_row_iff_preserved` proves that stock returns the first row exactly
+when the row at initialization still equals it.
+`same_row_after_resolution` covers rollback and lock-only schedules.
+A commit must preserve every returned field for the observations to agree. A committed deletion initializes chapter 1
+with self reader identity, a fresh row ID, and the supplied deviation mode.
+Both timestamps take the attempt time. The fresh ID distinguishes the
+replacement even when the other fields match. `inserted_iff_absent`
+records that separate effect. The witnesses include a rewind and an
+identity switch at the same chapter.
+[Chapter update](https://github.com/Wisdoverse/novelworld/blob/b5d063fe71068b6af90424dd5147e515dd50a891/services/novel-service/src/infrastructure/persistence/pg_progress_repo.rs#L61-L96)
+and [identity update](https://github.com/Wisdoverse/novelworld/blob/b5d063fe71068b6af90424dd5147e515dd50a891/services/novel-service/src/infrastructure/persistence/pg_progress_repo.rs#L125-L162)
+
+The #1057 PostgreSQL replay supplies the lock evidence. The INSERT waited
+on a held rewind, identity update, or deletion while the ordinary SELECT
+saw the prior committed row. The row-only control completed under the
+held lock. The table SHARE control blocked the INSERT. The Lean model
+takes these observations as assumptions. SQL scheduling, database errors,
+deadlines, chapter availability, and later handler reads remain outside
+its scope. [#1057](https://github.com/Wisdoverse/novelworld/issues/1057)
+
+Run the focused check with the pinned Lean toolchain.
+
+```bash
+lean -j1 -DwarningAsError=true tools/lean/ReaderProgressFirst.lean
+```
 
 ## Source drift
 
