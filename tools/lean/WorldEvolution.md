@@ -48,6 +48,27 @@ cargo test --locked -p narrative-service --lib source_admission_keeps_prior_loca
 The [source admission suite](../../services/narrative-service/src/domain/entities/world_source.rs#L373-L729)
 checks append order, changed citations for known IDs, and legacy chronology.
 
+## Bounded character selection
+
+[WorldActors.lean](./WorldActors.lean) checks that appending eligible,
+previously unselected candidates preserves the selection bound, uniqueness,
+and eligibility over an arbitrary ordered list. The four-slot witness
+excludes the fifth living candidate. The model supplies the candidate
+order and eligibility. It does not derive goal rotation, source evidence,
+or the successful-turn validation rules.
+
+Checked against `6083bc70b58dc56009f262a910fa3127bb7eba5e` for
+[`active_character_agents`](../../services/narrative-service/src/domain/entities/world_session.rs#L1488).
+The executable test checks explicit ordered prompt and event IDs for
+direct and goal targets, dead and overlapping candidates, and rotating
+goal fill. A fifth living actor is rejected by the parser, and stored
+transition validation rejects both an extra and a missing actor without
+changing the world.
+
+```bash
+cargo test --locked -p narrative-service --lib bounded_actor_selection_controls_prompt_and_stored_events
+```
+
 ## Frozen D20 checks and movement
 
 [WorldEvolutionCheck.lean](WorldEvolutionCheck.lean) uses integer Euclidean
@@ -62,7 +83,7 @@ the complete stored check and rejects substituting one for the other.
 Settlement can produce template fallback from pending and always retains
 a resolved adjudication. See
 [`ActionCheck`, settlement and resolution](../../services/narrative-service/src/domain/entities/game_rules.rs#L378-L576)
-and [the completion equality check](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L495-L570).
+and [the completion equality check](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L476-L551).
 
 [WorldEvolutionRead.lean](WorldEvolutionRead.lean) follows [the chapter resolver at 00364e54](https://github.com/Wisdoverse/novelworld/blob/00364e54eaaf14c91c7343afb99e2a884caa5edf/services/narrative-service/src/application/handlers/mod.rs#L3031-L3080).
 An eligible stored choice or continuation takes precedence. An extended world
@@ -117,13 +138,13 @@ A supplied chapter must equal the effective chapter in either schema.
 Replay of the full completed trace from a checkpoint produces the same
 projected world as the original serial run. The fold uses each stored
 transition and retains its exact frozen check record, with no new generation
-or roll. The repository's [journal query](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L687-L715)
+or roll. The repository's [journal query](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L668-L696)
 returns the latest bounded page of completed turns in ascending order.
 Replay needs the full segment after its checkpoint. The model covers one
 source segment, and source admission requires a new checkpoint or the
 exact corresponding admission event. In arbitrary interleavings, a
 reader observes only the operations scoped to that user and novel.
-[A status read](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L186-L237)
+[A status read](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L167-L218)
 looks up the scoped key, returns only status, relevant projection state and
 the source high-water, and leaves both world and status stores unchanged.
 The API checks ownership and saved progress before the read and rechecks
@@ -275,3 +296,20 @@ implementation boundaries.
 
 [Whole-event source authority](./WorldAuthority.md) covers the earlier Novel
 projection that supplies source definitions and events to this admission step.
+
+## Series source draft prefill
+
+[WorldDraftLocale.lean](./WorldDraftLocale.lean) also models
+[`fillSourceBackground`](../../frontend/src/features/novel-world-series/ui/WorldSeriesDialog.tsx)
+at `78e55dca3e674431849724c21dbc1979c17e6846`. The two laws describe a
+response in the same mounted dialog. The scope flag represents the current
+principal and create mode. The source must still match the request, and the
+current text must equal the text captured at dispatch. Editing and then
+restoring the original text satisfies that equality. The model tracks
+current text and selection values, with no edit history.
+
+From `frontend`, run
+`pnpm test src/features/novel-world-series/ui/WorldSeriesDialog.test.tsx`.
+The held-response test varies source and text independently and verifies
+that an eligible response fills the field without creating or confirming
+a series. The model does not cover navigation, authentication, or storage.

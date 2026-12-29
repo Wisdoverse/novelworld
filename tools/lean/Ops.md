@@ -73,6 +73,35 @@ cargo test --locked -p llm-client --lib client::retry_log_tests::retry_log_field
 cargo test --locked -p llm-client --lib client::retry_log_tests::retry_log_omits_query_bearing_provider_url -- --exact
 ```
 
+## Marked cold restore before migration
+
+[OpsRestore.lean](OpsRestore.lean) follows #1015 at source revision
+`8ac5751e9a45957a13401c5c451556706cb98839`.
+Both the [cold checkout](../../infra/docker/release.sh#L582-L585) and the
+[ordinary checkout](../../infra/docker/release.sh#L666-L669) require a
+successful, empty [Git status](../../infra/docker/release.sh#L112-L117)
+before and after checkout. A failed inspection with empty output
+satisfied the earlier output-only guard.
+
+For a marked cold restore with no current or previous manifest, assume
+qualification scope, PostgreSQL cache mode, a matching validated marker,
+and successful earlier checkout, pull, and preflight checks.
+The [restore commands](../../infra/docker/release.sh#L593-L610) stop the
+seven managed services with a 120-second timeout, sync the marker, start
+PostgreSQL, and attempt migration in that order. The model assumes
+serialized calls that abort the remaining sequence on failure. For any
+successful prefix it records the first failed call, with no later calls.
+A migration attempt requires all three preceding commands to have
+returned successfully. A failed stop may leave some services stopped.
+The model excludes actual quiescence, persistence, retry effects, and
+the later sync that follows marker removal.
+
+Run `tests/e2e/release_state_drill.sh` from a disposable full-history
+checkout without a secrets file. The drill checks status failures on
+both sides of checkout and uses command doubles for the order and retry
+histories. Run `lean -DwarningAsError=true tools/lean/OpsRestore.lean`
+for the model in isolation.
+
 ## Cold adoption summary
 
 [OpsAdoption.lean](OpsAdoption.lean) follows
