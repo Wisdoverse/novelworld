@@ -275,3 +275,24 @@ implementation boundaries.
 
 [Whole-event source authority](./WorldAuthority.md) covers the earlier Novel
 projection that supplies source definitions and events to this admission step.
+
+## Bounded character selection
+
+[WorldActors.lean](./WorldActors.lean) checks that appending eligible,
+previously unselected candidates preserves the selection bound, uniqueness,
+and eligibility over an arbitrary ordered list. The four-slot witness
+excludes the fifth living candidate. The model supplies the candidate
+order and eligibility. It does not derive goal rotation, source evidence,
+or the successful-turn validation rules.
+
+Checked against `6083bc70b58dc56009f262a910fa3127bb7eba5e` for
+[`active_character_agents`](../../services/narrative-service/src/domain/entities/world_session.rs#L1488).
+The executable test checks explicit ordered prompt and event IDs for
+direct and goal targets, dead and overlapping candidates, and rotating
+goal fill. A fifth living actor is rejected by the parser, and stored
+transition validation rejects both an extra and a missing actor without
+changing the world.
+
+```bash
+cargo test --locked -p narrative-service --lib bounded_actor_selection_controls_prompt_and_stored_events
+```
