@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   refetchNovels: vi.fn(),
   refetchCatalog: vi.fn(),
   retryNovel: vi.fn(),
+  attachNovel: vi.fn(),
   navigate: vi.fn(),
 }));
 
@@ -37,7 +38,7 @@ vi.mock('@/entities/novel', () => ({
   }),
   useDeleteNovel: () => ({ mutate: vi.fn() }),
   useRetryNovel: () => ({ mutate: mocks.retryNovel, isPending: false, variables: undefined }),
-  useAttachNovel: () => ({ mutateAsync: vi.fn(), isPending: false, variables: undefined }),
+  useAttachNovel: () => ({ mutateAsync: mocks.attachNovel, isPending: false, variables: undefined }),
 }));
 
 vi.mock('@/features/auth', () => ({
@@ -71,6 +72,7 @@ describe('ShelfPage contracts', () => {
     mocks.refetchNovels.mockReset();
     mocks.refetchCatalog.mockReset();
     mocks.retryNovel.mockReset();
+    mocks.attachNovel.mockReset();
     mocks.navigate.mockReset();
     vi.mocked(toast.error).mockReset();
   });
@@ -119,20 +121,31 @@ describe('ShelfPage contracts', () => {
     await waitFor(() => expect(document.activeElement).toBe(opener));
   });
 
-  it('shows ready books already on the shelf without allowing a second attachment', () => {
+  it.each([false, true])('shows shelf membership by ID with duplicate titles = %s', async (sameTitle) => {
+    const title = sameTitle ? '已加入' : '新书';
     mocks.novels = [{
       id: 'mine', title: '已加入', status: 'ready', total_chapters: 2,
       updated_at: '2026-01-01T00:00:00Z',
     }];
-    mocks.catalog = [
+    const catalog = [
       mocks.novels[0],
-      { id: 'other', title: '新书', status: 'ready', total_chapters: 3 },
+      { id: 'other', title, status: 'ready', total_chapters: 3 },
     ];
+    mocks.catalog = sameTitle ? [...catalog].reverse() : catalog;
     render(<ShelfPage />);
     fireEvent.click(screen.getByRole('button', { name: '打开共享书库' }));
-
-    expect(screen.getByRole('button', { name: '《已加入》已在书架' }).hasAttribute('disabled')).toBe(true);
-    expect(screen.getByRole('button', { name: '将《新书》加入书架' }).hasAttribute('disabled')).toBe(false);
+    const saved = screen.getByRole('button', { name: '《已加入》已在书架' });
+    const add = screen.getByRole('button', { name: `将《${title}》加入书架` });
+    expect(screen.getAllByRole('button', { name: /已在书架|加入书架/ }))
+      .toEqual(sameTitle ? [add, saved] : [saved, add]);
+    expect(saved.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(saved);
+    expect(mocks.attachNovel).not.toHaveBeenCalled();
+    expect(add.hasAttribute('disabled')).toBe(false);
+    fireEvent.click(add);
+    await waitFor(() => expect(mocks.attachNovel).toHaveBeenCalledExactlyOnceWith({
+      novelId: 'other', deviationMode: 'canon',
+    }));
   });
 
   it('keeps the remove action visible and keyboard reachable on a ready novel', () => {

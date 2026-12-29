@@ -259,6 +259,10 @@ cargo test --workspace --exclude integration-tests
 cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -D warnings
 ```
 
+Run `cargo test --locked -p novel-service --test canon_grounding_auth` to
+check authorization status and cache headers on Novel routes. Compare
+Content-Type and exact response bytes when changing an HTTP error.
+
 Run `cargo test --locked -p llm-client retry_delay_cannot_outlive_the_total_deadline`
 to check chat and embedding backoff over loopback HTTP. The paused Tokio clock
 advances after each route accepts a retry. A separate zero-delay retry confirms
@@ -433,7 +437,8 @@ stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
 
-In `repository_contracts`, use `delete_fixture_user` for terminal teardown
+In `repository_contracts`, use `insert_test_user` for standard user setup.
+Use `delete_fixture_user` for terminal teardown
 of one fixture user. Keep deletions that exercise product behavior and any
 deletion followed by another operation explicit.
 
@@ -717,7 +722,10 @@ the home start button to exercise navigation. These checks cover route
 selection and initial mode in jsdom.
 
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
-changes. Run the PostgreSQL/Redis integration suite when changing persistence,
+changes. Wait for mounted toast and chat entry states before accessibility or
+geometry checks. Check transient notices through scan completion.
+
+Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:
 
 ```bash
