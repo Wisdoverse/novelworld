@@ -117,21 +117,18 @@ Add one concise immutable comment for that event or decision.
 Before deleting an obsolete comment, preserve unique audit and no-rerun evidence.
 Before deletion, migrate inbound links.
 
-See [issue #1010](https://github.com/Wisdoverse/novelworld/issues/1010) to
-reproduce the 184 fix-prefixed commit subjects at the #847 history cutoff.
+Start with the [historical repair index](https://github.com/Wisdoverse/novelworld/issues/847).
+[#992](https://github.com/Wisdoverse/novelworld/issues/992) checks the 100 questions in #762.
+[#1000](https://github.com/Wisdoverse/novelworld/issues/1000) covers 50 more records from #767.
+[#1010](https://github.com/Wisdoverse/novelworld/issues/1010) reconstructs the 184 lowercase
+fix subjects at the #847 cutoff. [#1018](https://github.com/Wisdoverse/novelworld/issues/1018)
+checks the 29 records labeled corrective in #803. The #1010 list overlaps
+#992 and #1000. The #1018 pairs fall outside all three lists.
 
-Start with the
-[historical repair evidence index](https://github.com/Wisdoverse/novelworld/issues/847).
-See [issue #992](https://github.com/Wisdoverse/novelworld/issues/992) to
-check the 100 questions in #762 against the original commits, their first
-parents and the bounded tests or replays.
 Record new evidence in the owning issue. Preserve the original commit and its
 parent. Name the predicate and its witness. Record the evidence class, bounds,
 and a counterexample or negative control. Keep mixed items open until each
 predicate has evidence.
-See [issue #1000](https://github.com/Wisdoverse/novelworld/issues/1000) for
-50 additional historical records from #767, spanning features, policy, and
-repairs. The records do not claim universal coverage.
 
 During the current private rapid-iteration phase,
 [human acceptance is not required](./docs/QUALIFICATION_POLICY.md#rapid-iteration-acceptance).
