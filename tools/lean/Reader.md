@@ -189,6 +189,52 @@ The command uses the merged matrix from #865. At the source sync revision,
 its cases are in `relationships_require_exact_full_progress_and_recheck_after_io`
 and `non_ready_novel_never_reads_or_exposes_relationships`.
 
+## Existing-row initialization
+
+[ReaderProgressFirst.lean](./ReaderProgressFirst.lean) covers the #1057
+comparison at source revision `b5d063fe71068b6af90424dd5147e515dd50a891`.
+The ordinary route calls `get_or_create`. The repository inserts with
+`ON CONFLICT DO NOTHING`, then issues a separate SELECT. A read-first
+shortcut returns the first observed row when it exists. Saved progress
+already uses a read-only lookup.
+[Repository](https://github.com/Wisdoverse/novelworld/blob/b5d063fe71068b6af90424dd5147e515dd50a891/services/novel-service/src/infrastructure/persistence/pg_progress_repo.rs#L20-L59)
+and [handler](https://github.com/Wisdoverse/novelworld/blob/b5d063fe71068b6af90424dd5147e515dd50a891/services/novel-service/src/application/handlers/mod.rs#L3881-L3903)
+
+The model fixes the user and novel key and starts with an existing row
+observed by the first SELECT. It takes the scoped row at initialization
+as input. In the blocked cases, READ COMMITTED and the observed wait
+on the writer supply the resolved row. A held lock with no write leaves
+the row as it was. The model assumes successful statements and no later
+same-key write before the final SELECT. IDs and timestamps are opaque
+values. The row includes chapter, identity kind, display name, character
+ID, deviation mode, and both timestamps.
+
+`same_row_iff_preserved` proves that stock returns the first row exactly
+when the row at initialization still equals it.
+`same_row_after_resolution` covers rollback and lock-only schedules.
+A commit must preserve every returned field for the observations to agree. A committed deletion initializes chapter 1
+with self reader identity, a fresh row ID, and the supplied deviation mode.
+Both timestamps take the attempt time. The fresh ID distinguishes the
+replacement even when the other fields match. `inserted_iff_absent`
+records that separate effect. The witnesses include a rewind and an
+identity switch at the same chapter.
+[Chapter update](https://github.com/Wisdoverse/novelworld/blob/b5d063fe71068b6af90424dd5147e515dd50a891/services/novel-service/src/infrastructure/persistence/pg_progress_repo.rs#L61-L96)
+and [identity update](https://github.com/Wisdoverse/novelworld/blob/b5d063fe71068b6af90424dd5147e515dd50a891/services/novel-service/src/infrastructure/persistence/pg_progress_repo.rs#L125-L162)
+
+The #1057 PostgreSQL replay supplies the lock evidence. The INSERT waited
+on a held rewind, identity update, or deletion while the ordinary SELECT
+saw the prior committed row. The row-only control completed under the
+held lock. The table SHARE control blocked the INSERT. The Lean model
+takes these observations as assumptions. SQL scheduling, database errors,
+deadlines, chapter availability, and later handler reads remain outside
+its scope. [#1057](https://github.com/Wisdoverse/novelworld/issues/1057)
+
+Run the focused check with the pinned Lean toolchain.
+
+```bash
+lean -j1 -DwarningAsError=true tools/lean/ReaderProgressFirst.lean
+```
+
 ## Source drift
 
 Compare each linked owner against the sync revision when changing its guards.
