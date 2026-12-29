@@ -256,6 +256,10 @@ cargo test --workspace --exclude integration-tests
 cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -D warnings
 ```
 
+Run `cargo test --locked -p novel-service --test canon_grounding_auth` to
+check authorization status and cache headers on Novel routes. Compare
+Content-Type and exact response bytes when changing an HTTP error.
+
 Run `cargo test --locked -p llm-client retry_delay_cannot_outlive_the_total_deadline`
 to check chat and embedding backoff over loopback HTTP. The paused Tokio clock
 advances after each route accepts a retry. A separate zero-delay retry confirms
