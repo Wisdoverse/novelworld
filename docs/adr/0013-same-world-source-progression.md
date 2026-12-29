@@ -134,7 +134,11 @@ Implementation checks: Narrative source-domain/TOCTOU tests, Novel
 `world_source_http` against disposable PostgreSQL, integration
 `repository_contracts` source/turn lock tests, frontend
 `world-source-progression.spec.ts`, and `release_state_drill.sh`.
-`core_reader_loop.sh` exercises real service HTTP source 1 → 2, a subsequent
+`core_reader_loop.sh` compares the complete admitted and reopened world views
+at the same source step (#1016). The comparison ignores object key order and
+formatting while preserving arrays and scalar types. Later reads return the
+current view, which may have changed after an intervening turn.
+The drill exercises real service HTTP source 1 → 2, a subsequent
 source event outcome, exact operation replay after restart, export and erasure
 using the existing synthetic provider. `E2E_CONTAINER_PREFIX` scopes its Docker
 operations for an isolated local fixture; the default CI topology remains

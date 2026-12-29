@@ -133,6 +133,32 @@ struct AcquiredTurn {
     user_message: String,
 }
 
+impl AcquiredTurn {
+    fn completion_messages(&self, response: String) -> (ChatMessage, ChatMessage) {
+        let user_message = ChatMessage::new(
+            self.claim.user_id,
+            self.claim.character_id,
+            self.claim.novel_id,
+            "user".into(),
+            self.user_message.clone(),
+            self.claim.reader_identity.clone(),
+            Some(self.claim.chapter_context),
+        )
+        .with_turn_id(self.claim.id);
+        let character_message = ChatMessage::new(
+            self.claim.user_id,
+            self.claim.character_id,
+            self.claim.novel_id,
+            "character".into(),
+            response,
+            self.claim.reader_identity.clone(),
+            Some(self.claim.chapter_context),
+        )
+        .with_turn_id(self.claim.id);
+        (user_message, character_message)
+    }
+}
+
 struct ChatAdmission {
     _permit: OwnedSemaphorePermit,
     active_users: Arc<Mutex<HashSet<Uuid>>>,
@@ -1125,6 +1151,38 @@ impl AgentCommandHandler {
         Ok(context)
     }
 
+    async fn prepare_turn(
+        &self,
+        turn: &AcquiredTurn,
+    ) -> Result<(TurnLease, Vec<(String, String)>)> {
+        let mut lease = TurnLease::start(
+            self.memory_manager.chat_repo.clone(),
+            turn.claim.id,
+            turn.attempt,
+        );
+        let context = match lease.run(self.build_turn_prompt(turn)).await {
+            Some(Ok(context)) => context,
+            Some(Err(error)) => {
+                self.fail_claim(turn, "context_error").await;
+                return Err(AgentRequestError::Unavailable(error).into());
+            }
+            None => {
+                self.fail_claim(turn, "lease_lost").await;
+                return Err(AgentRequestError::Unavailable(anyhow::anyhow!(
+                    "Chat turn lease was lost"
+                ))
+                .into());
+            }
+        };
+        if let Err(error) =
+            confirm_chat_reading_lease(turn, &mut lease, self.reading_context.as_ref()).await
+        {
+            self.fail_claim(turn, "reading_context_changed").await;
+            return Err(error.into());
+        }
+        Ok((lease, context))
+    }
+
     async fn fail_claim(&self, turn: &AcquiredTurn, failure_code: &'static str) {
         if let Err(error) = self
             .memory_manager
@@ -1192,31 +1250,7 @@ impl AgentCommandHandler {
             TurnStart::Acquired(turn) => turn,
         };
 
-        let mut lease = TurnLease::start(
-            self.memory_manager.chat_repo.clone(),
-            turn.claim.id,
-            turn.attempt,
-        );
-        let context = match lease.run(self.build_turn_prompt(&turn)).await {
-            Some(Ok(context)) => context,
-            Some(Err(error)) => {
-                self.fail_claim(&turn, "context_error").await;
-                return Err(AgentRequestError::Unavailable(error).into());
-            }
-            None => {
-                self.fail_claim(&turn, "lease_lost").await;
-                return Err(AgentRequestError::Unavailable(anyhow::anyhow!(
-                    "Chat turn lease was lost"
-                ))
-                .into());
-            }
-        };
-        if let Err(error) =
-            confirm_chat_reading_lease(&turn, &mut lease, self.reading_context.as_ref()).await
-        {
-            self.fail_claim(&turn, "reading_context_changed").await;
-            return Err(error.into());
-        }
+        let (mut lease, context) = self.prepare_turn(&turn).await?;
         let upstream = match lease.run(self.llm.chat_stream(user_id, context)).await {
             Some(Ok(stream)) => stream,
             Some(Err(error)) => {
@@ -1348,26 +1382,7 @@ impl AgentCommandHandler {
                 return;
             }
 
-            let user_message = ChatMessage::new(
-                turn.claim.user_id,
-                turn.claim.character_id,
-                turn.claim.novel_id,
-                "user".into(),
-                turn.user_message.clone(),
-                turn.claim.reader_identity.clone(),
-                Some(turn.claim.chapter_context),
-            )
-            .with_turn_id(turn.claim.id);
-            let character_message = ChatMessage::new(
-                turn.claim.user_id,
-                turn.claim.character_id,
-                turn.claim.novel_id,
-                "character".into(),
-                response,
-                turn.claim.reader_identity.clone(),
-                Some(turn.claim.chapter_context),
-            )
-            .with_turn_id(turn.claim.id);
+            let (user_message, character_message) = turn.completion_messages(response);
 
             match lease
                 .run(memory_manager.chat_repo.complete_turn(
@@ -1493,31 +1508,7 @@ impl AgentCommandHandler {
             TurnStart::Acquired(turn) => turn,
         };
 
-        let mut lease = TurnLease::start(
-            self.memory_manager.chat_repo.clone(),
-            turn.claim.id,
-            turn.attempt,
-        );
-        let context = match lease.run(self.build_turn_prompt(&turn)).await {
-            Some(Ok(context)) => context,
-            Some(Err(error)) => {
-                self.fail_claim(&turn, "context_error").await;
-                return Err(AgentRequestError::Unavailable(error).into());
-            }
-            None => {
-                self.fail_claim(&turn, "lease_lost").await;
-                return Err(AgentRequestError::Unavailable(anyhow::anyhow!(
-                    "Chat turn lease was lost"
-                ))
-                .into());
-            }
-        };
-        if let Err(error) =
-            confirm_chat_reading_lease(&turn, &mut lease, self.reading_context.as_ref()).await
-        {
-            self.fail_claim(&turn, "reading_context_changed").await;
-            return Err(error.into());
-        }
+        let (mut lease, context) = self.prepare_turn(&turn).await?;
         let response = match lease.run(self.llm.chat_messages(user_id, context)).await {
             Some(Ok(response))
                 if !response.trim().is_empty()
@@ -1589,26 +1580,7 @@ impl AgentCommandHandler {
             return Err(error.into());
         }
 
-        let user_message = ChatMessage::new(
-            turn.claim.user_id,
-            turn.claim.character_id,
-            turn.claim.novel_id,
-            "user".into(),
-            turn.user_message.clone(),
-            turn.claim.reader_identity.clone(),
-            Some(turn.claim.chapter_context),
-        )
-        .with_turn_id(turn.claim.id);
-        let character_message = ChatMessage::new(
-            turn.claim.user_id,
-            turn.claim.character_id,
-            turn.claim.novel_id,
-            "character".into(),
-            response.clone(),
-            turn.claim.reader_identity.clone(),
-            Some(turn.claim.chapter_context),
-        )
-        .with_turn_id(turn.claim.id);
+        let (user_message, character_message) = turn.completion_messages(response.clone());
         match lease
             .run(self.memory_manager.chat_repo.complete_turn(
                 &turn.claim,

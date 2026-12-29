@@ -65,6 +65,30 @@ The test controls the ordering with SQL expiry and completed calls.
 The same suite's `durable_import_claim_is_recoverable_and_attempt_fenced`
 checks recovery with a superseded token. See [Import.tla](../model-check/Import.tla).
 
+### Canon checkpoint recovery
+
+The checkpoint model was checked against source revision
+`635e30654623ba9bab3f8f4adbdd750e6e47c808`.
+[Complete Canon](../../services/novel-service/src/application/handlers/mod.rs)
+looks up and revalidates chunk and grouping checkpoints before dispatch.
+[The checkpoint repository](../../services/novel-service/src/infrastructure/persistence/canon_story_model_pg_repo.rs)
+matches the novel, model, prompt, chapter, chunk and source. Its
+`save_import_checkpoint` locks the in-progress job at the requested
+attempt and enriched stage, writes the replacement and commits.
+
+In `Import.lean`, a key denotes an accepted matching checkpoint for
+one novel and a fixed workload before publication. Keys abstract matching
+and validation. Expiry alone leaves the current token eligible to save.
+Takeover increments the attempt and fences it. After a successful commit,
+any modeled sequence of requests, losses, claims and saves adds no
+dispatch for that key. A missing key permits a new dispatch, as the
+dispatch-before-commit loss example shows.
+
+[#1012](https://github.com/Wisdoverse/novelworld/issues/1012) owns the
+separate worker-process replay and its four retained-checkpoint cases.
+The model excludes deletion, changed inputs, scheduling, transport and
+provider behavior.
+
 ## World turns and pending projection recovery
 
 [WorldTurn.lean](./WorldTurn.lean) keeps separate journal and world clock

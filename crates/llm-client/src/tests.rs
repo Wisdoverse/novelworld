@@ -1178,46 +1178,43 @@ fn embedding_honors_retry_after_and_records_exact_attempts() {
     server.join().unwrap();
     assert_eq!(response.embedding, vec![0.25, 0.75]);
     let rendered = handle.render();
-    assert_eq!(
-        metric_value(
-            &rendered,
+    let metrics: [(_, &[_], _); 4] = [
+        (
             "novelworld_embedding_attempts_total",
             &[
                 ("provider", "test"),
                 ("model", "embedding-model"),
                 ("status", "provider_error"),
             ],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_embedding_attempts_total",
             &[
                 ("provider", "test"),
                 ("model", "embedding-model"),
                 ("status", "success"),
             ],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_embedding_retries_total",
             &[("reason", "provider_error")],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_embedding_requests_total",
             &[("status", "success")],
+            1.0,
         ),
-        1.0
-    );
+    ];
+    for (name, labels, expected) in metrics {
+        assert_eq!(
+            metric_value(&rendered, name, labels),
+            expected,
+            "{name} {labels:?}"
+        );
+    }
     assert!(!rendered
         .lines()
         .any(|line| { line.starts_with("novelworld_llm_") && line.contains("embedding") }));
@@ -1394,11 +1391,12 @@ fn provider_metrics_count_logical_requests_attempts_usage_and_stream_terminals()
                 .await
                 .unwrap();
 
+            let stream_request = || {
+                ChatRequest::new(crate::LlmOperation::CharacterChat, "deepseek/model")
+                    .max_tokens(1_024)
+            };
             let events = client
-                .chat_stream(
-                    ChatRequest::new(crate::LlmOperation::CharacterChat, "deepseek/model")
-                        .max_tokens(1_024),
-                )
+                .chat_stream(stream_request())
                 .await
                 .unwrap()
                 .collect::<Vec<_>>()
@@ -1408,13 +1406,7 @@ fn provider_metrics_count_logical_requests_attempts_usage_and_stream_terminals()
                 [Ok(ChatStreamEvent::Delta(text)), Ok(ChatStreamEvent::Finished)] if text == "hello"
             ));
 
-            let mut dropped = client
-                .chat_stream(
-                    ChatRequest::new(crate::LlmOperation::CharacterChat, "deepseek/model")
-                        .max_tokens(1_024),
-                )
-                .await
-                .unwrap();
+            let mut dropped = client.chat_stream(stream_request()).await.unwrap();
             assert!(matches!(
                 dropped.next().await,
                 Some(Ok(ChatStreamEvent::Delta(text))) if text == "partial"
@@ -1422,10 +1414,7 @@ fn provider_metrics_count_logical_requests_attempts_usage_and_stream_terminals()
             drop(dropped);
 
             let missing = client
-                .chat_stream(
-                    ChatRequest::new(crate::LlmOperation::CharacterChat, "deepseek/model")
-                        .max_tokens(1_024),
-                )
+                .chat_stream(stream_request())
                 .await
                 .unwrap()
                 .collect::<Vec<_>>()
@@ -1433,10 +1422,7 @@ fn provider_metrics_count_logical_requests_attempts_usage_and_stream_terminals()
             assert!(missing.into_iter().any(|item| item.is_err()));
 
             let provider_error = client
-                .chat_stream(
-                    ChatRequest::new(crate::LlmOperation::CharacterChat, "deepseek/model")
-                        .max_tokens(1_024),
-                )
+                .chat_stream(stream_request())
                 .await
                 .unwrap()
                 .collect::<Vec<_>>()
@@ -1453,178 +1439,130 @@ fn provider_metrics_count_logical_requests_attempts_usage_and_stream_terminals()
     );
 
     let rendered = handle.render();
-    assert_eq!(
-        metric_value(
-            &rendered,
-            "novelworld_llm_usage_reports_total",
-            &[("operation", "canon_extraction"), ("status", "present")]
-        ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
-            "novelworld_llm_usage_reports_total",
-            &[("operation", "canon_extraction"), ("status", "missing")]
-        ),
-        0.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
-            "novelworld_llm_requests_total",
-            &[("operation", "canon_extraction"), ("status", "success")]
-        ),
-        1.0
-    );
     let usage_key = crate::usage_key_fingerprint("key");
-    assert_eq!(
-        metric_value(
-            &rendered,
+    let metrics: [(_, &[_], _); 19] = [
+        (
+            "novelworld_llm_usage_reports_total",
+            &[("operation", "canon_extraction"), ("status", "present")],
+            1.0,
+        ),
+        (
+            "novelworld_llm_usage_reports_total",
+            &[("operation", "canon_extraction"), ("status", "missing")],
+            0.0,
+        ),
+        (
+            "novelworld_llm_requests_total",
+            &[("operation", "canon_extraction"), ("status", "success")],
+            1.0,
+        ),
+        (
             "novelworld_llm_requests_started_total",
             &[("operation", "character_extraction")],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_attempts_total",
             &[
                 ("operation", "canon_extraction"),
-                ("status", "empty_json_mode")
+                ("status", "empty_json_mode"),
             ],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_retries_total",
             &[
                 ("operation", "canon_extraction"),
-                ("reason", "json_mode_fallback")
+                ("reason", "json_mode_fallback"),
             ],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_tokens_total",
             &[("operation", "canon_extraction"), ("type", "input")],
+            12.0,
         ),
-        12.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_attempts_total",
             &[
                 ("operation", "character_extraction"),
-                ("status", "rate_limited")
+                ("status", "rate_limited"),
             ],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_attempts_total",
             &[("operation", "character_extraction"), ("status", "success")],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_retries_total",
             &[("operation", "character_extraction")],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_tokens_total",
             &[
                 ("operation", "character_extraction"),
-                ("type", "cached_input")
+                ("type", "cached_input"),
             ],
+            4.0,
         ),
-        4.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_billable_tokens_total",
             &[
                 ("operation", "character_extraction"),
                 ("class", "uncached_input"),
-                ("usage_key", usage_key.as_str())
+                ("usage_key", usage_key.as_str()),
             ],
+            6.0,
         ),
-        6.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_usage_reports_total",
             &[("operation", "branch_generation"), ("status", "missing")],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_requests_total",
             &[("operation", "narrative_transition"), ("status", "error")],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_stream_setup_duration_seconds_count",
             &[("operation", "character_chat"), ("status", "success")],
+            4.0,
         ),
-        4.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_first_token_duration_seconds_count",
             &[("operation", "character_chat")],
+            3.0,
         ),
-        3.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_requests_total",
             &[("operation", "character_chat"), ("status", "success")],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_requests_total",
             &[
                 ("operation", "character_chat"),
-                ("status", "consumer_dropped")
+                ("status", "consumer_dropped"),
             ],
+            1.0,
         ),
-        1.0
-    );
-    assert_eq!(
-        metric_value(
-            &rendered,
+        (
             "novelworld_llm_requests_total",
             &[("operation", "character_chat"), ("status", "stream_error")],
+            2.0,
         ),
-        2.0
-    );
+    ];
+    for (name, labels, expected) in metrics {
+        assert_eq!(
+            metric_value(&rendered, name, labels),
+            expected,
+            "{name} {labels:?}"
+        );
+    }
 }
 
 #[test]
@@ -1655,6 +1593,30 @@ fn sse_decoder_is_invariant_at_every_byte_split() {
             .await;
             let actual: Result<Vec<_>> = results.into_iter().collect();
             assert_eq!(actual.unwrap(), expected, "byte split {split}");
+        }
+
+        let lone_cr_at_eof = &transcript[..transcript.len() - 1];
+        for bytes in [transcript.as_slice(), lone_cr_at_eof] {
+            for first in 0..=bytes.len() {
+                for second in first..=bytes.len() {
+                    let results = decode(
+                        vec![
+                            bytes[..first].to_vec(),
+                            bytes[first..second].to_vec(),
+                            bytes[second..].to_vec(),
+                        ],
+                        test_parser,
+                    )
+                    .await;
+                    let actual: Result<Vec<_>> = results.into_iter().collect();
+                    assert_eq!(
+                        actual.unwrap(),
+                        expected,
+                        "splits {first}, {second} of {} bytes",
+                        bytes.len()
+                    );
+                }
+            }
         }
     });
 }
