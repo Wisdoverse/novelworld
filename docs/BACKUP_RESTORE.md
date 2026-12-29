@@ -193,6 +193,15 @@ The scripted restore procedure, in order:
    supply a newer artifact, pass its verified manifest to `--newer-artifact`.
    Keep services stopped if the evidence is incomplete. The account decision
    file supplies no canonical erasure evidence.
+   Before invoking the restore, check that each `erase` line contains the
+   literal `erase`, one ASCII space, and one lowercase UUID. Remove trailing
+   spaces and put comments on separate lines starting with `#`. The current
+   parser can silently ignore text after a space following the UUID. Treat
+   such a line as malformed and give each uncovered account its own
+   decision line. An offline test of exact-field parsing is tracked in
+   [#1093](https://github.com/Wisdoverse/novelworld/issues/1093). Releasing
+   a changed restore script requires a fresh scale rehearsal under
+   [Recovery targets](#recovery-targets).
    Missing, duplicate, or unknown account decisions block restore.
    **Erased subjects must never be served.** The restored database records each
    decision with
