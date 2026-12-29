@@ -510,6 +510,14 @@ original samples. The difference measures the observation path under shared
 local load. It cannot isolate a network hop or establish a product speedup,
 live-provider performance, or qualification.
 
+[Local measurement #1074](https://github.com/Wisdoverse/novelworld/issues/1074)
+could not attribute the direct path's latency to individual phases. In
+scored batch 3, lane 7, the mock provider's recorded duration exceeded the
+caller's generation span. The instrumented arm stopped after 144 checks,
+before saving the overrun size. A loopback test showed that the caller can
+finish before the mock records its response. The remaining 14 positions
+were descriptive controls only. They cannot restore the comparison.
+
 The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
 used release services from `9ef74fb` and an observing proxy between Narrative
 and Novel. Each batch opened eight fresh timelines. The run excluded one
