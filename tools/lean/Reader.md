@@ -87,6 +87,14 @@ mode also blocks publication at an equal timestamp because
 [`set_identity`](../../services/novel-service/src/infrastructure/persistence/pg_progress_repo.rs#L126-L147)
 does not update `last_read_at`. The model's `cachedSelf` accepts a
 same-scope self observation or the absence of a same-scope cached value.
+The direct and receipt paths compare the four-digit UTC calendar prefix
+and the right-padded nanosecond fraction. The service emits no fraction
+or three, six, or nine digits followed by `Z`. The model assumes a valid
+calendar prefix that orders whole seconds and a fraction below one second.
+It proves that comparing the two components agrees with comparing the
+full instants. The hook tests cover the wire representation and
+preserve a same-scope cached character when a receipt supplies self.
+These timestamps order observed snapshots rather than database commits.
 The witness keeps the bootstrap live and restores the old eligibility. The
 model does not describe network timing or durable writes.
 

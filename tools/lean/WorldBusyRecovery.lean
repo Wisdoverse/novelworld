@@ -98,4 +98,14 @@ example :
     permitsAdmission false true (some 1) 1 (finishBootstrap retained startup.view).view.source =
       true := by decide
 
+-- The UTC calendar prefix orders whole seconds. A right-padded fraction is in nanoseconds.
+theorem utc_order (leftSecond rightSecond leftFraction rightFraction : Nat)
+    (leftBound : leftFraction < 1000000000) (rightBound : rightFraction < 1000000000) :
+    (leftSecond < rightSecond ∨
+      (leftSecond = rightSecond ∧ leftFraction < rightFraction)) ↔
+    leftSecond * 1000000000 + leftFraction < rightSecond * 1000000000 + rightFraction := by
+  omega
+
+example : 123100000 / 1000000 = 123100001 / 1000000 ∧ 123100000 < 123100001 := by decide
+
 end WorldBusyRecovery
