@@ -43,11 +43,30 @@ push containing that terminal frame and a delimiter-terminated invalid
 UTF-8 line still fails immediately. This is the existing boundary for
 chunk equivalence on malformed input.
 
-Run the [client tests](../../crates/llm-client/src/tests.rs) to check the
-byte splits, mixed delimiters, frame limit, terminal failure boundary, and
-cumulative usage behavior.
+## Complete delimiter traces
+
+The partition proof checks the decoder at `ad6afbfd5cae5776111c542d335cd9420664f1f9`.
+Its source blob is `f0b49e800b85a05c5ba6de1d84a221ced5e4cc43`.
+
+`completed_partition_has_the_same_cuts` relates every finite completed scan
+of any sequence of pieces to the deterministic EOF scan of their concatenation.
+The cuts record line lengths and delimiter widths in order. Both scans leave
+the same unconsumed suffix. A cut found before EOF keeps its width under any
+suffix. An empty push leaves EOF pending, so a CR can still join a later LF.
+The examples check that join and a final lone CR separately.
+
+These laws model byte classification and delimiter handling. Event equivalence
+assumes the same raw input, deterministic frame handling, successful validation,
+and the same terminal rules. The model permits a leftover suffix that the
+Rust decoder rejects at finish.
+
+Run the [client tests](../../crates/llm-client/src/tests.rs) to check all
+three-piece byte splits of the mixed transcript and its lone-CR EOF variant,
+including empty pieces. The original two-piece loop remains, and the wider
+SSE and cumulative tests cover frame limits, terminal failures, and usage.
 
 ```bash
+lean -j1 -DwarningAsError=true tools/lean/SseScan.lean
 cargo test --locked -p llm-client --lib sse_decoder_
 cargo test --locked -p llm-client --lib cumulative
 ```

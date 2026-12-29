@@ -167,4 +167,100 @@ theorem reset_after_consuming_delimiter_does_not_repeat_positions
     (inside : index + width ≤ length) (nonzero : 1 ≤ width) :
     index - start + 1 + (length - (index + width)) ≤ length - start := by omega
 
+-- A successful push can only cut a delimiter whose full width is known.
+theorem non_eof_cut_survives_suffix (buffer suffix : List Byte) (index width : Nat) (eof : Bool)
+    (cut : scanLine false 0 buffer = some (index, width)) :
+    index + width ≤ buffer.length ∧ scanLine eof 0 (buffer ++ suffix) = some (index, width) := by
+  simp only [scanLine, nextDelimiter, List.drop_zero, Nat.zero_add] at cut ⊢
+  rw [List.findIdx?_append]
+  cases first : buffer.findIdx? delimiter with
+  | none => simp [first] at cut
+  | some i =>
+    have inside := (List.findIdx?_eq_some_iff_getElem.mp first).1
+    have same := List.getElem?_append_left (l₂ := suffix) inside
+    cases byte : buffer[i]? with
+    | none => simp [first, delimiterWidth, byte] at cut
+    | some value =>
+      cases value with
+      | other => simp [first, delimiterWidth, byte] at cut
+      | lf =>
+        simp [first, delimiterWidth, byte] at cut
+        obtain ⟨rfl, rfl⟩ := cut
+        exact ⟨by omega, by simp [delimiterWidth, same, byte]⟩
+      | cr =>
+        by_cases last : i + 1 = buffer.length
+        · simp [first, delimiterWidth, byte, last] at cut
+        · have nextInside : i + 1 < buffer.length := by omega
+          have sameNext := List.getElem?_append_left (l₂ := suffix) nextInside
+          have notAtEnd : i + 1 ≠ buffer.length + suffix.length := by omega
+          by_cases nextLf : buffer[i + 1]? = some Byte.lf <;>
+            simp [first, delimiterWidth, byte, last, nextLf] at cut <;>
+            obtain ⟨rfl, rfl⟩ := cut <;>
+            exact ⟨by omega, by simp [delimiterWidth, same, sameNext, byte, nextLf, notAtEnd]⟩
+
+-- A finite scanner run emits a cut (line length, delimiter width) at each cut step.
+-- `none` is EOF, whereas `some []` still needs the finish step.
+inductive Run : List Byte → Nat → Option (List (List Byte)) → List (Nat × Nat) → List Byte → Prop
+  | done (stopped : scanLine true 0 buffer = none) : Run buffer 0 none [] buffer
+  | cut (found : scanLine pending.isNone start buffer = some (index, width))
+      (rest : Run (buffer.drop (index + width)) 0 pending cuts tail) :
+      Run buffer start pending ((index, width) :: cuts) tail
+  | push (stopped : scanLine false start buffer = none)
+      (rest : Run (buffer ++ piece) (resumeIndex buffer) (some pieces) cuts tail) :
+      Run buffer start (some (piece :: pieces)) cuts tail
+  | finish (stopped : scanLine false start buffer = none)
+      (rest : Run buffer 0 none cuts tail) : Run buffer start (some []) cuts tail
+
+inductive AtEof : List Byte → List (Nat × Nat) → List Byte → Prop
+  | done (stopped : scanLine true 0 buffer = none) : AtEof buffer [] buffer
+  | cut (found : scanLine true 0 buffer = some (index, width))
+      (rest : AtEof (buffer.drop (index + width)) cuts tail) :
+      AtEof buffer ((index, width) :: cuts) tail
+
+theorem at_eof_is_deterministic (left : AtEof buffer cuts tail) (right : AtEof buffer cuts' tail') :
+    cuts = cuts' ∧ tail = tail' := by
+  induction left generalizing cuts' tail' with
+  | done stopped =>
+    cases right with
+    | done => exact ⟨rfl, rfl⟩
+    | cut found _ => rw [stopped] at found; contradiction
+  | cut found _ ih =>
+    cases right with
+    | done stopped => rw [stopped] at found; contradiction
+    | cut found' rest =>
+      rw [found] at found'
+      obtain ⟨rfl, rfl⟩ := Option.some.inj found'
+      obtain ⟨rfl, rfl⟩ := ih rest
+      exact ⟨rfl, rfl⟩
+
+private theorem Run.atEof (run : Run buffer start pending cuts tail)
+    (same : scanLine pending.isNone start buffer = scanLine pending.isNone 0 buffer) :
+    AtEof (buffer ++ (pending.getD []).flatten) cuts tail := by
+  induction run with
+  | done stopped => simpa using AtEof.done stopped
+  | @cut start buffer index width pending cuts tail found _ ih =>
+    have fromZero := same.symm.trans found
+    cases pending with
+    | none => simpa using AtEof.cut fromZero (by simpa using ih rfl)
+    | some pieces =>
+      have stable := non_eof_cut_survives_suffix buffer pieces.flatten index width true fromZero
+      apply AtEof.cut stable.2
+      simpa [List.drop_append, Nat.sub_eq_zero_of_le stable.1] using ih rfl
+  | @push start buffer piece pieces cuts tail stopped _ ih =>
+    have valid := (successful_scan_stop_iff_drained buffer).mp (same.symm.trans stopped)
+    simpa [List.flatten_cons, List.append_assoc] using
+      ih (resumed_search_keeps_the_line_cut buffer piece valid)
+  | finish _ _ ih => simpa using ih rfl
+
+theorem completed_partition_has_the_same_cuts
+    (run : Run [] 0 (some pieces) cuts tail) : AtEof pieces.flatten cuts tail := by
+  simpa using run.atEof rfl
+
+-- The empty push must leave the deferred CR available to form CRLF.
+example : Run [] 0 (some [[.other, .cr], [], [.lf, .other, .lf]]) [(1, 2), (1, 1)] [] := by
+  refine .push rfl (.push rfl (.push rfl (.cut rfl (.cut rfl (.finish rfl (.done rfl))))))
+
+example : Run [] 0 (some [[.other, .cr], []]) [(1, 1)] [] := by
+  exact .push rfl (.push rfl (.finish rfl (.cut rfl (.done rfl))))
+
 end SseScan

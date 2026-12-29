@@ -1656,6 +1656,30 @@ fn sse_decoder_is_invariant_at_every_byte_split() {
             let actual: Result<Vec<_>> = results.into_iter().collect();
             assert_eq!(actual.unwrap(), expected, "byte split {split}");
         }
+
+        let lone_cr_at_eof = &transcript[..transcript.len() - 1];
+        for bytes in [transcript.as_slice(), lone_cr_at_eof] {
+            for first in 0..=bytes.len() {
+                for second in first..=bytes.len() {
+                    let results = decode(
+                        vec![
+                            bytes[..first].to_vec(),
+                            bytes[first..second].to_vec(),
+                            bytes[second..].to_vec(),
+                        ],
+                        test_parser,
+                    )
+                    .await;
+                    let actual: Result<Vec<_>> = results.into_iter().collect();
+                    assert_eq!(
+                        actual.unwrap(),
+                        expected,
+                        "splits {first}, {second} of {} bytes",
+                        bytes.len()
+                    );
+                }
+            }
+        }
     });
 }
 
