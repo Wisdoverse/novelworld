@@ -101,4 +101,20 @@ example : retry .streamingSetup false 0 .other = .wait 1 ∧
 -- A late poll sees a ready child and an expired timeout. No strict deadline follows.
 example : sleepPoll 300 299 301 = .overrunPossible := by decide
 
+-- Integer samples stand for exact microseconds. Reporting is separate from admission.
+def projectionObservation (report : Nat → Nat) (deadline observed : Nat)
+    (saved : Bool) : Option Nat :=
+  if saved && decide (observed ≤ deadline) then some (report observed) else none
+
+theorem projectionObservation_accepts_iff {convert : Nat → Nat}
+    {deadline observed report : Nat} {saved : Bool} :
+    projectionObservation convert deadline observed saved = some report ↔
+      saved = true ∧ observed ≤ deadline ∧ convert observed = report := by
+  cases saved <;> by_cases timely : observed ≤ deadline <;>
+    simp [projectionObservation, timely]
+
+example : (90000400 + 500) / 1000 = 90000 ∧
+    projectionObservation (fun sample => (sample + 500) / 1000) 90000000 90000400 true = none :=
+  by decide
+
 end NovelWorld.TimingRetry

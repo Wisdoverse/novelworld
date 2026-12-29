@@ -1,8 +1,9 @@
 import { UiMessageError, type MessageKey } from '@/shared/lib/i18n';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import axios from 'axios';
 import { apiClient, getApiErrorCode } from '@/shared/api/client';
 import { readPendingWorldTurnRequest, worldTurnRecoveryIntervalMs } from '@/shared/lib/worldTurnStorage';
+import { effectiveWorldContext } from '@/shared/lib/worldSourceContext';
 import type {
   WorldSourceAdvanceRequest,
   WorldSourceAdvanceResult,
@@ -110,6 +111,18 @@ export function isOpenWorldInScope(
     && view.world_state.novel_id === novelId;
 }
 
+function regressesOpenWorld(
+  current: OpenWorldView | null | undefined, incoming: OpenWorldView | null | undefined, novelId: string,
+) {
+  const owner = incoming?.player?.user_id;
+  return isOpenWorldInScope(incoming, owner, novelId) && isOpenWorldInScope(current, owner, novelId)
+    && !!current.player.id && current.player.id === incoming.player.id
+    && !!current.session && !!incoming.session
+    && (current.session.turn_number > incoming.session.turn_number
+      || effectiveWorldContext(current.session)?.unlocked_through_chapter
+        > effectiveWorldContext(incoming.session)?.unlocked_through_chapter);
+}
+
 export function useWorldTurnConfirmation(
   novelId: string, userId: string, turnId: string | undefined, enabled: boolean,
 ) {
@@ -146,6 +159,7 @@ export function useWorldTurnConfirmation(
           // An equivalent read can confirm an unresolved request without changing the cache reference.
           || (currentState?.dataUpdateCount !== beforeRefresh?.dataUpdateCount
             && (current.recoverable_turn || current.journal.some(entry => entry.memory_projection_status === 'pending')))
+          || regressesOpenWorld(current, refreshedWorld, novelId)
           || current.session.turn_number > refreshedWorld.session.turn_number
           || Date.parse(current.world_state.updated_at) > Date.parse(refreshedWorld.world_state.updated_at)) {
           return { confirmation };
@@ -290,6 +304,13 @@ export function useOpenWorld(novelId: string, userId: string | undefined, enable
         }
         throw error;
       }
+    },
+    structuralSharing: (oldData, newData) => {
+      const current = oldData as OpenWorldView | null | undefined;
+      const incoming = newData as OpenWorldView | null | undefined;
+      // The GET can finish after confirmation publishes to the same cache.
+      if (regressesOpenWorld(current, incoming, novelId)) return current;
+      return replaceEqualDeep(oldData, newData);
     },
     select: view => view === null || isOpenWorldInScope(view, userId, novelId) ? view : undefined,
     enabled: enabled && !!userId && !!novelId,
