@@ -242,10 +242,11 @@ describe('narrative error recovery', () => {
         .mockResolvedValueOnce({ data: { turn_id: turnId, status: 'failed' } })
         .mockResolvedValueOnce({ data: settled });
       const post = vi.spyOn(apiClient, 'post');
-      const hook = renderHook(({ confirming }) => ({
-        world: useOpenWorld('novel', 'user'),
-        receipt: useWorldTurnConfirmation('novel', 'user', turnId, confirming),
-      }), { wrapper, initialProps: { confirming: false } });
+      const hook = renderHook(({ confirming }) => {
+        const world = useOpenWorld('novel', 'user');
+        const receipt = useWorldTurnConfirmation('novel', 'user', turnId, confirming);
+        return { world, visible: world.data, receipt };
+      }, { wrapper, initialProps: { confirming: false } });
       const key = narrativeKeys.openWorld('novel');
       await waitFor(() => expect(hook.result.current.world.isSuccess).toBe(true));
       let refetch!: Promise<unknown>;
@@ -258,7 +259,7 @@ describe('narrative error recovery', () => {
       await act(async () => { foreground.resolve({ data: late }); await refetch; });
       const expected = scenario === 'turn' || scenario === 'source' || scenario === 'equal' ? published : late;
       expect(queryClient.getQueryData(key)).toEqual(expected);
-      await waitFor(() => expect(hook.result.current.world.data).toEqual(queryClient.getQueryData(key)));
+      await waitFor(() => expect(hook.result.current.visible).toEqual(queryClient.getQueryData(key)));
       if (expected === published) expect(queryClient.getQueryData(key)).toBe(published);
       expect(get).toHaveBeenCalledTimes(4);
       expect(post).not.toHaveBeenCalled();
