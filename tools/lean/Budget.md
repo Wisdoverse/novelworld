@@ -95,6 +95,31 @@ A schedule with three status retries, one complete empty JSON result and
 another retryable response dispatches five times. Resetting the status
 counter on fallback incorrectly admits a sixth dispatch.
 
+The reservation-attempt extension from [#1103](https://github.com/Wisdoverse/novelworld/issues/1103)
+uses source sync `c06cc0924e4dd2d81bb579e6b6f2bd98cf2c45e0`. The
+[chat loop](https://github.com/Wisdoverse/novelworld/blob/c06cc0924e4dd2d81bb579e6b6f2bd98cf2c45e0/crates/llm-client/src/client.rs#L201-L238)
+checks the physical cap before reaching the control client. The
+[POST admission check](https://github.com/Wisdoverse/novelworld/blob/c06cc0924e4dd2d81bb579e6b6f2bd98cf2c45e0/crates/llm-client/src/diagnostic_budget.rs#L382-L409)
+uses the original deadline after local preparation. The model advances from
+loop entry by the supplied preparation delay before counting a reservation
+attempt. A POST cutoff records no attempt. If the POST is admitted, the
+model records an attempt before applying the grant validation and separate
+acknowledgement deadline. The model assumes local preparation can reach the
+POST admission check given time and a valid request. An admitted POST may
+fail to reach the remote ledger. A missing or unusable acknowledgement may
+also follow a committed remote reservation.
+
+Under the same initial retry and physical counter assumptions as
+`dispatch_limits`, `reservation_limits` bounds attempts by the remaining
+retry and fallback allowance and any configured physical cap.
+`reservations_match_dispatches` pairs each dispatch with an admitted attempt
+and permits one extra attempt at the end if that attempt produced no usable
+grant. A 429 followed by a settled empty JSON response and a lost or malformed
+third grant gives two dispatches and three reservation attempts at cap three.
+Cap two stops before that third POST. The local fixture observes reservation,
+provider and settlement requests in order.
+Run `cargo test --locked -p llm-client --lib diagnostic_transport_tests::chat_counts_an_unusable_third_reservation_only_when_admitted -- --exact`.
+
 The status rule applies to the whole `u16` domain, including codes above
 599. The delay model takes a parsed number or a fallback. Rust parses
 `Retry-After` as `u64` seconds, so overflow and HTTP dates use the fallback.
