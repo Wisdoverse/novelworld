@@ -54,6 +54,35 @@ theorem retained_budget (budget itemLimit : Nat) (admissible : 2 ≤ budget) (ca
     encodedChars (retain budget itemLimit candidates) ≤ budget :=
   reversed_budget budget admissible (candidates.take itemLimit).reverse
 
+theorem oversized_step_progress (budget : Nat) (values : List Value)
+    (admissible : 4 ≤ budget)
+    (emptyCost : ∀ value ∈ values, value.encodedPrefixChars 0 = 0)
+    (oversized : budget < encodedChars values.reverse) :
+    match values with
+    | [] => False
+    | [only] => 0 < only.scalarCount ∧ work [halve only] < work [only]
+    | _ :: next :: rest => work (next :: rest) < work values := by
+  cases values with
+  | nil =>
+    simp [encodedChars] at oversized
+    omega
+  | cons first tail =>
+    cases tail with
+    | nil =>
+      have positive : 0 < first.scalarCount := by
+        by_cases zero : first.scalarCount = 0
+        · have cost := emptyCost first (by simp)
+          simp [encodedChars, zero, cost] at oversized
+          omega
+        · omega
+      refine ⟨positive, ?_⟩
+      have shorter := Nat.div_lt_self positive (by decide : 1 < 2)
+      simp [work, halve]
+      omega
+    | cons next rest =>
+      simp [work]
+      omega
+
 theorem reversed_layer_suffix (budget : Nat) (values : List Value) :
     ∃ removed, removed ++ (fitReversed budget values).map Value.layer = values.map Value.layer := by
   fun_induction fitReversed budget values
@@ -78,6 +107,12 @@ theorem retained_layers_prefix (budget itemLimit : Nat) (values : List Value) :
   obtain ⟨withinLimit, layerPrefix⟩ := capped_layer_prefix budget itemLimit values
   refine ⟨withinLimit ++ (values.drop itemLimit).map Value.layer, ?_⟩
   rw [← List.append_assoc, layerPrefix, ← List.map_append, List.take_append_drop]
+
+theorem retained_count_accounts_for_dropped_mid (budget itemLimit : Nat) (candidates : List Value) :
+    ∃ dropped, (retain budget itemLimit candidates).length + dropped =
+      (candidates.take itemLimit).length := by
+  obtain ⟨suffix, exactPrefix⟩ := capped_layer_prefix budget itemLimit candidates
+  exact ⟨suffix.length, by simpa using congrArg List.length exactPrefix⟩
 
 def longCount (layers : List Layer) : Nat := layers.countP (fun layer => decide (layer = .long))
 
@@ -115,5 +150,11 @@ example : (retain 4000 5 [fullPermanent, smallLong]).map Value.layer = [.permane
 example : selectedLong [fullPermanent, smallLong] (retain 4000 5 [fullPermanent, smallLong]) = 0 := by
   simp [selectedLong, longCount, retain, fitReversed, encodedChars, fullPermanent, smallLong]
 example : longCount ([fullPermanent, smallLong].map Value.layer) = 1 := by decide
+
+def fullMid : Value := { fullPermanent with layer := .mid }
+def smallMid : Value := { smallLong with layer := .mid }
+
+theorem mid_drops_tail_before_counting : (retain 4000 5 [fullMid, smallMid]).length = 1 := by
+  simp [retain, fitReversed, encodedChars, fullMid, smallMid, fullPermanent, smallLong]
 
 end NovelWorld.MemoryBudget

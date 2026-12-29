@@ -69,13 +69,16 @@ consequences were model-written), generated (LLM-authored player branches and
 continuation chapters), and mixed (completed world turns and open-world states
 that combine reader actions with generated prose).
 
-Canon-story-model records (the novel fragment) carry source = canon only
-when every extracted fact self-reports a numeric confidence >= 1.0; a model
-with any fact below 1.0 — or with no confidence data at all (legacy/partial
-rows, or string/null confidence values, which are never treated as a
-self-reported 1.0) — is uncertain. The full union of source labels across
-fragments is {canon, reader, generated, mixed, uncertain}; uncertain applies
-only to canon-story-model records.
+Canon-story-model records (the novel fragment) carry `source = canon` only
+for schema v1 with at least one fact and numeric confidence of at least one
+on every present fact. This covers the nine fact arrays and the ending
+snapshot. Empty arrays and omitted sections add no facts. Unknown sections,
+malformed containers, and missing or nonnumeric fact confidence yield
+`uncertain`. A sub-one numeric confidence anywhere in the content also
+yields `uncertain`. This label reflects stored confidence. It does not
+validate the rest of the model. The full union of labels remains
+`canon`, `reader`, `generated`, `mixed`, and `uncertain`. Only
+canon-story-model records can carry `uncertain`.
 
 World-turn records include the portable action, status, committed transition
 and exact replay result when present. Explicitly excluded data includes password hashes, access and refresh tokens,
