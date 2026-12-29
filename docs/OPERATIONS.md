@@ -390,6 +390,22 @@ and latency under a synthetic load. HTTP authorization, application latency,
 production capacity, and long-term write throughput remain outside this
 measurement. [Measurement issue](https://github.com/Wisdoverse/novelworld/issues/756).
 
+The follow-up rewrote the paginated persona bound without adding an index.
+On two fresh PostgreSQL 18.6 fixtures, guarded SQL pooled p95 fell from
+144.112 to 11.322 ms and from 152.047 to 12.862 ms, with 400 prepared calls
+per arm on each cluster. The independent oracle matched all 16 ordered
+cases. The unguarded page median grew by 1.54 and 1.26 ms in separate
+sessions. In two same-session alternating cohorts of 800 calls per side,
+unguarded p95 improved or held near parity.
+
+The recent-message query stays separate. Using the page query to fetch the
+ten most recent messages raised pooled p95 from 11.240 to 12.401 ms and
+from 11.918 to 13.267 ms (10.3% and 11.3%). Changing only the page query
+reduced pooled p95 in the mixed workload from 120.457 to 93.939 ms and
+from 93.091 to 66.951 ms with 160 calls per arm on each cluster. These measurements cover local
+synthetic SQL and exclude application and provider latency.
+[Follow-up measurement](https://github.com/Wisdoverse/novelworld/issues/974).
+
 ## Agent permanent memory query measurement
 
 The self-mode prompt query was measured at `681ff14209d0` on PostgreSQL
@@ -501,6 +517,22 @@ All 208 turns, including warm-up, committed once and advanced one step.
 Eight replay and conflicting-key checks passed with zero additional dispatch.
 A rewind during held generation prevented commit.
 [Measurement issue](https://github.com/Wisdoverse/novelworld/issues/758).
+
+A separate local release comparison on migrated PostgreSQL used 12 pairs
+with fresh fixtures per arm. At 262,144 bytes, the saved-progress route
+scored 360 requests per arm. Pooled p95 fell from 8.393798 to 6.239384 ms
+(25.67%), below the 30% threshold. At 4,194,304 bytes, saved-progress p95 fell
+from 38.735667 to 5.646622 ms. The runtime change was rejected.
+[Local measurement #1020](https://github.com/Wisdoverse/novelworld/issues/1020).
+
+The local whole-turn run used four pairs with 200 scored requests per arm
+per pair. Candidate batch 11, slot 7 in the first pair made eight progress
+reads, invalidating the comparison. Each of three separate proxy runs on
+the unmodified baseline used one unheld control and one held schedule.
+The control made seven progress reads at return and after drain. The held
+schedule overlapped foreground work with projection recovery and made eight
+reads at return and nine after drain. Each schedule made one generation call
+and committed one turn.
 
 ## Single-node-v1 SLO and capacity contract
 

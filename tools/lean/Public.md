@@ -44,6 +44,21 @@ typed provider or analysis cause wins within its own group. Unrecognized
 causes use the generic processing failure. Arbitrary changes to private
 cause text leave the stable code and persisted message identical.
 
+[ImportShelf.lean](ImportShelf.lean) models the client partition by accepted
+prefix length and uncertain batch length. It recovers the exact three
+regions and reconstructs the original order. Confirmed rejection uses an
+empty uncertain batch. The model assumes the input order and response
+classification supplied by the UI and client. It leaves network delivery,
+admission, and shelf membership to their implementations.
+
+For #981, run the focused Vitest files
+`src/entities/novel/api.test.ts`, `src/pages/shelf/ui/ShelfPage.test.tsx` and
+`src/features/novel-world-series/ui/WorldSeriesDialog.test.tsx` from
+`frontend`. The planner cases use synthetic sizes. The mutation test uses
+browser-side file objects and a mocked HTTP client. The cases cover
+sequential dispatch, polling, shelf membership by ID, and series
+confirmation with an entered name.
+
 The per-job budget permits three claims, including the first. The model
 proves the count for arbitrary serialized claim histories with the other
 admission guards already satisfied. The
