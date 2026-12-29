@@ -119,10 +119,16 @@ Before deletion, migrate inbound links.
 
 Start with the
 [historical repair evidence index](https://github.com/Wisdoverse/novelworld/issues/847).
+See [issue #992](https://github.com/Wisdoverse/novelworld/issues/992) to
+check the 100 questions in #762 against the original commits, their first
+parents and the bounded tests or replays.
 Record new evidence in the owning issue. Preserve the original commit and its
 parent. Name the predicate and its witness. Record the evidence class, bounds,
 and a counterexample or negative control. Keep mixed items open until each
 predicate has evidence.
+See [issue #1000](https://github.com/Wisdoverse/novelworld/issues/1000) for
+50 additional historical records from #767, spanning features, policy, and
+repairs. The records do not claim universal coverage.
 
 During the current private rapid-iteration phase,
 [human acceptance is not required](./docs/QUALIFICATION_POLICY.md#rapid-iteration-acceptance).
@@ -255,6 +261,10 @@ cargo check --workspace --exclude integration-tests
 cargo test --workspace --exclude integration-tests
 cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -D warnings
 ```
+
+Run `cargo test --locked -p novel-service --test canon_grounding_auth` to
+check authorization status and cache headers on Novel routes. Compare
+Content-Type and exact response bytes when changing an HTTP error.
 
 Run `cargo test --locked -p llm-client retry_delay_cannot_outlive_the_total_deadline`
 to check chat and embedding backoff over loopback HTTP. The paused Tokio clock
@@ -430,7 +440,8 @@ stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
 
-In `repository_contracts`, use `delete_fixture_user` for terminal teardown
+In `repository_contracts`, use `insert_test_user` for standard user setup.
+Use `delete_fixture_user` for terminal teardown
 of one fixture user. Keep deletions that exercise product behavior and any
 deletion followed by another operation explicit.
 
@@ -717,7 +728,10 @@ the home start button to exercise navigation. These checks cover route
 selection and initial mode in jsdom.
 
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
-changes. Run the PostgreSQL/Redis integration suite when changing persistence,
+changes. Wait for mounted toast and chat entry states before accessibility or
+geometry checks. Check transient notices through scan completion.
+
+Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:
 
 ```bash
