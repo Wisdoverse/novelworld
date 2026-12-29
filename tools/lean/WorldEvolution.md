@@ -48,6 +48,27 @@ cargo test --locked -p narrative-service --lib source_admission_keeps_prior_loca
 The [source admission suite](../../services/narrative-service/src/domain/entities/world_source.rs#L373-L729)
 checks append order, changed citations for known IDs, and legacy chronology.
 
+## Bounded character selection
+
+[WorldActors.lean](./WorldActors.lean) checks that appending eligible,
+previously unselected candidates preserves the selection bound, uniqueness,
+and eligibility over an arbitrary ordered list. The four-slot witness
+excludes the fifth living candidate. The model supplies the candidate
+order and eligibility. It does not derive goal rotation, source evidence,
+or the successful-turn validation rules.
+
+Checked against `6083bc70b58dc56009f262a910fa3127bb7eba5e` for
+[`active_character_agents`](../../services/narrative-service/src/domain/entities/world_session.rs#L1488).
+The executable test checks explicit ordered prompt and event IDs for
+direct and goal targets, dead and overlapping candidates, and rotating
+goal fill. A fifth living actor is rejected by the parser, and stored
+transition validation rejects both an extra and a missing actor without
+changing the world.
+
+```bash
+cargo test --locked -p narrative-service --lib bounded_actor_selection_controls_prompt_and_stored_events
+```
+
 ## Frozen D20 checks and movement
 
 [WorldEvolutionCheck.lean](WorldEvolutionCheck.lean) uses integer Euclidean
@@ -145,7 +166,7 @@ uses one fixed request context. Later authority checks at final commit
 are outside this loop. Exact replay of an already committed choice is
 outside the new generation loop.
 [The choice handler](../../services/narrative-service/src/application/handlers/mod.rs#L2747-L2953)
-and [its rejection-history test](../../services/narrative-service/src/toctou_tests.rs#L3164)
+and [its rejection-history test](../../services/narrative-service/src/toctou_tests.rs#L3143)
 exercise the distinction.
 
 ```bash
@@ -169,7 +190,7 @@ player and world at or above the observed source and turn. Saved progress
 must have the same scope and a valid chapter. The effect then cancels the
 exact progress, world and world-state reads before replacing any cache.
 [The confirmation hook](../../frontend/src/features/world-source/model/useWorldSourceProgression.ts)
-and [the world scope check](../../frontend/src/entities/narrative/api.ts#L103-L111)
+and [the world scope check](../../frontend/src/entities/narrative/api.ts#L104-L112)
 own these predicates.
 
 [WorldBusyRecovery.lean](WorldBusyRecovery.lean) covers the separate Busy
@@ -275,3 +296,20 @@ implementation boundaries.
 
 [Whole-event source authority](./WorldAuthority.md) covers the earlier Novel
 projection that supplies source definitions and events to this admission step.
+
+## Series source draft prefill
+
+[WorldDraftLocale.lean](./WorldDraftLocale.lean) also models
+[`fillSourceBackground`](../../frontend/src/features/novel-world-series/ui/WorldSeriesDialog.tsx)
+at `78e55dca3e674431849724c21dbc1979c17e6846`. The two laws describe a
+response in the same mounted dialog. The scope flag represents the current
+principal and create mode. The source must still match the request, and the
+current text must equal the text captured at dispatch. Editing and then
+restoring the original text satisfies that equality. The model tracks
+current text and selection values, with no edit history.
+
+From `frontend`, run
+`pnpm test src/features/novel-world-series/ui/WorldSeriesDialog.test.tsx`.
+The held-response test varies source and text independently and verifies
+that an eligible response fills the field without creating or confirming
+a series. The model does not cover navigation, authentication, or storage.
