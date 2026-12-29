@@ -1,7 +1,9 @@
 # Memory bounds proofs
 
-The source pin is `daa0addb43b6a7677f75e20d748ee8d187e41def`. Run the following
-commands from the repository root with Lean 4.37.1.
+The historical source pin is `daa0addb43b6a7677f75e20d748ee8d187e41def`.
+The original copied encoder for #999 is pinned at
+`dfef88780b75afb6c06aea25e4d3e3fa2466a2dc`. The links below point to
+the current implementation. Run the following commands with Lean 4.37.1.
 
 ```bash
 for proof in MemoryBudget MemorySummary MemoryProvenance; do
@@ -9,9 +11,8 @@ for proof in MemoryBudget MemorySummary MemoryProvenance; do
 done
 ```
 
-All files import `Init` only. Compare the linked functions with the pin before
-updating the proofs. Keep the executable Rust regressions when changing the
-modeled decisions.
+All files import `Init` only. Check the linked functions and keep the
+executable Rust regressions when updating the modeled decisions.
 
 ## Encoded budget and layer counts
 
@@ -23,7 +24,24 @@ value supplies the encoded scalar count of every raw prefix, including any
 increased cost from JSON escaping. The bound assumes representable lengths,
 successful string serialization, and a budget of at least two for `[]`.
 The proof does not depend on a particular escape cost.
-[Bounded encoder](../../services/agent-service/src/domain/services/memory_manager.rs#L51).
+For a budget of at least four and zero encoded cost for an empty prefix,
+an oversized step always reduces the work. Neither `[]` nor a singleton
+empty string exceeds that budget. This is the progress condition used by
+Rust. The more general model returns `[]` if a singleton reaches zero
+scalars and its supplied encoder still exceeds the budget. The Rust JSON
+encoder cannot reach that fallback with its 4,000-scalar budget.
+The [bounded encoder](../../services/agent-service/src/domain/services/memory_manager.rs#L51)
+returns the accepted JSON and its retained item count. It borrows the strings
+and takes a UTF-8 byte slice at the midpoint in Unicode scalars.
+
+The retained count plus the dropped count equals the length of the
+candidate prefix within the item cap. The Mid block uses the retained count
+and appears when that count is positive. Two Mid candidates can yield one
+item when the first consumes the entire JSON budget. Counting the input
+would yield two. Semantic deduplication still uses the original Mid contents.
+The Lean model does not cover string equality or byte slicing.
+[Mid count and deduplication](../../services/agent-service/src/domain/services/memory_manager.rs#L488).
+[Byte, count, and deduplication checks](../../services/agent-service/src/domain/services/memory_manager.rs#L1416).
 
 The retained origin layers form a prefix of the ordered, already filtered
 candidate layers. Halving changes the content length and preserves its origin
@@ -31,9 +49,9 @@ layer. Counting Long in the prefix of the retained length is therefore exact.
 An unescaped 3,996-scalar Permanent value encodes to 4,000 scalars. Adding one
 Long value with one scalar would cost 4,004, so the final Long count is zero.
 An additional witness checks escaped quote, backslash, and newline costs.
-[Semantic count and output](../../services/agent-service/src/domain/services/memory_manager.rs#L550).
-[JSON bound and retained-count cases](../../services/agent-service/src/domain/services/memory_manager.rs#L1413)
-[including the 4,000 and 4,004 witnesses](../../services/agent-service/src/domain/services/memory_manager.rs#L1842).
+[Semantic count and output](../../services/agent-service/src/domain/services/memory_manager.rs#L560).
+[JSON bound](../../services/agent-service/src/domain/services/memory_manager.rs#L1494).
+[Retained Long count and the 4,000 and 4,004 witnesses](../../services/agent-service/src/domain/services/memory_manager.rs#L1924).
 
 ## Summary window input
 
@@ -51,8 +69,8 @@ prefix emits the corresponding chronological suffix. Encoding the joined retaine
 scalars fit the budget and count each inserted separator once. The proof assumes valid UTF-8 and representable counts. It leaves string
 decoding, Rust's iterator implementation, and source-window validity to the
 production code.
-[Borrowed input and source validation](../../services/agent-service/src/domain/services/memory_manager.rs#L412).
-[Unicode and boundary oracle](../../services/agent-service/src/domain/services/memory_manager.rs#L1310).
+[Borrowed input and source validation](../../services/agent-service/src/domain/services/memory_manager.rs#L398).
+[Unicode and boundary oracle](../../services/agent-service/src/domain/services/memory_manager.rs#L1293).
 
 The positive cases include a four-byte scalar with quota one and an empty
 retained line. Counting consumed scalars as bytes cuts the wrong endpoint.
@@ -75,15 +93,17 @@ have separate gates. The proof checks the local filter and assumes its
 markers describe the supplied row. It does not prove that the repository,
 cache, or authorization path supplies correct data.
 [Shared conditions](../../services/agent-service/src/domain/services/memory_manager.rs#L32).
-[Mid and semantic callers](../../services/agent-service/src/domain/services/memory_manager.rs#L505).
-[Recent chat caller](../../services/agent-service/src/domain/services/memory_manager.rs#L620).
-[Unmarked and out-of-scope regression](../../services/agent-service/src/domain/services/memory_manager.rs#L2281).
+[Mid and semantic callers](../../services/agent-service/src/domain/services/memory_manager.rs#L488).
+[Recent chat caller](../../services/agent-service/src/domain/services/memory_manager.rs#L603).
+[Unmarked and out-of-scope regression](../../services/agent-service/src/domain/services/memory_manager.rs#L2363).
 
 ## Existing executable checks
 
 Run the corresponding Agent tests when changing the Rust implementation.
 
 ```bash
+cargo test --locked -p agent-service --lib memory_json_
+cargo test --locked -p agent-service --lib selected_mid_count
 cargo test --locked -p agent-service --lib selected_long_count
 cargo test --locked -p agent-service --lib summary_input_preserves_exact_unicode_budget
 cargo test --locked -p agent-service --lib prompt_rechecks_derived_memory_provenance_after_the_adapter

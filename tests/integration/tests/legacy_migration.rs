@@ -149,19 +149,115 @@ const ALL_MIGRATIONS: &[&str] = &[
     WORLD_TURN_JOURNAL_ORDER_MIGRATION,
 ];
 
+const FRESH_CHAT_REPLAY: &[&str] = &[
+    CHAT_TURN_MIGRATION,
+    NARRATIVE_CHOICE_MIGRATION,
+    SEED_REMOVAL_MIGRATION,
+    RUNTIME_LLM_CONFIG_MIGRATION,
+    CHAPTER_LORE_MIGRATION,
+    LLM_THINKING_MIGRATION,
+    NARRATIVE_ANCHOR_MIGRATION,
+    PLAYER_TIMELINE_MIGRATION,
+    CANON_STORY_MODEL_MIGRATION,
+    NARRATIVE_TRANSITION_MIGRATION,
+    LIVING_WORLD_MIGRATION,
+    SOURCE_FILE_STORAGE_MIGRATION,
+    DURABLE_IMPORT_MIGRATION,
+    ERASURE_MIGRATION,
+    CANON_CHECKPOINT_MIGRATION,
+    CANON_CHECKPOINT_EXPANSION_MIGRATION,
+    SHARED_NOVEL_SHELVES_MIGRATION,
+    ADVANCED_GAME_RULES_MIGRATION,
+    WORLD_TURN_MEMORY_PROJECTION_MIGRATION,
+    CHAPTER_TRANSLATIONS_MIGRATION,
+    USER_LLM_CONFIG_MIGRATION,
+    PERSONA_PROVENANCE_MIGRATION,
+    DIAGNOSTIC_LLM_BUDGET_MIGRATION,
+    DEEPSEEK_V41_DIAGNOSTIC_COST_MIGRATION,
+    BUDGETED_EMBEDDING_MIGRATION,
+    DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION,
+    WORLD_TURN_COMPLETION_MIGRATION,
+];
+
+const FRESH_BUDGET_REPLAY: &[&str] = &[
+    DIAGNOSTIC_LLM_BUDGET_MIGRATION,
+    DEEPSEEK_V41_DIAGNOSTIC_COST_MIGRATION,
+    BUDGETED_EMBEDDING_MIGRATION,
+    DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION,
+];
+
+const LEGACY_CHAT_REPLAY: &[&str] = &[
+    PROGRESS_MIGRATION,
+    CHAT_TURN_MIGRATION,
+    NARRATIVE_CHOICE_MIGRATION,
+    SEED_REMOVAL_MIGRATION,
+    RUNTIME_LLM_CONFIG_MIGRATION,
+    CHAPTER_LORE_MIGRATION,
+    LLM_THINKING_MIGRATION,
+    NARRATIVE_ANCHOR_MIGRATION,
+    PLAYER_TIMELINE_MIGRATION,
+    CANON_STORY_MODEL_MIGRATION,
+    NARRATIVE_TRANSITION_MIGRATION,
+    LIVING_WORLD_MIGRATION,
+    SOURCE_FILE_STORAGE_MIGRATION,
+    DURABLE_IMPORT_MIGRATION,
+    ERASURE_MIGRATION,
+    CANON_CHECKPOINT_MIGRATION,
+    CANON_CHECKPOINT_EXPANSION_MIGRATION,
+    SHARED_NOVEL_SHELVES_MIGRATION,
+    ADVANCED_GAME_RULES_MIGRATION,
+    WORLD_TURN_MEMORY_PROJECTION_MIGRATION,
+    CHAPTER_TRANSLATIONS_MIGRATION,
+    USER_LLM_CONFIG_MIGRATION,
+    PERSONA_PROVENANCE_MIGRATION,
+    CHAT_WORLD_REVISION_MIGRATION,
+    DIAGNOSTIC_LLM_BUDGET_MIGRATION,
+    CHAT_SUMMARY_WINDOWS_MIGRATION,
+    DEEPSEEK_V41_DIAGNOSTIC_COST_MIGRATION,
+    BUDGETED_EMBEDDING_MIGRATION,
+    DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION,
+    WORLD_TURN_COMPLETION_MIGRATION,
+];
+
+async fn apply_migrations(pool: &sqlx::PgPool, migrations: &[&'static str]) {
+    for &migration in migrations {
+        sqlx::raw_sql(migration).execute(pool).await.unwrap();
+    }
+}
+
 async fn assert_progress_migration_fails_and_rolls_back(pool: &sqlx::PgPool, expected_error: &str) {
     let mut connection = pool.acquire().await.unwrap();
     let error = sqlx::raw_sql(PROGRESS_MIGRATION)
         .execute(&mut *connection)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains(expected_error), "{error}");
+    if expected_error == "novel has no readable chapter" {
+        assert_eq!(
+            error.as_database_error().unwrap().message(),
+            "invalid input syntax for type integer: \"cannot repair reading progress: novel has no readable chapter\"",
+        );
+    } else {
+        assert!(error.to_string().contains(expected_error), "{error}");
+    }
     // The migration owns an explicit transaction. Keep the same pooled session
     // and clear its aborted transaction before checking for partial writes.
     sqlx::query("ROLLBACK")
         .execute(&mut *connection)
         .await
         .unwrap();
+}
+
+async fn progress_migration_payload(pool: &sqlx::PgPool) -> serde_json::Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_array( \
+            (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM public.reading_progress p), \
+            (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM public.characters c), \
+            (SELECT jsonb_agg(to_jsonb(n) ORDER BY n.id) FROM public.novels n), \
+            (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM public.chapters c))",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 async fn reading_progress_json_hash(pool: &sqlx::PgPool) -> String {
@@ -593,9 +689,7 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
         .await
         .unwrap();
     sqlx::raw_sql(FRESH_SCHEMA).execute(&pool).await.unwrap();
-    for migration in ALL_MIGRATIONS {
-        sqlx::raw_sql(*migration).execute(&pool).await.unwrap();
-    }
+    apply_migrations(&pool, ALL_MIGRATIONS).await;
 
     let user_id = uuid::Uuid::from_u128(0x000000000000000000000000000000a1);
     let novel_ids = [
@@ -626,8 +720,40 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
             Some("Import provider budget exhausted; re-upload the source"),
         ),
     ];
-    for (novel_id, (title, status, deviation_mode, parse_error)) in novel_ids.iter().zip(novel_rows)
-    {
+    let generated = ["pending", "parsing", "error"]
+        .into_iter()
+        .flat_map(|status| {
+            ["canon", "creative", "remix"]
+                .into_iter()
+                .flat_map(move |mode| {
+                    [false, true].into_iter().flat_map(move |has_chapter| {
+                        [1, 7]
+                            .into_iter()
+                            .map(move |current| (status, mode, has_chapter, current))
+                    })
+                })
+        });
+    let cases = novel_ids
+        .into_iter()
+        .zip(novel_rows)
+        .map(|(id, (title, status, mode, error))| (id, title, status, mode, error, false, 1))
+        .chain(
+            generated
+                .enumerate()
+                .map(|(index, (status, mode, chapters, current))| {
+                    (
+                        uuid::Uuid::from_u128(0x100 + index as u128),
+                        "generated incomplete source",
+                        status,
+                        mode,
+                        (status == "error")
+                            .then_some("Import provider budget exhausted; re-upload the source"),
+                        chapters,
+                        current,
+                    )
+                }),
+        );
+    for (novel_id, title, status, deviation_mode, parse_error, has_chapter, current) in cases {
         sqlx::query(
             "INSERT INTO public.novels \
              (id, user_id, title, total_chapters, status, parse_error, deviation_mode, original_file_key) \
@@ -662,33 +788,55 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
             "INSERT INTO public.reading_progress \
              (id, user_id, novel_id, current_chapter, reader_identity, reader_identity_type, \
               reader_character_id, deviation_mode, last_read_at, created_at) \
-             VALUES (uuid_generate_v4(), $1, $2, 1, $3, 'self', NULL, $4::public.deviation_mode, \
+             VALUES (uuid_generate_v4(), $1, $2, $5, $3, 'self', NULL, $4::public.deviation_mode, \
                      '2025-01-02 03:04:05+00', '2024-01-02 03:04:05+00')",
         )
         .bind(user_id)
         .bind(novel_id)
         .bind(format!("\tReader for {title}\t"))
         .bind(deviation_mode)
+        .bind(current)
+        .execute(&pool)
+        .await
+        .unwrap();
+        if has_chapter {
+            sqlx::query("INSERT INTO public.chapters (novel_id, chapter_number, title, content) VALUES ($1, 1, 'Legacy chapter', 'Chapter body')")
+                .bind(novel_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let (job_status, attempt, failure) = match status {
+            "pending" => ("pending", 0_i64, None),
+            "parsing" => ("in_progress", 1, None),
+            "error" => ("failed", 3, Some("budget_exhausted")),
+            _ => unreachable!(),
+        };
+        sqlx::query(
+            "INSERT INTO public.novel_import_jobs \
+             (novel_id, stage, status, attempt, lease_expires_at, failure_code) \
+             VALUES ($1, 'source', $2, $3, CASE WHEN $2 = 'in_progress' \
+                     THEN '2035-01-01 00:00:00+00'::timestamptz ELSE NULL END, $4)",
+        )
+        .bind(novel_id)
+        .bind(job_status)
+        .bind(attempt)
+        .bind(failure)
         .execute(&pool)
         .await
         .unwrap();
     }
 
-    sqlx::query(
-        "INSERT INTO public.novel_import_jobs \
-         (novel_id, stage, status, attempt, lease_expires_at, failure_code) VALUES \
-         ($1, 'source', 'pending', 0, NULL, NULL), \
-         ($2, 'source', 'in_progress', 1, '2035-01-01 00:00:00+00', NULL), \
-         ($3, 'source', 'failed', 3, NULL, 'budget_exhausted'), \
-         ($4, 'source', 'failed', 3, NULL, 'budget_exhausted')",
+    let covered_cases: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT (n.status, n.deviation_mode, p.current_chapter, c.id IS NOT NULL)) \
+         FROM public.novels n JOIN public.reading_progress p ON p.novel_id = n.id \
+         LEFT JOIN public.chapters c ON c.novel_id = n.id \
+         WHERE n.title = 'generated incomplete source' AND n.total_chapters = 0",
     )
-    .bind(novel_ids[0])
-    .bind(novel_ids[1])
-    .bind(novel_ids[2])
-    .bind(novel_ids[3])
-    .execute(&pool)
+    .fetch_one(&pool)
     .await
     .unwrap();
+    assert_eq!(covered_cases, 36);
 
     // A restored legacy record can have 120 actual chapters while its advertised
     // total remains zero. It is not safe to infer or rewrite that user's progress.
@@ -745,18 +893,14 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
     .unwrap();
     assert_eq!(detached_shelf_count, 0);
 
-    let progress_before = reading_progress_json_hash(&pool).await;
-    let characters_before = character_json_hash(&pool).await;
+    let payload_before = progress_migration_payload(&pool).await;
     let import_markers_before = import_marker_json_hash(&pool).await;
     let shelves_before = user_novels_json_hash(&pool).await;
     for _ in 0..2 {
-        for migration in ALL_MIGRATIONS {
-            sqlx::raw_sql(*migration).execute(&pool).await.unwrap();
-        }
+        apply_migrations(&pool, ALL_MIGRATIONS).await;
+        assert_eq!(progress_migration_payload(&pool).await, payload_before);
+        assert_eq!(import_marker_json_hash(&pool).await, import_markers_before);
     }
-    assert_eq!(reading_progress_json_hash(&pool).await, progress_before);
-    assert_eq!(character_json_hash(&pool).await, characters_before);
-    assert_eq!(import_marker_json_hash(&pool).await, import_markers_before);
     assert_eq!(user_novels_json_hash(&pool).await, shelves_before);
     let detached_shelf_count_after: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM public.user_novels WHERE user_id = $1 AND novel_id = $2",
@@ -792,9 +936,9 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
         .unwrap();
     assert_eq!(shelf_count_before, 0);
     for _ in 0..2 {
-        for migration in ALL_MIGRATIONS {
-            sqlx::raw_sql(*migration).execute(&pool).await.unwrap();
-        }
+        apply_migrations(&pool, ALL_MIGRATIONS).await;
+        assert_eq!(progress_migration_payload(&pool).await, payload_before);
+        assert_eq!(import_marker_json_hash(&pool).await, import_markers_before);
     }
     assert_eq!(user_novels_json_hash(&pool).await, empty_shelves_before);
     let shelf_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.user_novels")
@@ -854,11 +998,9 @@ async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
     .await
     .unwrap();
 
-    let progress_before = reading_progress_json_hash(&pool).await;
-    let characters_before = character_json_hash(&pool).await;
+    let payload_before = progress_migration_payload(&pool).await;
     assert_progress_migration_fails_and_rolls_back(&pool, "novel has no readable chapter").await;
-    assert_eq!(reading_progress_json_hash(&pool).await, progress_before);
-    assert_eq!(character_json_hash(&pool).await, characters_before);
+    assert_eq!(progress_migration_payload(&pool).await, payload_before);
 
     // Historical schemas may expose status as text rather than the current
     // enum. Unknown and NULL values must remain conservative, just like a
@@ -867,37 +1009,42 @@ async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE public.novels SET status = 'unknown'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let progress_before_unknown_status = reading_progress_json_hash(&pool).await;
-    let characters_before_unknown_status = character_json_hash(&pool).await;
-    assert_progress_migration_fails_and_rolls_back(&pool, "novel has no readable chapter").await;
-    assert_eq!(
-        reading_progress_json_hash(&pool).await,
-        progress_before_unknown_status
-    );
-    assert_eq!(
-        character_json_hash(&pool).await,
-        characters_before_unknown_status
-    );
-
-    sqlx::query("UPDATE public.novels SET status = NULL")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let progress_before_null_status = reading_progress_json_hash(&pool).await;
-    let characters_before_null_status = character_json_hash(&pool).await;
-    assert_progress_migration_fails_and_rolls_back(&pool, "novel has no readable chapter").await;
-    assert_eq!(
-        reading_progress_json_hash(&pool).await,
-        progress_before_null_status
-    );
-    assert_eq!(
-        character_json_hash(&pool).await,
-        characters_before_null_status
-    );
+    for with_chapter in [false, true] {
+        if with_chapter {
+            sqlx::query(
+                "INSERT INTO public.chapters (id, novel_id, chapter_number) VALUES \
+                 ('00000000-0000-0000-0000-0000000000b5', '00000000-0000-0000-0000-0000000000b2', 1)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for status in [
+            None,
+            Some("unknown"),
+            Some("ready"),
+            Some("Pending"),
+            Some("PARSING"),
+            Some("Error"),
+            Some("pending "),
+            Some(" parsing"),
+            Some("error\t"),
+        ] {
+            sqlx::query("UPDATE public.novels SET status = $1")
+                .bind(status)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let payload_before = progress_migration_payload(&pool).await;
+            assert_progress_migration_fails_and_rolls_back(&pool, "novel has no readable chapter")
+                .await;
+            assert_eq!(
+                progress_migration_payload(&pool).await,
+                payload_before,
+                "status {status:?}, chapter present {with_chapter}"
+            );
+        }
+    }
 
     pool.close().await;
     sqlx::query("DROP DATABASE novelworld_legacy_progress_missing_status WITH (FORCE)")
@@ -1253,114 +1400,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .await
     .unwrap();
     for _ in 0..2 {
-        sqlx::raw_sql(CHAT_TURN_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(NARRATIVE_CHOICE_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(SEED_REMOVAL_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(RUNTIME_LLM_CONFIG_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CHAPTER_LORE_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(LLM_THINKING_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(NARRATIVE_ANCHOR_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(PLAYER_TIMELINE_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CANON_STORY_MODEL_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(NARRATIVE_TRANSITION_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(LIVING_WORLD_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(SOURCE_FILE_STORAGE_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(DURABLE_IMPORT_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(ERASURE_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CANON_CHECKPOINT_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CANON_CHECKPOINT_EXPANSION_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(SHARED_NOVEL_SHELVES_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(ADVANCED_GAME_RULES_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(WORLD_TURN_MEMORY_PROJECTION_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CHAPTER_TRANSLATIONS_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(USER_LLM_CONFIG_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(PERSONA_PROVENANCE_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(DIAGNOSTIC_LLM_BUDGET_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(DEEPSEEK_V41_DIAGNOSTIC_COST_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(BUDGETED_EMBEDDING_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(WORLD_TURN_COMPLETION_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
+        apply_migrations(&fresh, FRESH_CHAT_REPLAY).await;
     }
 
     let fresh_diagnostic_schema = diagnostic_budget_schema_signature(&fresh).await;
@@ -1373,22 +1413,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         .await
         .unwrap();
     for _ in 0..2 {
-        sqlx::raw_sql(DIAGNOSTIC_LLM_BUDGET_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(DEEPSEEK_V41_DIAGNOSTIC_COST_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(BUDGETED_EMBEDDING_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
-        sqlx::raw_sql(DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
+        apply_migrations(&fresh, FRESH_BUDGET_REPLAY).await;
     }
     assert_eq!(
         fresh_diagnostic_schema,
@@ -2866,126 +2891,12 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         .await
         .unwrap();
     for _ in 0..2 {
-        sqlx::raw_sql(PROGRESS_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CHAT_TURN_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(NARRATIVE_CHOICE_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(SEED_REMOVAL_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(RUNTIME_LLM_CONFIG_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CHAPTER_LORE_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(LLM_THINKING_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(NARRATIVE_ANCHOR_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(PLAYER_TIMELINE_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CANON_STORY_MODEL_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(NARRATIVE_TRANSITION_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(LIVING_WORLD_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(SOURCE_FILE_STORAGE_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(DURABLE_IMPORT_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(ERASURE_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CANON_CHECKPOINT_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CANON_CHECKPOINT_EXPANSION_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(SHARED_NOVEL_SHELVES_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(ADVANCED_GAME_RULES_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(WORLD_TURN_MEMORY_PROJECTION_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CHAPTER_TRANSLATIONS_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(USER_LLM_CONFIG_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(PERSONA_PROVENANCE_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CHAT_WORLD_REVISION_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(DIAGNOSTIC_LLM_BUDGET_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(CHAT_SUMMARY_WINDOWS_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(DEEPSEEK_V41_DIAGNOSTIC_COST_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(BUDGETED_EMBEDDING_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
-        sqlx::raw_sql(WORLD_TURN_COMPLETION_MIGRATION)
-            .execute(&mut *non_default_path)
-            .await
-            .unwrap();
+        for &migration in LEGACY_CHAT_REPLAY {
+            sqlx::raw_sql(migration)
+                .execute(&mut *non_default_path)
+                .await
+                .unwrap();
+        }
     }
     sqlx::query("RESET search_path")
         .execute(&mut *non_default_path)
