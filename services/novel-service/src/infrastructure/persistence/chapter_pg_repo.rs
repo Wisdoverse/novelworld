@@ -440,6 +440,7 @@ impl ChapterRepository for ChapterPgRepository {
         limit: usize,
     ) -> Result<Vec<LoreExcerpt>> {
         let terms = lore_search_terms(query);
+        // In the PostgreSQL 18.6 trial, OFFSET 0 kept the score filter outside ranked.
         let rows = sqlx::query_as::<_, LoreExcerptRow>(
             r#"
             WITH ranked AS (
@@ -464,6 +465,7 @@ impl ChapterRepository for ChapterPgRepository {
                 JOIN chapters AS chapter ON chapter.id = chunk.chapter_id
                 WHERE chapter.novel_id = $1
                   AND chapter.chapter_number BETWEEN 1 AND $2
+                  OFFSET 0
             )
             SELECT chapter_number, title, content, score
             FROM ranked
