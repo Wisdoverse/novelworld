@@ -297,6 +297,29 @@ theorem history_conserves_charge (reg : Registration) (history : List (Nat × Re
       exact ih _ (step_preserves_limits reg ledger item.1 item.2 bound)
   exact ⟨preserve {} (by simp [within, total, zero]), attempts_eq_receipts _⟩
 
+def acknowledgement (delivered : Bool) (outcome : Option Result) : Option Result :=
+  if delivered then outcome else none
+
+theorem absent_acknowledgement_can_hide_a_committed_quote
+    (reg : Registration) (ledger : Ledger) (id operation limit now : Nat) (price : Pricing)
+    (priced : reg.pricing operation = some price)
+    (shape : price.embedding = decide (limit = 0)) (bounded : limit ≤ price.outputCeiling)
+    (fresh : findReceipt id ledger.receipts = none) (openLedger : ledger.sealed = false)
+    (early : now < reg.expiry) (fits : within (add (quote price limit) (total ledger.receipts)) reg.limit) :
+    let next := step reg ledger reg.binding (.reserve id operation limit now)
+    next.2 = .reserved ((total ledger.receipts).attempts + 1) (quote price limit) ∧
+      acknowledgement false (some next.2) = acknowledgement false none ∧
+      acknowledgement true (some next.2) = some next.2 ∧
+      total next.1.receipts = add (quote price limit) (total ledger.receipts) ∧
+      within (total ledger.receipts) reg.limit ∧ within (total next.1.receipts) reg.limit := by
+  obtain ⟨reservedResult, _, charged⟩ :=
+    reserve_records_full_quote reg ledger id operation limit now price priced shape bounded
+      fresh openLedger early fits
+  have before : within (total ledger.receipts) reg.limit := by
+    simp only [within, add] at fits ⊢
+    refine ⟨?_, ?_, ?_⟩ <;> omega
+  exact ⟨reservedResult, rfl, rfl, charged, before, charged.symm ▸ fits⟩
+
 def examplePrice : Pricing := ⟨7, 100, 8, 0, 0, true⟩
 def exampleRegistration : Registration :=
   ⟨1, 10, ⟨2, 200, 0⟩, fun operation => if operation = 0 then some examplePrice else none⟩
@@ -321,5 +344,15 @@ def paidRegistration : Registration :=
 example : total (run paidRegistration {}
     [(1, .reserve 9 0 8 9), (1, .settle 9 { exampleUsage with output := 4 }),
      (1, .settle 9 { exampleUsage with output := 4 })]).receipts = ⟨1, 44, 92⟩ := by decide
+
+-- An acquisition canceled before any step also has no acknowledged result.
+-- The same observation can hide a successful charge.
+example :
+    let initial : Ledger := {}
+    let committed := step exampleRegistration initial 1 (.reserve 9 0 0 9)
+    acknowledgement false (some committed.2) = acknowledgement false none ∧
+      committed.2 ≠ .exhausted ∧
+      (total initial.receipts).attempts = 0 ∧ (total committed.1.receipts).attempts = 1 :=
+  by decide
 
 end BudgetLedger
