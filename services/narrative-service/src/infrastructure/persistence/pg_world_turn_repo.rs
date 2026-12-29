@@ -14,7 +14,7 @@ use crate::domain::{
     },
 };
 
-use super::ensure_choice_projection_consistent;
+use super::{ensure_choice_projection_consistent, pg_world_state_repo::WorldStateRow};
 
 #[derive(Debug, FromRow)]
 struct WorldTurnRow {
@@ -73,14 +73,6 @@ impl WorldTurnRow {
 }
 
 #[derive(Debug, FromRow)]
-struct WorldStateRow {
-    user_id: Uuid,
-    novel_id: Uuid,
-    state: serde_json::Value,
-    updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, FromRow)]
 struct RecoverableTurnRow {
     turn_id: Uuid,
     action: serde_json::Value,
@@ -100,17 +92,6 @@ impl TryFrom<RecoverableTurnRow> for RecoverableWorldTurn {
             expected_turn_number: row.expected_turn_number,
             expected_source_chapter: row.expected_source_chapter,
         })
-    }
-}
-
-impl From<WorldStateRow> for WorldState {
-    fn from(row: WorldStateRow) -> Self {
-        Self {
-            user_id: row.user_id,
-            novel_id: row.novel_id,
-            state: row.state,
-            updated_at: row.updated_at,
-        }
     }
 }
 
