@@ -668,6 +668,12 @@ on both sides. The fixed-delay first-content target of 0.826 s remains below
 the 1.000 s provider hold.
 [Single-word ranking trial #1051](https://github.com/Wisdoverse/novelworld/issues/1051).
 
+The [bounded score pilot #1053](https://github.com/Wisdoverse/novelworld/issues/1053)
+reduced content similarity calls from 4,001 to one for the full question.
+At chapter 400, seven of eight requests returned grounded context. The
+unscored replay passed all eight. The original fallback stopped the trial
+before scoring. Keep the #1045 SQL and two-second client deadline.
+
 ### Decision rule
 
 A passing report keeps the current architecture. It does not justify a durable
