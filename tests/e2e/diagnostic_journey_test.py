@@ -1,9 +1,11 @@
 """Offline checks; CI also supplies an isolated disposable PostgreSQL."""
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -60,6 +62,49 @@ class DiagnosticJourneyTest(unittest.TestCase):
             "output_dir": str(self.output),
             "ledger_path": str(self.directory / (budget_id + ".jsonl")),
         }
+
+    def test_projection_recovery_observes_unrounded_deadline(self):
+        deadline = 100.0
+        query = "SELECT memory_projection_status FROM world_turns WHERE id = 'pending-id'"
+        database_error = RuntimeError("synthetic read failure")
+        for label, clocks, statuses, waits, expected in (
+            ("exact", [deadline, deadline], ["saved"], 0, 90000),
+            ("round up inside", [99.0, 99.9996], ["saved"], 0, 90000),
+            ("round down outside", [99.0, 100.0004], ["saved"], 0, None),
+            ("adjacent inside", [99.0, math.nextafter(deadline, -math.inf)], ["saved"], 0, 90000),
+            ("adjacent outside", [99.0, math.nextafter(deadline, math.inf)], ["saved"], 0, None),
+            ("late admitted read", [deadline, 100.001], ["saved"], 0, None),
+            ("expired entry", [100.001, 100.001], [], 0, None),
+            ("pending then saved", [10.0, 11.0, 11.3], ["pending", "saved"], 1, 1300),
+            ("persistent pending", [99.0, 100.0, 101.0, 101.0], ["pending", "pending"], 2, None),
+            ("skipped", [10.0, 10.1], ["skipped"], 0, None),
+            ("missing", [10.0, 10.1], [""], 0, None),
+            ("database error", [10.0], [database_error], 0, database_error),
+        ):
+            with self.subTest(case=label):
+                journey = object.__new__(RUNNER.Journey)
+                calls = mock.Mock()
+                journey.db_scalar = calls.db_scalar
+                calls.db_scalar.side_effect = statuses
+                with mock.patch.object(RUNNER.time, "monotonic", side_effect=clocks) as clock, \
+                     mock.patch.object(RUNNER.time, "sleep", side_effect=calls.sleep):
+                    if expected is database_error:
+                        with self.assertRaises(RuntimeError) as raised:
+                            journey.wait_for_projection_saved("pending-id", 10.0)
+                        self.assertIs(raised.exception, database_error)
+                    elif expected is None:
+                        with self.assertRaises(RUNNER.QualificationFailure) as raised:
+                            journey.wait_for_projection_saved("pending-id", 10.0)
+                        self.assertEqual(str(raised.exception), "pending_projection_recovery_timeout")
+                    else:
+                        self.assertEqual(journey.wait_for_projection_saved("pending-id", 10.0), expected)
+                expected_calls = []
+                for index in range(len(statuses)):
+                    expected_calls.append(mock.call.db_scalar(query))
+                    if index < waits:
+                        expected_calls.append(mock.call.sleep(1))
+                self.assertEqual(calls.mock_calls, expected_calls)
+                self.assertEqual(clock.call_count, len(clocks))
 
     def test_v2_final_world_view_capture_is_exact_private_and_bounded(self):
         view = {"session": {"turn_number": 12}, "world_state": {"state": {"threads": {"x": {"origin": "player"}}}}}
@@ -1727,26 +1772,55 @@ compose config --format json embedding
                 "model_sha": profile["embedding_model_revision"],
             }
             command_failures = {}
+            health_times = []
+            now = 0
+
+            def reset():
+                nonlocal now
+                now = 0
+                calls.clear()
+                health_times.clear()
+                command_failures.clear()
+                journey.base_prestarted = False
+                journey.private_report = {}
+                journey.report["stages"].clear()
 
             def bounded(command, *, stdin=b"", **_kwargs):
+                nonlocal now
                 calls.append((command, stdin))
                 if command[-1] == "/usr/bin/curl":
                     step = "curl_check"
                 elif command[-1].endswith("/health"):
                     step = "health"
+                    if health_times:
+                        now = health_times.pop(0)
                 elif command[-1].endswith("/info"):
                     step = "info"
                 elif command[-1].endswith("/v1/embeddings"):
                     step = "embedding"
                 else:
                     step = None
+                nginx = journey.prefix + "-nginx"
+                if step == "curl_check":
+                    self.assertEqual(command, ["docker", "exec", nginx, "test", "-x", "/usr/bin/curl"])
+                else:
+                    expected_prefix = ["docker", "exec", "-i", nginx, "/usr/bin/curl",
+                                       "--fail", "--silent", "--show-error", "--max-time", "5"]
+                    if step == "embedding":
+                        expected_prefix += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
+                    endpoint = "/v1/embeddings" if step == "embedding" else f"/{step}"
+                    self.assertEqual(command, [*expected_prefix, "http://embedding:80" + endpoint])
+                payload = (b'{"input":"NovelWorld local embedding probe","model":"'
+                           + profile["embedding_model"].encode() + b'"}')
+                self.assertEqual(stdin, payload if step == "embedding" else b"")
                 if step in command_failures:
                     failure = command_failures[step]
                     if isinstance(failure, list):
                         failure = failure.pop(0)
                         if not command_failures[step]:
                             del command_failures[step]
-                    raise failure
+                    if failure is not None:
+                        raise failure
                 if command[-1].endswith("/info"):
                     return (info_response if isinstance(info_response, bytes)
                             else CONTROL.canonical(info_response))
@@ -1763,8 +1837,13 @@ compose config --format json embedding
                             else CONTROL.canonical(embedding_response))
                 return b""
 
-            with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                    mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
+            @contextmanager
+            def probe_commands():
+                with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
+                        mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
+                    yield
+
+            with probe_commands():
                 journey.prestart_v5()
             self.assertTrue(journey.base_prestarted)
             self.assertEqual(journey.private_report["local_embedding_prestart"]["runtime_image"],
@@ -1781,28 +1860,41 @@ compose config --format json embedding
             self.assertEqual(list(self.output.iterdir()), [])
 
             if schema == CONTROL.REGISTRATION_SCHEMA_V7:
-                for environment in (None, {}, [], [7], ["RAYON_NUM_THREADS=4"],
-                                    ["RAYON_NUM_THREADS=4", "MKL_NUM_THREADS=8"],
-                                    ["RAYON_NUM_THREADS=8", "MKL_NUM_THREADS=4"],
-                                    ["RAYON_NUM_THREADS=4", "MKL_NUM_THREADS=4", "MKL_NUM_THREADS=4"],
-                                    ["RAYON_NUM_THREADS=4", "MKL_NUM_THREADS=4", "RAYON_NUM_THREADS=4"]):
-                    with self.subTest(environment=environment), \
-                            mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command") as probe:
-                        with self.assertRaises(RUNNER.QualificationFailure) as invalid:
+                rayon, mkl = "RAYON_NUM_THREADS=4", "MKL_NUM_THREADS=4"
+                cases = [(invalid, False) for invalid in (None, {}, [7])]
+                cases += [
+                    ([*left, *right], left == [rayon] and right == [mkl])
+                    for left in ([], [rayon], ["RAYON_NUM_THREADS=8"], [rayon, rayon])
+                    for right in ([], [mkl], ["MKL_NUM_THREADS=8"], [mkl, mkl])
+                ]
+                unrelated = ["PATH=/usr/bin", "RAYON_NUM_THREADS_HINT=8", "MKL_NUM_THREADS_HINT=8"]
+                cases += [([rayon, mkl, rayon], False), ([mkl, rayon, mkl], False),
+                          (["PATH=/usr/bin", mkl, rayon], True)]
+                cases += [([*unrelated, *ordering], True)
+                          for ordering in ((rayon, mkl), (mkl, rayon))]
+                for environment, accepted in cases:
+                    with self.subTest(environment=environment), probe_commands():
+                        reset()
+                        if accepted:
                             journey.prestart_v5()
-                        self.assertEqual(invalid.exception.code, "local_embedding_thread_limits_invalid")
-                        probe.assert_not_called()
-                environment = ["PATH=/usr/bin", "MKL_NUM_THREADS=4", "RAYON_NUM_THREADS=4"]
-                with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                        mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
+                            self.assertTrue(journey.base_prestarted)
+                        else:
+                            with self.assertRaises(RUNNER.QualificationFailure) as invalid:
+                                journey.prestart_v5()
+                            self.assertEqual(invalid.exception.code, "local_embedding_thread_limits_invalid")
+                            self.assertEqual(calls, [])
+            else:
+                environment = ["RAYON_NUM_THREADS=8", "RAYON_NUM_THREADS=4", "UNRELATED=1"]
+                reset()
+                with probe_commands():
                     journey.prestart_v5()
+                self.assertTrue(journey.base_prestarted)
 
             for invalid_response in (None, [], "not-an-object"):
                 with self.subTest(profile=path, response=invalid_response):
+                    reset()
                     embedding_response = invalid_response
-                    with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
+                    with probe_commands():
                         with self.assertRaises(RUNNER.QualificationFailure) as invalid:
                             journey.prestart_v5()
                     self.assertEqual(invalid.exception.code, "local_embedding_probe_invalid")
@@ -1812,12 +1904,12 @@ compose config --format json embedding
                 ("embedding", b"{not-json", "local_embedding_probe_invalid"),
             ):
                 with self.subTest(profile=path, malformed_json=step):
+                    reset()
                     if step == "info":
                         info_response = malformed
                     else:
                         embedding_response = malformed
-                    with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
+                    with probe_commands():
                         with self.assertRaises(RUNNER.QualificationFailure) as invalid:
                             journey.prestart_v5()
                     self.assertEqual(invalid.exception.code, expected)
@@ -1836,76 +1928,138 @@ compose config --format json embedding
                 "usage": {"prompt_tokens": 6, "total_tokens": 6},
                 "data": [{"embedding": [0.0] * 1024}],
             }
-            command_cases = (
-                ("curl_check", RUNNER.diagnostic.DiagnosticFailure(
-                    "diagnostic_command_failed", exit_code=22),
-                 "local_embedding_curl_check_command_failed_exit_22"),
-                ("info", RUNNER.diagnostic.DiagnosticFailure(
-                    "diagnostic_command_failed", exit_code=28),
-                 "local_embedding_info_command_failed_exit_28"),
-                ("embedding", RUNNER.diagnostic.DiagnosticFailure("diagnostic_command_timeout"),
-                 "local_embedding_embedding_command_timeout"),
-            )
-            for step, failure, expected in command_cases:
-                with self.subTest(profile=path, step=step):
-                    command_failures.clear()
-                    command_failures[step] = failure
-                    with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
-                        with self.assertRaises(RUNNER.diagnostic.DiagnosticFailure) as classified:
+            def failure(exit_code):
+                return RUNNER.diagnostic.DiagnosticFailure(
+                    "diagnostic_command_timeout" if exit_code is None else "diagnostic_command_failed",
+                    exit_code=exit_code,
+                )
+
+            retryable = [failure(code) for code in (6, 7, 22, 28, None)]
+            unsafe = RUNNER.diagnostic.DiagnosticFailure("diagnostic_command_failed_unknown")
+            # The outcome table has one row on each side of the inclusive deadline.
+            histories = [
+                ((result.exit_code, observed, prefix), [*early, result, None],
+                 [*times, observed, observed + 1], prefix + sleeps, error)
+                for result in retryable
+                for observed, sleeps, error in ((1199, 1, None),
+                                                (1200, 0, "local_embedding_health_timeout"),
+                                                (1201, 0, "local_embedding_health_timeout"))
+                for prefix, early, times in ((0, [], []), (1, [retryable[0]], [10]))
+            ]
+            histories.extend((
+                ("mixed_success", [*retryable, None], [0, 1, 2, 3, 1199, 1200], 5, None),
+                ("unsafe_after_retry", [retryable[0], unsafe], [0, 1201], 1, unsafe.code),
+                ("signal_after_retry", [retryable[1], failure(-6)], [0, 1], 1,
+                 "local_embedding_health_command_failed_signal_6"),
+                ("late_success", [None], [1201], 0, None),
+            ))
+            histories.extend((code, [RUNNER.diagnostic.DiagnosticFailure(code)], [0], 0, code)
+                             for code in ("diagnostic_command_stop_unproven",
+                                          "diagnostic_command_output_oversized",
+                                          "diagnostic_command_bounds_invalid",
+                                          "diagnostic_command_failed_unknown"))
+            histories.append(("no_exit_code", [RUNNER.diagnostic.DiagnosticFailure(
+                "diagnostic_command_failed")], [0], 0, "local_embedding_health_command_failed"))
+            histories.extend((code, [failure(code)], [0], 0, f"local_embedding_health_command_failed_{suffix}")
+                             for code, suffix in ((5, "exit_5"), (125, "exit_125"), (-9, "signal_9")))
+            for label, results, timestamps, sleeps, error in histories:
+                with self.subTest(schema=schema, history=label):
+                    reset()
+                    command_failures["health"] = results.copy()
+                    health_times[:] = timestamps
+                    with probe_commands(), \
+                            mock.patch.object(RUNNER.time, "monotonic", side_effect=lambda: now), \
+                            mock.patch.object(RUNNER.time, "sleep") as sleep:
+                        if error is None:
                             journey.prestart_v5()
-                    self.assertEqual(classified.exception.code, expected)
+                        else:
+                            with self.assertRaises((RUNNER.QualificationFailure,
+                                                    RUNNER.diagnostic.DiagnosticFailure)) as stopped:
+                                journey.prestart_v5()
+                            self.assertEqual(stopped.exception.code, error)
+                            if error != "local_embedding_health_timeout":
+                                self.assertEqual(stopped.exception.exit_code, results[-1].exit_code)
+                    self.assertEqual(sleep.call_args_list, [mock.call(1)] * sleeps)
+                    expected = ["/usr/bin/curl"] + ["http://embedding:80/health"] * (sleeps + 1)
+                    if error is None:
+                        expected += ["http://embedding:80/info", "http://embedding:80/v1/embeddings"]
+                    self.assertEqual([argv[-1] for argv, _ in calls], expected)
+                    self.assertEqual(journey.base_prestarted, error is None)
+                    self.assertEqual("local_embedding_prestart" in journey.private_report, error is None)
 
-            with self.subTest(profile=path, health_failure="retryable_curl_exit_6"):
-                command_failures.clear()
-                command_failures["health"] = [RUNNER.diagnostic.DiagnosticFailure(
-                    "diagnostic_command_failed", exit_code=6)]
-                calls.clear()
-                with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                        mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded), \
-                        mock.patch.object(RUNNER.time, "sleep") as sleep:
-                    journey.prestart_v5()
-                sleep.assert_called_once_with(1)
-                self.assertEqual(sum(command[-1].endswith("/health") for command, _ in calls), 2)
-
-            for failure_code, expected_code in (
-                ("diagnostic_command_stop_unproven", "diagnostic_command_stop_unproven"),
-                ("diagnostic_command_output_oversized", "diagnostic_command_output_oversized"),
-                ("diagnostic_command_bounds_invalid", "diagnostic_command_bounds_invalid"),
-                ("diagnostic_command_failed_unknown", "diagnostic_command_failed_unknown"),
-                ("diagnostic_command_failed", "local_embedding_health_command_failed"),
+            for step, endpoints in (
+                ("curl_check", ["/usr/bin/curl"]),
+                ("info", ["/usr/bin/curl", "http://embedding:80/health", "http://embedding:80/info"]),
+                ("embedding", ["/usr/bin/curl", "http://embedding:80/health",
+                               "http://embedding:80/info", "http://embedding:80/v1/embeddings"]),
             ):
-                with self.subTest(profile=path, health_failure=failure_code):
-                    command_failures.clear()
-                    command_failures["health"] = RUNNER.diagnostic.DiagnosticFailure(failure_code)
-                    calls.clear()
-                    with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded), \
-                            mock.patch.object(RUNNER.time, "sleep") as sleep:
-                        with self.assertRaises(RUNNER.diagnostic.DiagnosticFailure) as propagated:
-                            journey.prestart_v5()
-                    self.assertEqual(propagated.exception.code, expected_code)
-                    sleep.assert_not_called()
-                    self.assertEqual(sum(command[-1].endswith("/health") for command, _ in calls), 1)
+                for error, suffix in ((failure(7), "command_failed_exit_7"),
+                                      (failure(22), "command_failed_exit_22"),
+                                      (failure(28), "command_failed_exit_28"),
+                                      (failure(None), "command_timeout"),
+                                      (failure(-22), "command_failed_signal_22"),
+                                      (unsafe, None)):
+                    with self.subTest(schema=schema, step=step, suffix=suffix):
+                        reset()
+                        command_failures[step] = error
+                        with probe_commands(), \
+                                mock.patch.object(RUNNER.time, "monotonic", side_effect=lambda: now), \
+                                mock.patch.object(RUNNER.time, "sleep") as sleep:
+                            with self.assertRaises(RUNNER.diagnostic.DiagnosticFailure) as stopped:
+                                journey.prestart_v5()
+                        self.assertEqual(stopped.exception.code,
+                                         f"local_embedding_{step}_{suffix}" if suffix else unsafe.code)
+                        self.assertEqual(stopped.exception.exit_code, error.exit_code)
+                        self.assertEqual([argv[-1] for argv, _ in calls], endpoints)
+                        sleep.assert_not_called()
+                        self.assertFalse(journey.base_prestarted)
 
-            for exit_code, expected in ((5, "exit_5"), (125, "exit_125"), (-9, "signal_9")):
-                with self.subTest(profile=path, health_exit=exit_code):
-                    command_failures.clear()
-                    command_failures["health"] = RUNNER.diagnostic.DiagnosticFailure(
-                        "diagnostic_command_failed", exit_code=exit_code)
-                    calls.clear()
-                    with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded), \
-                            mock.patch.object(RUNNER.time, "sleep") as sleep:
-                        with self.assertRaises(RUNNER.diagnostic.DiagnosticFailure) as propagated:
-                            journey.prestart_v5()
-                    self.assertEqual(
-                        propagated.exception.code,
-                        f"local_embedding_health_command_failed_{expected}",
-                    )
-                    self.assertEqual(propagated.exception.exit_code, exit_code)
-                    sleep.assert_not_called()
-                    self.assertEqual(sum(command[-1].endswith("/health") for command, _ in calls), 1)
+            if schema == CONTROL.REGISTRATION_SCHEMA_V6:
+                original = journey
+                for step, error, expected in (
+                    ("curl_check", failure(7), "local_embedding_curl_check_command_failed_exit_7"),
+                    ("health", unsafe, "diagnostic_command_failed_unknown"),
+                    ("embedding", failure(None), "local_embedding_embedding_command_timeout"),
+                ):
+                    with self.subTest(frozen_step=step), tempfile.TemporaryDirectory(
+                        dir=self.directory
+                    ) as directory:
+                        root = Path(directory)
+                        output = root / "output"
+                        output.mkdir(mode=0o700)
+                        with mock.patch.multiple(
+                            self, directory=root, output=output, base=root / "base.env",
+                            candidate=root / "candidate.env", registration_file=root / "registration.json",
+                        ):
+                            value = self.v6_value()
+                            value.update(output_dir=str(output), budget_id=str(uuid.uuid4()))
+                            value["ledger_path"] = str(root / (value["budget_id"] + ".jsonl"))
+                            journey = self.journey(value)
+                        reset()
+                        command_failures[step] = error
+                        with mock.patch.multiple(
+                            journey, preflight=mock.DEFAULT, prepare_compose=mock.DEFAULT,
+                            adopt_initial_release=mock.DEFAULT, compose=mock.DEFAULT,
+                            prestart_cleanup_v5=mock.DEFAULT, execute=mock.DEFAULT,
+                            write_report=mock.DEFAULT,
+                        ) as effects, mock.patch.object(
+                            journey.diagnostic_ledger, "start"
+                        ) as started, probe_commands(), mock.patch.object(
+                            RUNNER.time, "monotonic", side_effect=lambda: now
+                        ):
+                            self.assertEqual(RUNNER.run_diagnostic(journey), 1)
+                        for effect in (started, effects["execute"], effects["write_report"]):
+                            effect.assert_not_called()
+                        effects["prestart_cleanup_v5"].assert_called_once()
+                        row = json.loads(Path(value["ledger_path"]).read_text())
+                        self.assertEqual(row["status"], "Frozen")
+                        self.assertEqual(row["failure_codes"], [expected])
+                        self.assertTrue(row["cleanup_proven"])
+                        evidence = output / "prestart-failure-private.json"
+                        self.assertEqual(list(output.iterdir()), [evidence])
+                        self.assertEqual(row["prestart_evidence_sha256"], CONTROL.digest(evidence.read_bytes()))
+                        self.assertEqual(json.loads(evidence.read_bytes())["primary_failure_code"], expected)
+                journey = original
 
     def test_v5_prestart_cleanup_removes_only_labelled_project_resources(self):
         journey = object.__new__(RUNNER.Journey)

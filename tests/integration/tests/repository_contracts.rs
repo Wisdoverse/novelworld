@@ -446,14 +446,7 @@ fn transition(chapter: i32, rendered_narrative: impl Into<String>) -> NarrativeT
 #[tokio::test]
 async fn accepted_import_already_has_durable_chapters_and_claim() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("accepted-import-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "accepted-import").await;
 
     let handler = blocking_import_handler(&pool, None);
     let novel_id = handler
@@ -688,14 +681,7 @@ async fn shared_novel_has_private_shelves_progress_and_worlds() {
 #[tokio::test]
 async fn startup_recovery_claims_a_pending_import() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("startup-recovery-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "startup-recovery").await;
     let novel = Novel::create(user_id, "Startup recovery".into(), None);
     let chapter = Chapter::new(
         novel.id,
@@ -1447,14 +1433,7 @@ async fn durable_import_claim_is_recoverable_and_attempt_fenced() {
             .unwrap_or(0)
     };
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("durable-import-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "durable-import").await;
 
     let novel = Novel::create(user_id, "Durable import".into(), None);
     let chapters = vec![Chapter::new(
@@ -1682,15 +1661,8 @@ async fn seed_gapped_novel(
     novel_status: &str,
     job: Option<(&str, &str)>,
 ) -> (Uuid, Uuid) {
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(pool, "gapped-import").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("gapped-import-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, world_summary, genre, total_chapters, status) \
          VALUES ($1, $2, 'Gapped legacy novel', 'world', 'genre', 2, $3::novel_status)",
@@ -2967,14 +2939,7 @@ async fn complete_import_rejects_gapped_chapters_with_matching_count() {
 #[tokio::test]
 async fn import_character_snapshot_is_atomic_and_attempt_fenced() {
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("character-snapshot-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "character-snapshot").await;
 
     let novel = Novel::create(user_id, "Character snapshot".into(), None);
     let chapters = vec![Chapter::new(
@@ -3111,14 +3076,7 @@ async fn import_character_snapshot_is_atomic_and_attempt_fenced() {
 async fn source_file_cleanup_waits_for_shared_novel_deletion() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("source-file-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "source-file").await;
 
     let mut novel = Novel::create(user_id, "Stored source".into(), None);
     let object_key = format!("source-files/{user_id}/{}", novel.id);
@@ -3214,14 +3172,7 @@ async fn source_file_cleanup_waits_for_shared_novel_deletion() {
 async fn claimed_source_cleanup_fences_a_late_import_commit() {
     let _source_deletion_test = SOURCE_DELETION_TEST_LOCK.lock().await;
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("source-race-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let user_id = insert_test_user(&pool, "source-race").await;
 
     let mut novel = Novel::create(user_id, "Cleanup race".into(), None);
     let object_key = format!("source-files/{user_id}/{}", novel.id);
@@ -3357,15 +3308,8 @@ async fn acceptance_failure_requeues_cleanup_after_a_late_put() {
 #[tokio::test]
 async fn canon_story_models_are_versioned_and_immutable() {
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "canon-contract").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("canon-contract-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 1, 'ready')",
@@ -4155,20 +4099,12 @@ async fn wait_for_blocked_query(pool: &PgPool, needle: &str) {
 #[tokio::test]
 async fn reading_progress_creation_and_identity_transition_are_atomic() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "progress-contract").await;
     let novel_id = Uuid::new_v4();
     let future_character_id = Uuid::new_v4();
     let visible_character_id = Uuid::new_v4();
     let unknown_character_id = Uuid::new_v4();
     let invalid_character_id = Uuid::new_v4();
-
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("progress-contract-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, deviation_mode) VALUES ($1, $2, $3, 5, 'creative')",
     )
@@ -4381,16 +4317,9 @@ async fn reading_progress_creation_and_identity_transition_are_atomic() {
 #[tokio::test]
 async fn permanent_candidate_buckets_bound_legacy_without_starving_uuid_v5() {
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "memory-buckets").await;
     let novel_id = Uuid::new_v4();
     let character_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("memory-buckets-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)")
         .bind(novel_id)
         .bind(user_id)
@@ -4464,18 +4393,11 @@ async fn permanent_candidate_buckets_bound_legacy_without_starving_uuid_v5() {
 #[tokio::test]
 async fn chat_history_is_scoped_by_the_committed_reader_identity() {
     let pool = connect_test_pool(2).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "identity-history").await;
     let novel_id = Uuid::new_v4();
     let conversation_character_id = Uuid::new_v4();
     let reader_a = Uuid::new_v4();
     let reader_b = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("identity-history-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)")
         .bind(novel_id)
         .bind(user_id)
@@ -4817,7 +4739,7 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             eligible(true).count(),
             "{scope}"
         );
-        for limit in [1, 2, 3, 20] {
+        for limit in [0, 1, 2, 3, 10, 20] {
             let recent = chat_repo
                 .find_recent(
                     conversation_character_id,
@@ -4834,7 +4756,17 @@ async fn chat_history_is_scoped_by_the_committed_reader_identity() {
             assert_messages(recent, expected, &format!("{scope}, recent limit {limit}"));
         }
         for include_chapter_chat in [true, false] {
-            for (limit, offset) in [(20, 0), (2, 0), (2, 0), (2, 2), (3, 0), (3, 3), (3, 6)] {
+            for (limit, offset) in [
+                (0, 0),
+                (10, 0),
+                (20, 0),
+                (2, 0),
+                (2, 0),
+                (2, 2),
+                (3, 0),
+                (3, 3),
+                (3, 6),
+            ] {
                 let page = chat_repo
                     .find_by_character_user(
                         conversation_character_id,
@@ -4897,18 +4829,10 @@ async fn production_repositories_match_fresh_schema() {
     let pool = connect_test_pool(4).await;
     assert!(PgReadinessProbe::new(pool.clone()).is_ready().await);
 
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "repository-contract").await;
     let novel_id = Uuid::new_v4();
     let chapter_id = Uuid::new_v4();
     let character_id = Uuid::new_v4();
-
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("repository-contract-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, $3)")
         .bind(novel_id)
         .bind(user_id)
@@ -5693,24 +5617,12 @@ async fn production_repositories_match_fresh_schema() {
     legacy_state.state["relationships"] = serde_json::json!({});
     legacy_state.state["choices"] = serde_json::json!([{ "chapter": 6 }]);
     world_state_repo.update(&legacy_state).await.unwrap();
-    let future_choice_before: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let future_choice_before = raw_world_state(&pool, user_id, novel_id).await;
     assert!(world_state_repo
         .create_player_entity(&player)
         .await
         .is_err());
-    let future_choice_after: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let future_choice_after = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(future_choice_after, future_choice_before);
     assert!(future_choice_after.get("player_entity").is_none());
 
@@ -5862,13 +5774,7 @@ async fn production_repositories_match_fresh_schema() {
     .await
     .unwrap();
     assert_eq!(persisted_choices.as_array().unwrap().len(), 1);
-    let persisted_state: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let persisted_state = raw_world_state(&pool, user_id, novel_id).await;
     assert!(persisted_state.get("relationships").is_none());
     assert_eq!(
         persisted_state["player_entity"]["relationships"][character_id.to_string()]["score"],
@@ -5918,13 +5824,7 @@ async fn production_repositories_match_fresh_schema() {
             rewritten_chapter_content: format!("Rewritten chapter {chapter_number}"),
         });
     }
-    let before_player_chapter_conflict: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let before_player_chapter_conflict = raw_world_state(&pool, user_id, novel_id).await;
     sqlx::query(
         "INSERT INTO player_chapters (user_id, novel_id, chapter_number, content, origin) \
          VALUES ($1, $2, 2, '另一条已提交分支。', 'choice')",
@@ -5956,13 +5856,7 @@ async fn production_repositories_match_fresh_schema() {
         .unwrap(),
         0
     );
-    let after_player_chapter_conflict: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let after_player_chapter_conflict = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(
         after_player_chapter_conflict,
         before_player_chapter_conflict
@@ -6032,13 +5926,7 @@ async fn production_repositories_match_fresh_schema() {
         .unwrap()
         .fingerprint();
     choice_repo.commit_choice(&more_drafts[1]).await.unwrap();
-    let valid_state: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let valid_state = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(valid_state["choices"].as_array().unwrap().len(), 3);
 
     let too_late = NarrativeNode::new(
@@ -6076,13 +5964,7 @@ async fn production_repositories_match_fresh_schema() {
         .await
         .unwrap()
         .is_none());
-    let after_rejected_choice: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let after_rejected_choice = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(after_rejected_choice, valid_state);
 
     sqlx::query(
@@ -6093,13 +5975,7 @@ async fn production_repositories_match_fresh_schema() {
     .execute(&pool)
     .await
     .unwrap();
-    let malformed_player_state: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let malformed_player_state = raw_world_state(&pool, user_id, novel_id).await;
     more_drafts[2].expected_world_state_fingerprint = WorldState {
         user_id,
         novel_id,
@@ -6142,13 +6018,7 @@ async fn production_repositories_match_fresh_schema() {
     .execute(&pool)
     .await
     .unwrap();
-    let malformed_choices_state: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let malformed_choices_state = raw_world_state(&pool, user_id, novel_id).await;
     more_drafts[2].expected_world_state_fingerprint = WorldState {
         user_id,
         novel_id,
@@ -6664,15 +6534,8 @@ async fn production_repositories_match_fresh_schema() {
 #[tokio::test]
 async fn player_checkpoint_race_elects_exactly_one_timeline() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "player-race").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("player-race-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 2, 'ready')",
@@ -6737,15 +6600,8 @@ async fn player_checkpoint_race_elects_exactly_one_timeline() {
 #[tokio::test]
 async fn open_world_and_choice_race_linearizes_without_partial_commit() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "choice-world-race").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("choice-world-race-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 1, 'ready')",
@@ -6898,15 +6754,8 @@ async fn open_world_and_choice_race_linearizes_without_partial_commit() {
 #[tokio::test]
 async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() {
     let pool = connect_test_pool(4).await;
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(&pool, "legacy-orphan-choice").await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("legacy-orphan-choice-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 7, 'ready')",
@@ -6959,13 +6808,7 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
     .execute(&pool)
     .await
     .unwrap();
-    let corrupted_before: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let corrupted_before = raw_world_state(&pool, user_id, novel_id).await;
 
     let player = PlayerEntity::new(
         user_id,
@@ -7026,13 +6869,7 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
             if message.contains("durable branch choices")
     ));
 
-    let corrupted_after: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let corrupted_after = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(corrupted_after, corrupted_before);
     assert!(corrupted_after["choices"].as_array().unwrap().is_empty());
     assert!(corrupted_after.get("player_entity").is_none());
@@ -7087,14 +6924,7 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
         .execute(&pool)
         .await
         .unwrap();
-        let state_before: serde_json::Value = sqlx::query_scalar(
-            "SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2",
-        )
-        .bind(user_id)
-        .bind(novel_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let state_before = raw_world_state(&pool, user_id, novel_id).await;
 
         assert!(matches!(
             world_repo
@@ -7121,14 +6951,7 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
             Some(WorldStateError::TimelineConflict(_))
         ));
 
-        let state_after: serde_json::Value = sqlx::query_scalar(
-            "SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2",
-        )
-        .bind(user_id)
-        .bind(novel_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let state_after = raw_world_state(&pool, user_id, novel_id).await;
         assert_eq!(state_after, state_before);
         assert!(state_after.get("player_entity").is_none());
         assert!(state_after.get("open_world").is_none());
@@ -7155,13 +6978,7 @@ async fn world_turn_complete_rechecks_durable_choice_projection() {
     let turn_repo = PgWorldTurnRepository::new(pool.clone());
     let claim = world_turn_claim(user_id, novel_id);
     let attempt = world_turn_acquire(&turn_repo, &claim).await;
-    let state_before: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let state_before = raw_world_state(&pool, user_id, novel_id).await;
 
     let node = NarrativeNode::new(
         novel_id,
@@ -7204,13 +7021,7 @@ async fn world_turn_complete_rechecks_durable_choice_projection() {
         Some(WorldStateError::TimelineConflict(message))
             if message.contains("durable branch choices")
     ));
-    let state_after: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let state_after = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(state_after, state_before);
     let turn_status: (String, i64) =
         sqlx::query_as("SELECT status, attempt FROM world_turns WHERE id = $1")
@@ -7238,15 +7049,8 @@ async fn world_turn_complete_rechecks_durable_choice_projection() {
 }
 
 async fn seed_ready_novel(pool: &PgPool, email_prefix: &str, title: &str) -> (Uuid, Uuid) {
-    let user_id = Uuid::new_v4();
+    let user_id = insert_test_user(pool, email_prefix).await;
     let novel_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(format!("{email_prefix}-{user_id}@test.invalid"))
-        .bind("not-a-real-password-hash")
-        .execute(pool)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO novels (id, user_id, title, total_chapters, status) \
          VALUES ($1, $2, $3, 1, 'ready')",
@@ -7770,6 +7574,16 @@ async fn hold_world_state_row_lock(user_id: Uuid, novel_id: Uuid) -> PgConnectio
     holder
 }
 
+// Read stored JSON without domain decoding or creating a missing row.
+async fn raw_world_state(pool: &PgPool, user_id: Uuid, novel_id: Uuid) -> serde_json::Value {
+    sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
+        .bind(user_id)
+        .bind(novel_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 async fn world_state_row(pool: &PgPool, user_id: Uuid, novel_id: Uuid) -> WorldState {
     PgWorldStateRepository::new(pool.clone())
         .get_or_create(user_id, novel_id)
@@ -7777,10 +7591,37 @@ async fn world_state_row(pool: &PgPool, user_id: Uuid, novel_id: Uuid) -> WorldS
         .unwrap()
 }
 
+async fn world_writer_settings(pool: &PgPool) -> (i32, String, String) {
+    sqlx::query_as(
+        "SELECT pg_backend_pid(), current_setting('lock_timeout'), current_setting('statement_timeout')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 async fn assert_bounded_lock_failure<T: std::fmt::Debug>(
     pool: &PgPool,
+    user_id: Uuid,
+    novel_id: Uuid,
+    (lock_timeout, statement_timeout): (&str, &str),
     call: impl std::future::Future<Output = anyhow::Result<T>>,
-) {
+) -> (i32, String, String) {
+    let before = world_state_row(pool, user_id, novel_id).await;
+    sqlx::query(
+        "SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)",
+    )
+    .bind(lock_timeout)
+    .bind(statement_timeout)
+    .execute(pool)
+    .await
+    .unwrap();
+    let session = world_writer_settings(pool).await;
+    assert_eq!(
+        (session.1.as_str(), session.2.as_str()),
+        (lock_timeout, statement_timeout)
+    );
+    let mut holder = hold_world_state_row_lock(user_id, novel_id).await;
     let error = tokio::time::timeout(std::time::Duration::from_secs(10), call)
         .await
         .expect("the row-lock wait must be bounded")
@@ -7790,12 +7631,13 @@ async fn assert_bounded_lock_failure<T: std::fmt::Debug>(
         .and_then(sqlx::Error::as_database_error)
         .and_then(|database| database.code().map(|code| code.into_owned()));
     assert_eq!(code.as_deref(), Some("55P03"), "{error:#}");
-    // The pool has one connection, so this reuses the connection that failed.
-    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(lock_timeout, "0");
+    assert_eq!(world_writer_settings(pool).await, session);
+    sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+
+    let after = world_state_row(pool, user_id, novel_id).await;
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.updated_at, before.updated_at);
+    session
 }
 
 fn lock_bound_player(user_id: Uuid, novel_id: Uuid) -> PlayerEntity {
@@ -7815,41 +7657,38 @@ fn lock_bound_player(user_id: Uuid, novel_id: Uuid) -> PlayerEntity {
 #[tokio::test]
 async fn player_creation_row_lock_wait_is_bounded_and_writes_nothing() {
     let pool = connect_test_pool(1).await;
-    let (user_id, novel_id) = seed_ready_novel(&pool, "player-lock", "Player lock bound").await;
     let repo = PgWorldStateRepository::new(pool.clone());
-    let before = world_state_row(&pool, user_id, novel_id).await;
-    let player = lock_bound_player(user_id, novel_id);
-
-    let mut holder = hold_world_state_row_lock(user_id, novel_id).await;
-    assert_bounded_lock_failure(&pool, repo.create_player_entity(&player)).await;
-    sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
-
-    let after = world_state_row(&pool, user_id, novel_id).await;
-    assert_eq!(after.state, before.state);
-    assert_eq!(after.updated_at, before.updated_at);
-    assert_eq!(repo.create_player_entity(&player).await.unwrap(), player);
-    assert!(world_state_row(&pool, user_id, novel_id)
-        .await
-        .player_entity()
-        .unwrap()
-        .is_some());
-    sqlx::query("DELETE FROM novels WHERE id = $1")
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    delete_fixture_user(&pool, user_id).await;
+    for inherited in [("0", "0"), ("1s", "8s")] {
+        let (user_id, novel_id) = seed_ready_novel(&pool, "player-lock", "Player lock bound").await;
+        let player = lock_bound_player(user_id, novel_id);
+        let session = assert_bounded_lock_failure(
+            &pool,
+            user_id,
+            novel_id,
+            inherited,
+            repo.create_player_entity(&player),
+        )
+        .await;
+        assert_eq!(repo.create_player_entity(&player).await.unwrap(), player);
+        assert_eq!(world_writer_settings(&pool).await, session);
+        assert!(world_state_row(&pool, user_id, novel_id)
+            .await
+            .player_entity()
+            .unwrap()
+            .is_some());
+        sqlx::query("DELETE FROM novels WHERE id = $1")
+            .bind(novel_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        delete_fixture_user(&pool, user_id).await;
+    }
 }
 
 #[tokio::test]
 async fn world_entry_row_lock_wait_is_bounded_and_writes_nothing() {
     let pool = connect_test_pool(1).await;
-    let (user_id, novel_id) = seed_ready_novel(&pool, "world-lock", "World lock bound").await;
     let repo = PgWorldStateRepository::new(pool.clone());
-    repo.get_or_create(user_id, novel_id).await.unwrap();
-    repo.create_player_entity(&lock_bound_player(user_id, novel_id))
-        .await
-        .unwrap();
     let context = WorldEntryContext {
         series_setting: None,
         model_version: 1,
@@ -7867,31 +7706,38 @@ async fn world_entry_row_lock_wait_is_bounded_and_writes_nothing() {
         scheduled_events: vec![],
         character_goals: vec![],
     };
-    let before = world_state_row(&pool, user_id, novel_id).await;
-
-    let mut holder = hold_world_state_row_lock(user_id, novel_id).await;
-    assert_bounded_lock_failure(
-        &pool,
-        repo.start_open_world(user_id, novel_id, &context, None),
-    )
-    .await;
-    sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
-
-    let after = world_state_row(&pool, user_id, novel_id).await;
-    assert_eq!(after.state, before.state);
-    assert_eq!(after.updated_at, before.updated_at);
-    assert!(after.open_world().unwrap().is_none());
-    let started = repo
-        .start_open_world(user_id, novel_id, &context, None)
-        .await
-        .unwrap();
-    assert!(started.open_world().unwrap().is_some());
-    sqlx::query("DELETE FROM novels WHERE id = $1")
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    delete_fixture_user(&pool, user_id).await;
+    for inherited in [("0", "0"), ("1s", "8s")] {
+        let (user_id, novel_id) = seed_ready_novel(&pool, "world-lock", "World lock bound").await;
+        repo.get_or_create(user_id, novel_id).await.unwrap();
+        repo.create_player_entity(&lock_bound_player(user_id, novel_id))
+            .await
+            .unwrap();
+        assert!(world_state_row(&pool, user_id, novel_id)
+            .await
+            .open_world()
+            .unwrap()
+            .is_none());
+        let session = assert_bounded_lock_failure(
+            &pool,
+            user_id,
+            novel_id,
+            inherited,
+            repo.start_open_world(user_id, novel_id, &context, None),
+        )
+        .await;
+        let started = repo
+            .start_open_world(user_id, novel_id, &context, None)
+            .await
+            .unwrap();
+        assert!(started.open_world().unwrap().is_some());
+        assert_eq!(world_writer_settings(&pool).await, session);
+        sqlx::query("DELETE FROM novels WHERE id = $1")
+            .bind(novel_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        delete_fixture_user(&pool, user_id).await;
+    }
 }
 
 async fn seed_world_turn(pool: &PgPool) -> (Uuid, Uuid, WorldEntryContext) {
@@ -10461,6 +10307,184 @@ fn source_delta_at(
             source_chapters: vec![from + 1],
         }],
     }
+}
+
+fn adjacent_world_source(
+    expected_turn_number: i64,
+) -> narrative_service::domain::entities::world_source::WorldSourceCommand {
+    narrative_service::domain::entities::world_source::WorldSourceCommand {
+        expected_turn_number,
+        expected_source_chapter: 2,
+        target_chapter: 3,
+    }
+}
+
+#[tokio::test]
+async fn world_source_row_lock_wait_is_bounded_and_writes_nothing() {
+    let pool = connect_test_pool(1).await;
+    let states = PgWorldStateRepository::new(pool.clone());
+    let command = adjacent_world_source(0);
+    let delta = source_delta_at(2);
+    // The inherited statement timeout must be shorter than the writer's lock bound.
+    for inherited in [("0", "0"), ("1s", "2s")] {
+        let (user, novel, _) = seed_world_turn(&pool).await;
+        let key = Uuid::new_v4();
+        let extend = || states.extend_world_source(key, user, novel, &command, &delta);
+        let session = assert_bounded_lock_failure(&pool, user, novel, inherited, extend()).await;
+        assert_eq!(
+            states
+                .confirm_source_operation(user, novel, key)
+                .await
+                .unwrap(),
+            None
+        );
+        let operation = extend().await.unwrap();
+        assert_eq!(operation.command, command);
+        assert_eq!(operation.source_context.unlocked_through_chapter, 3);
+        assert_eq!(world_writer_settings(&pool).await, session);
+        delete_fixture_user(&pool, user).await;
+    }
+}
+
+#[tokio::test]
+async fn world_source_busy_preserves_outstanding_turn_authority() {
+    use narrative_service::domain::entities::world_source::{WorldSourceError, WorldSourceReceipt};
+
+    #[derive(Debug, Clone, Copy)]
+    enum Occupancy {
+        Live,
+        Expired,
+        Pending,
+    }
+
+    let pool = connect_test_pool(1).await;
+    let scan_pool = connect_test_pool(1).await;
+    let scan_guard = pending_projection_scan_guard(&scan_pool).await;
+    let states = PgWorldStateRepository::new(pool.clone());
+    let turns = PgWorldTurnRepository::new(pool.clone());
+    let delta = source_delta_at(2);
+
+    for reclaimed in [false, true] {
+        for (terminal, expire_before_failure) in [
+            (None, false),
+            (None, true),
+            (Some(MemoryProjectionStatus::Saved), false),
+            (Some(MemoryProjectionStatus::Skipped), false),
+        ] {
+            let (user, novel, context) = seed_world_turn(&pool).await;
+            let mut claim = world_turn_claim(user, novel);
+            claim.expected_source_chapter = Some(2);
+            let snapshot = || {
+                sqlx::query_as::<_, (serde_json::Value, serde_json::Value, Option<bool>)>(
+                    "SELECT to_jsonb(w), to_jsonb(t), t.lease_expires_at <= NOW()
+                     FROM world_turns t JOIN world_states w USING (user_id, novel_id) WHERE t.id=$1",
+                )
+                .bind(claim.id)
+                .fetch_one(&pool)
+            };
+            let check_busy = async |occupancy: Occupancy, attempt: i64| {
+                let (clock, status, expired) = match occupancy {
+                    Occupancy::Live => (0, "in_progress", Some(false)),
+                    Occupancy::Expired => (0, "in_progress", Some(true)),
+                    Occupancy::Pending => (1, "completed", None),
+                };
+                let (world, turn, lease_expired) = snapshot().await.unwrap();
+                assert_eq!(turn["status"], status);
+                assert_eq!(turn["expected_source_chapter"], 2);
+                assert_eq!(turn["attempt"], attempt);
+                assert_eq!(turn["memory_projection_status"], "pending");
+                assert_eq!(lease_expired, expired);
+                let state: WorldState = serde_json::from_value(world.clone()).unwrap();
+                let session = state.open_world().unwrap().unwrap();
+                assert_eq!(
+                    (
+                        session.turn_number,
+                        session.context().unlocked_through_chapter
+                    ),
+                    (clock, 2)
+                );
+
+                let key = Uuid::new_v4();
+                let command = adjacent_world_source(clock);
+                let error = states
+                    .extend_world_source(key, user, novel, &command, &delta)
+                    .await;
+                assert!(
+                    matches!(error.as_ref().err().and_then(|error| error.downcast_ref::<WorldSourceError>()), Some(WorldSourceError::Busy)),
+                    "source admission must be busy at {occupancy:?} on attempt {attempt}: {error:?}"
+                );
+                assert_eq!(
+                    states
+                        .confirm_source_operation(user, novel, key)
+                        .await
+                        .unwrap(),
+                    None
+                );
+                assert_eq!(snapshot().await.unwrap(), (world, turn, lease_expired));
+                (key, command)
+            };
+            let acquire = async |attempt: i64, expire: bool| {
+                assert_eq!(world_turn_acquire(&turns, &claim).await, attempt);
+                let blocked = check_busy(Occupancy::Live, attempt).await;
+                if !expire {
+                    return blocked;
+                }
+                sqlx::query("UPDATE world_turns SET lease_expires_at = 'epoch' WHERE id = $1")
+                    .bind(claim.id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                // Observe the expired owner before any replacement request runs.
+                check_busy(Occupancy::Expired, attempt).await
+            };
+            if reclaimed {
+                acquire(1, true).await;
+            }
+            let attempt = if reclaimed { 2 } else { 1 };
+            let blocked = acquire(attempt, expire_before_failure).await;
+            let (key, command) = if let Some(terminal) = terminal {
+                turns
+                    .complete_turn(&claim, attempt, &world_turn_transition(), &context)
+                    .await
+                    .unwrap();
+                let blocked = check_busy(Occupancy::Pending, attempt).await;
+                assert!(turns
+                    .finish_memory_projection(claim.id, user, novel, terminal)
+                    .await
+                    .unwrap());
+                blocked
+            } else {
+                assert!(turns
+                    .fail_turn(claim.id, attempt, "test_cleanup")
+                    .await
+                    .unwrap());
+                blocked
+            };
+            let extend = || states.extend_world_source(key, user, novel, &command, &delta);
+            let operation = extend().await.unwrap();
+            let receipt = WorldSourceReceipt {
+                operation_id: key,
+                expected_turn_number: command.expected_turn_number,
+                previous_source_chapter: 2,
+                source_chapter: 3,
+            };
+            assert_eq!(
+                states
+                    .confirm_source_operation(user, novel, key)
+                    .await
+                    .unwrap(),
+                Some(receipt)
+            );
+            let current = world_state_row(&pool, user, novel).await;
+            let session = current.open_world().unwrap().unwrap();
+            assert_eq!(session.turn_number, command.expected_turn_number);
+            assert_eq!(session.context().unlocked_through_chapter, 3);
+            assert_eq!(extend().await.unwrap(), operation);
+            assert_eq!(world_state_row(&pool, user, novel).await, current);
+            delete_fixture_user(&pool, user).await;
+        }
+    }
+    scan_guard.rollback().await.unwrap();
 }
 
 #[tokio::test]
