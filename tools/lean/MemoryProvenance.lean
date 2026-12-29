@@ -80,4 +80,28 @@ example : derivedVisible .long 2 (some 3) (some 2) = false := by decide
 example : derivedVisible .mid 1 (some 1) none = false := by decide
 example : derivedVisible .long 1 (some 1) (some 2) = false := by decide
 
+def semanticLayer : Layer → Bool
+  | .long | .permanent => true
+  | _ => false
+
+def eligiblePrefix (allowed : α → Bool) : Nat → List α → List α
+  | 0, _ | _, [] => []
+  | n + 1, row :: rows =>
+      if allowed row then row :: eligiblePrefix allowed n rows
+      else eligiblePrefix allowed (n + 1) rows
+
+theorem eligiblePrefix_eq_take_filter (allowed : α → Bool) (n : Nat) (rows : List α) :
+    eligiblePrefix allowed n rows = (rows.filter allowed).take n := by
+  induction rows generalizing n with
+  | nil => cases n <;> rfl
+  | cons row rows ih =>
+    cases n with
+    | zero => rfl
+    | succ n =>
+      cases h : allowed row <;> simp [eligiblePrefix, h, ih]
+
+theorem limit_before_layer_filter_loses_long :
+    ([Layer.mid, .long].filter semanticLayer).take 1 ≠
+      ([Layer.mid, .long].take 1).filter semanticLayer := by decide
+
 end NovelWorld.MemoryProvenance

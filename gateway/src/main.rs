@@ -627,6 +627,91 @@ mod authz_matrix_tests {
     use jsonwebtoken::{encode, EncodingKey, Header as JwtHeader};
     use tower::ServiceExt;
 
+    #[tokio::test]
+    async fn readiness_routes_report_every_dependency_mask() {
+        use axum::{body::to_bytes, extract::Path};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mask = Arc::new(AtomicUsize::new(0));
+        let downstream = Router::new().route(
+            "/{index}/ready",
+            get({
+                let mask = mask.clone();
+                move |Path(index): Path<usize>| {
+                    let ready = mask.load(Ordering::SeqCst) & (1 << index) != 0;
+                    async move {
+                        if ready {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, downstream).await.unwrap() });
+
+        let mut state = test_state();
+        let proxy = Arc::get_mut(&mut state.proxy).unwrap();
+        proxy.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        proxy.user_service_url = format!("{origin}/0");
+        proxy.novel_service_url = format!("{origin}/1");
+        proxy.agent_service_url = format!("{origin}/2");
+        proxy.narrative_service_url = format!("{origin}/3");
+        let router = build_router(state.clone()).unwrap();
+        for bits in 0..16 {
+            mask.store(bits, Ordering::SeqCst);
+            for route in ["/ready", "/health"] {
+                *state.readiness_cache.snapshot.lock().await = None;
+                let response = request(&router, Method::GET, route, None).await;
+                let (status, label) = if bits == 15 {
+                    (StatusCode::OK, "healthy")
+                } else {
+                    (StatusCode::SERVICE_UNAVAILABLE, "degraded")
+                };
+                assert_eq!(response.status(), status, "{route} mask {bits:04b}");
+                let body = to_bytes(response.into_body(), 1024).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({
+                        "status": label,
+                        "services": {
+                            "user": bits & 1 != 0,
+                            "novel": bits & 2 != 0,
+                            "agent": bits & 4 != 0,
+                            "narrative": bits & 8 != 0,
+                        },
+                    }),
+                    "{route} mask {bits:04b}"
+                );
+            }
+        }
+        mask.store(0, Ordering::SeqCst);
+        let cached = request(&router, Method::GET, "/ready", None).await;
+        assert_eq!(
+            cached.status(),
+            StatusCode::OK,
+            "last healthy snapshot is still fresh"
+        );
+        state
+            .readiness_cache
+            .snapshot
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .checked_at = Instant::now() - READINESS_CACHE_TTL;
+        let expired = request(&router, Method::GET, "/health", None).await;
+        assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response = request(&router, Method::GET, "/live", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), br#"{"status":"alive"}"#);
+        server.abort();
+    }
+
     const TEST_SECRET: &str = "test-secret-test-secret-test-secret-test-secret";
 
     fn test_state() -> AppState {
@@ -983,6 +1068,58 @@ mod observability_tests {
             assert!(task.await.unwrap().user);
         }
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn readiness_cache_tracks_snapshot_age_and_canceled_refresh() {
+        use super::READINESS_CACHE_TTL;
+        use std::time::Duration;
+
+        assert_eq!(READINESS_CACHE_TTL, Duration::from_secs(1));
+        let cache = ReadinessCache::new();
+        let mut observed = ReadinessSnapshot {
+            checked_at: Instant::now(),
+            user: true,
+            novel: true,
+            agent: true,
+            narrative: true,
+        };
+        let published = cache.get_or_refresh(|| async { observed }).await;
+
+        observed.user = false;
+        let cached = cache
+            .get_or_refresh(|| async { panic!("fresh snapshot must be reused") })
+            .await;
+        assert!(
+            cached.user,
+            "a fresh cached success can outlive a dependency"
+        );
+        assert_eq!(cached.checked_at, published.checked_at);
+
+        let expired_at = Instant::now() - READINESS_CACHE_TTL;
+        cache.snapshot.lock().await.as_mut().unwrap().checked_at = expired_at;
+        let mut canceled = Box::pin(
+            cache.get_or_refresh(|| async { std::future::pending::<ReadinessSnapshot>().await }),
+        );
+        assert!(futures::poll!(&mut canceled).is_pending());
+        assert!(cache.snapshot.try_lock().is_err());
+        drop(canceled);
+        let retained = cache.snapshot.try_lock().unwrap().unwrap();
+        assert_eq!(retained.checked_at, expired_at);
+        assert!(retained.user);
+
+        observed.checked_at = Instant::now();
+        let failed = cache.get_or_refresh(|| async { observed }).await;
+        assert!(
+            !failed.user,
+            "expiry must publish the failed dependency bit"
+        );
+        assert_eq!(failed.checked_at, observed.checked_at);
+        let reused = cache
+            .get_or_refresh(|| async { panic!("failed snapshots have the same TTL") })
+            .await;
+        assert!(!reused.user);
+        assert_eq!(reused.checked_at, failed.checked_at);
     }
 
     #[tokio::test(flavor = "current_thread")]

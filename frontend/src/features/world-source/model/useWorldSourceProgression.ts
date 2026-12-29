@@ -29,6 +29,15 @@ function sourceErrorMessage(failure: unknown, fallback: MessageKey): UiMessage {
     : getApiErrorMessage(failure, '') || { key: fallback };
 }
 
+// Chrono emits UTC seconds with zero, three, six, or nine fractional digits.
+function isLaterUtc(candidate: string, reference: string) {
+  const utc = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{3}|\d{6}|\d{9}))?Z$/;
+  const left = utc.exec(candidate);
+  const right = utc.exec(reference);
+  return !!left && !!right && (left[1] > right[1]
+    || (left[1] === right[1] && (left[2] ?? '').padEnd(9, '0') > (right[2] ?? '').padEnd(9, '0')));
+}
+
 export function useWorldSourceProgression({ novelId, userId, progress, routeChapter, routeKey, neutralEntry = false, navigate }: {
   novelId: string;
   userId?: string;
@@ -101,14 +110,26 @@ export function useWorldSourceProgression({ novelId, userId, progress, routeChap
 
   const hasNewerWorld = (view: OpenWorldView, userId: string) => {
     const cachedState = queryClient.getQueryData<OpenWorldView['world_state']>(narrativeKeys.worldState(novelId));
-    const updatedAt = Date.parse(view.world_state.updated_at);
+    const updatedAt = view.world_state.updated_at;
     if (cachedState?.user_id === userId && cachedState.novel_id === novelId
-      && Date.parse(cachedState.updated_at) > updatedAt) return true;
+      && isLaterUtc(cachedState.updated_at, updatedAt)) return true;
     const cachedWorld = queryClient.getQueryData<OpenWorldView>(narrativeKeys.openWorld(novelId));
     return isOpenWorldInScope(cachedWorld, userId, novelId)
       && (cachedWorld.session.turn_number > view.session.turn_number
         || effectiveWorldContext(cachedWorld.session).unlocked_through_chapter > effectiveWorldContext(view.session).unlocked_through_chapter
-        || Date.parse(cachedWorld.world_state.updated_at) > updatedAt);
+        || isLaterUtc(cachedWorld.world_state.updated_at, updatedAt));
+  };
+
+  const progressKey = readingProgressKeys.detail(novelId);
+  const cancelSynchronizationReads = () => Promise.all([
+    progressKey, narrativeKeys.openWorld(novelId), narrativeKeys.worldState(novelId),
+  ].map(queryKey => queryClient.cancelQueries({ queryKey, exact: true })));
+  const progressBlocksPublication = (fresh: ReadingProgress) => {
+    const cached = queryClient.getQueryData<ReadingProgress>(progressKey);
+    return cached?.user_id === fresh.user_id && cached.novel_id === novelId
+      && (isLaterUtc(cached.last_read_at, fresh.last_read_at)
+        // Identity changes do not advance last_read_at.
+        || (cached.reader_identity_type === 'character' && fresh.reader_identity_type === 'self'));
   };
 
   const publishSynchronization = (operation: PendingWorldSource, view: OpenWorldView, freshProgress: ReadingProgress, admittedChapter: number) => {
@@ -192,19 +213,13 @@ export function useWorldSourceProgression({ novelId, userId, progress, routeChap
         const fresh = await read(() => fetchSavedReadingProgress(novelId, signal));
         if (!isCurrent() || fresh.user_id !== userId || fresh.novel_id !== novelId
           || !Number.isSafeInteger(fresh.current_chapter)) return;
-        const progressKey = readingProgressKeys.detail(novelId);
-        const worldKey = narrativeKeys.openWorld(novelId);
-        const worldStateKey = narrativeKeys.worldState(novelId);
+        const progressOnly = fresh.reader_identity_type !== 'self'
+          || fresh.current_chapter < Math.max(manualConfirmation ? entryChapter : originChapter, source, entryChapter);
+        if (progressBlocksPublication(fresh) || (!progressOnly && hasNewerWorld(view, userId))) return;
         // An older bootstrap read must not replace these snapshots after paging unlocks.
-        await Promise.all([progressKey, worldKey, worldStateKey].map(queryKey =>
-          queryClient.cancelQueries({ queryKey, exact: true }),
-        ));
-        if (!isCurrent()) return;
-        const cachedProgress = queryClient.getQueryData<ReadingProgress>(progressKey);
-        if (cachedProgress?.user_id === userId && cachedProgress.novel_id === novelId
-          && Date.parse(cachedProgress.last_read_at) > Date.parse(fresh.last_read_at)) return;
-        if (fresh.reader_identity_type !== 'self'
-          || fresh.current_chapter < Math.max(manualConfirmation ? entryChapter : originChapter, source, entryChapter)) {
+        await cancelSynchronizationReads();
+        if (!isCurrent() || progressBlocksPublication(fresh)) return;
+        if (progressOnly) {
           queryClient.setQueryData(progressKey, fresh);
           return;
         }
@@ -223,17 +238,26 @@ export function useWorldSourceProgression({ novelId, userId, progress, routeChap
   }, [checkKey, isConfirming]);
 
   const synchronize = async (operation: PendingWorldSource, view: OpenWorldView, admittedChapter: number, automatic = false) => {
-    if (!mounted.current || currentScope.current !== scope) return;
+    const isCurrent = () => mounted.current && currentScope.current === scope
+      && reader.current.location === location && reader.current.identity === 'self';
+    const userId = progress?.user_id;
+    if (!isCurrent() || !userId || userId !== ownerId || !isOpenWorldInScope(view, userId, novelId)) return;
     const freshProgress = await fetchSavedReadingProgress(novelId);
-    if (automatic && (reader.current.location !== location || reader.current.identity !== 'self')) return;
-    if (!mounted.current || currentScope.current !== scope || freshProgress.user_id !== progress?.user_id
-      || freshProgress.novel_id !== novelId || freshProgress.reader_identity_type !== 'self') throw new UiMessageError({ key: "Your reading identity changed. Reload the page." });
+    if (!isCurrent()) return;
+    if (freshProgress.user_id !== userId || freshProgress.novel_id !== novelId
+      || freshProgress.reader_identity_type !== 'self'
+      || !Number.isSafeInteger(freshProgress.current_chapter)) throw new UiMessageError({ key: "Your reading identity changed. Reload the page." });
     const source = effectiveWorldContext(view.session).unlocked_through_chapter;
     // A rewind after commit hides source content. Keep the exact key until the
     // reader explicitly restores progress; do not silently undo the rewind.
     if (freshProgress.current_chapter < Math.max(source, automatic ? operation.originChapter ?? source : source)) {
       throw new UiMessageError({ key: "Reading progress is behind the world's current source. Restore progress before confirming." });
     }
+    const canPublish = () =>
+      isCurrent() && !progressBlocksPublication(freshProgress) && !hasNewerWorld(view, userId);
+    if (!canPublish()) return;
+    await cancelSynchronizationReads();
+    if (!canPublish()) return;
     publishSynchronization(operation, view, freshProgress, admittedChapter);
   };
 
