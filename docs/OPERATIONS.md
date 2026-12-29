@@ -124,6 +124,12 @@ are shared across requests and send no trace ID.
 This is local, rotating log inspection; a central collector, archive
 retention, and paging integration are not yet qualified for the supported profile.
 
+Both `/ready` and `/health` return HTTP 200 with `healthy` when all four
+downstream `/ready` probes succeeded and HTTP 503 with `degraded` otherwise.
+The Gateway reuses either result for one second from completion of the probe
+group. Individual probes can finish earlier, and a dependency can change
+before the cached result expires. `/live` reports Gateway liveness independently.
+
 ## D20 rules blocked by reading progress
 
 `422 game_rules_unavailable_at_progress` means a v1 template cites chapters
