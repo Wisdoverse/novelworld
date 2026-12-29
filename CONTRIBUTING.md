@@ -117,6 +117,9 @@ Add one concise immutable comment for that event or decision.
 Before deleting an obsolete comment, preserve unique audit and no-rerun evidence.
 Before deletion, migrate inbound links.
 
+See [issue #1010](https://github.com/Wisdoverse/novelworld/issues/1010) to
+reproduce the 184 fix-prefixed commit subjects at the #847 history cutoff.
+
 Start with the
 [historical repair evidence index](https://github.com/Wisdoverse/novelworld/issues/847).
 See [issue #992](https://github.com/Wisdoverse/novelworld/issues/992) to
