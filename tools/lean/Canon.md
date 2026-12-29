@@ -25,6 +25,21 @@ The plan numbers chunks from zero within each chapter and marks only its
 last chunk as final. Byte arithmetic assumes inputs in Rust's integer range.
 The cutoff witness selects punctuation exactly on the inclusive boundary.
 
+### Concurrent completion order
+
+`restore_scan_order` in [CanonScan.lean](./CanonScan.lean) follows
+[the Novel Canon application path at 6083bc70](https://github.com/Wisdoverse/novelworld/blob/6083bc70b58dc56009f262a910fa3127bb7eba5e/services/novel-service/src/application/handlers/mod.rs#L2888-L3023).
+It assumes immutable payloads, distinct positions, complete delivery, and
+a sort that preserves the tagged values and orders by position. Those
+conditions recover the source sequence. Sorting only by chapter can keep
+the wrong order within a chapter even when the last chunk stays last.
+
+Run `cargo test --locked -p novel-service --lib canon_scan_restores_source_order_after_unordered_checkpoints`.
+The test holds chunk replies and checks checkpoint delivery, grouping order,
+and assembled event IDs, summaries and citations. It exercises synthetic
+ports and assumes successful extraction. It does not measure scheduler
+behavior, PostgreSQL durability or extraction quality.
+
 ## Chapter write batches
 
 [CanonBatch.lean](./CanonBatch.lean) follows `Batch::new`, `Batch::push`,
