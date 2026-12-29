@@ -704,13 +704,14 @@ calculation without starting services.
 
 ### Required CI verdict measurement
 
-The [#1081 retrospective](https://github.com/Wisdoverse/novelworld/issues/1081) matches 20 green first attempts
-from #987 through #1078. It retains two matching failed first attempts separately.
+See the [#1081 retrospective](https://github.com/Wisdoverse/novelworld/issues/1081).
+It records 20 matching green first attempts after #987 merged and through #1078.
+It retains two matching failed first attempts separately.
 Workflow creation to the last required context had a median of 937 seconds against the
-702.75 second target. The smoke check was the last prerequisite in all 20 runs.
+702.75-second target. The smoke check was the last prerequisite in all 20 runs.
 A hypothetical complete overlap of the three preflights yields a median of 848.5 seconds,
-with other job completions and final gate lag fixed. The workflow did not change, and no
-speedup was observed.
+with other job completions and final gate lag fixed.
+The study left CI unchanged and measured no candidate workflow.
 
 ### Image-present Compose startup measurement
 
