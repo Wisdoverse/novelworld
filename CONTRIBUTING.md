@@ -304,6 +304,9 @@ checkpoints. A repaired chunk survives a grouping failure and is reused on
 retry. Successful completion persists source evidence and removes the
 checkpoints. These finite histories use synthetic source and model responses.
 
+Keep chapter, events, choice text, IDs, and timestamps explicit when seeding
+Narrative choice records for these tests.
+
 Run the branch retry property with
 `cargo test --locked -p narrative-service --lib branch_generation_retry_boundaries`.
 It checks bounded response histories and reader authority before each retry.

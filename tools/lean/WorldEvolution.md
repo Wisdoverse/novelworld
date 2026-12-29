@@ -145,7 +145,7 @@ uses one fixed request context. Later authority checks at final commit
 are outside this loop. Exact replay of an already committed choice is
 outside the new generation loop.
 [The choice handler](../../services/narrative-service/src/application/handlers/mod.rs#L2747-L2953)
-and [its rejection-history test](../../services/narrative-service/src/toctou_tests.rs#L3164)
+and [its rejection-history test](../../services/narrative-service/src/toctou_tests.rs#L3143)
 exercise the distinction.
 
 ```bash
