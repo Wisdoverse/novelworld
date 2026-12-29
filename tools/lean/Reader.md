@@ -70,6 +70,29 @@ rejection. The client suite checks replay status 401 and 403 separately.
 pnpm test src/entities/narrative/api.test.ts src/widgets/world-dashboard/ui/WorldDashboard.test.tsx src/shared/api/client.test.ts
 ```
 
+## Successful source recovery
+
+[WorldBusyRecovery.lean](./WorldBusyRecovery.lean) also models #1058.
+The [pre-fix hook](https://github.com/Wisdoverse/novelworld/blob/e9415c492ecdc81bfeb1198fbd08b74f44639807/frontend/src/features/world-source/model/useWorldSourceProgression.ts#L225-L237)
+published a successful source recovery while an older open-world read could
+still finish. The [current hook](../../frontend/src/features/world-source/model/useWorldSourceProgression.ts)
+cancels the exact progress, open-world and world-state queries before
+publication, then rechecks reader and route, progress freshness, and world
+revision. The model assumes cancellation prevents an earlier read for the
+same query key from writing back and that publication follows the final
+checks synchronously. Given a current successful admission, an older
+bootstrap cannot restore the source that let the same terminal turn admit
+again. A newer cached progress observation blocks publication. The witness
+keeps the bootstrap live and restores the old eligibility. The model does
+not describe network timing or durable writes.
+
+From the repository root, run:
+
+```bash
+lean -j1 -DwarningAsError=true tools/lean/WorldBusyRecovery.lean
+pnpm --dir frontend test src/features/world-source/model/useWorldSourceProgression.test.tsx
+```
+
 ## Displayed authority and chat revision
 
 [ReaderAuthority.lean](./ReaderAuthority.lean) follows

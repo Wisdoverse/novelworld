@@ -62,4 +62,31 @@ example :
     let confirmed := recoverBusy startup (some ⟨19, 1, 0, true⟩) true
     (finishBootstrap confirmed startup.view).view.recoverable = true := by decide
 
+def publishSource (cache : Cache) (confirmed : Revision) (current : Bool)
+    (freshProgress cachedProgress : Nat) : Cache :=
+  if current && decide (cachedProgress ≤ freshProgress) then
+    recoverBusy cache (some confirmed) true
+  else cache
+
+theorem cancelled_read_cannot_readmit (cache : Cache) (old confirmed : Revision)
+    (freshProgress cachedProgress : Nat) (progressIsCurrent : cachedProgress ≤ freshProgress)
+    (worldIsCurrent : newer cache.view confirmed = false)
+    (turnSource entrySource : Nat) (advanced : turnSource < confirmed.source) :
+    let published := publishSource cache confirmed true freshProgress cachedProgress
+    permitsAdmission false true (some turnSource) entrySource
+      (finishBootstrap published old).view.source = false := by
+  simpa [publishSource, progressIsCurrent,
+    cancelled_bootstrap_cannot_overwrite cache old confirmed worldIsCurrent] using
+    old_turn_cannot_admit_after_expansion (some turnSource) entrySource confirmed.source advanced
+
+theorem newer_progress_blocks_source_publication (cache : Cache) (confirmed : Revision)
+    (current : Bool) (freshProgress cachedProgress : Nat) (newer : freshProgress < cachedProgress) :
+    publishSource cache confirmed current freshProgress cachedProgress = cache := by
+  simp [publishSource, Nat.not_le_of_lt newer]
+
+example :
+    let retained : Cache := ⟨⟨19, 2, 1, false⟩, true⟩
+    permitsAdmission false true (some 1) 1 (finishBootstrap retained startup.view).view.source =
+      true := by decide
+
 end WorldBusyRecovery
