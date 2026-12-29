@@ -32,7 +32,7 @@ const CHARACTER_CONTEXT_SNAPSHOT_TRANSACTION: &str =
     "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
 
 #[derive(Debug, FromRow)]
-struct WorldStateRow {
+pub(super) struct WorldStateRow {
     user_id: Uuid,
     novel_id: Uuid,
     state: serde_json::Value,

@@ -216,3 +216,20 @@ cargo test --locked -p llm-client --lib truncated_json_does_not_fallback_or_retr
 
 Recheck the model and probes when response parsing, fallback or usage
 accounting changes.
+
+## Response-model observations
+
+The journey collector's parsed-prefix check was added against
+`704be9829455781a2814c87bb1cd28e9fa146e4f`. In
+[BudgetStream.lean](BudgetStream.lean), `markerSuffix_exact` says acceptance
+returns exactly the appended observations for an arbitrary ordered history.
+`markerRewriteRejected` rejects a changed prefix even if it has a new tail.
+
+The model assumes the same service and container ID and successfully parsed
+markers. The [collector](../../tests/e2e/live_deepseek_journey.py) tracks
+container replacement and the separate shortened-history error. The offline
+`test_response_model_collection_requires_ordered_prefixes` and
+`test_terminal_exact_payers_and_unresolved_drain_bound` exercise the shared
+live and Diagnostic collector with command doubles. The model does not
+establish Docker ordering, identity of equal markers, or what happens
+between captures.
