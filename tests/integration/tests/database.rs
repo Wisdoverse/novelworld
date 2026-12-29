@@ -140,6 +140,48 @@ async fn chapter_lore_search_never_crosses_the_chapter_boundary() {
         chinese.first().map(|excerpt| excerpt.chapter_number),
         Some(2)
     );
+
+    let scorer_novel = Novel::create(user_id, "Lore Scorer Test".into(), None);
+    let bodies = [
+        "abc noise12345 def ghi noise12345 jkl",
+        "abc def gh noise",
+        "abc def g",
+        "abc def ghi jkl",
+    ];
+    let chapters: Vec<_> = bodies
+        .iter()
+        .enumerate()
+        .map(|(index, &body)| Chapter::new(scorer_novel.id, index as i32 + 1, None, body.into()))
+        .collect();
+    NovelPgRepository::new(pool.clone())
+        .create_import(&scorer_novel, &chapters)
+        .await
+        .unwrap();
+
+    // Start at the real top-three boundary, where each scorer can change membership.
+    for ceiling in [4, 1, 2, 3] {
+        for limit in [3, 1, 2] {
+            let excerpts = repository
+                .search_lore(scorer_novel.id, ceiling, "abc-def-ghi-jkl", limit)
+                .await
+                .unwrap();
+            let actual: Vec<_> = excerpts
+                .iter()
+                .map(|excerpt| (excerpt.chapter_number, excerpt.content.as_str()))
+                .collect();
+            let expected: Vec<_> = [4, 2, 1, 3]
+                .into_iter()
+                .filter(|&chapter| chapter <= ceiling)
+                .take(limit)
+                .map(|chapter| (chapter, bodies[(chapter - 1) as usize]))
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "lore at chapter {ceiling} with limit {limit}"
+            );
+        }
+    }
+
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(&pool)

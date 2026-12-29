@@ -77,6 +77,23 @@ and latency require execution evidence.
 
 Run `lean -j1 -DwarningAsError=true tools/lean/LoreRank.lean`.
 
+The [#1127 scorer witness](https://github.com/Wisdoverse/novelworld/issues/1127)
+uses four short chunks against source revision
+`7e41bbcb27b15a02bd66f7a4bd8cc5215d802395`. With empty titles and no
+match for the cleaned term `abcdefghijkl`, the maximum of whole-text
+and word similarity ranks chapters 4, 2, 1, 3. Dropping whole-text
+similarity sends chapter 3 in place of chapter 1 to the top three.
+Dropping word similarity sends chapter 3 in place of chapter 2.
+`scorer_omissions_change_strict_top_three` checks the three prefixes and
+strict score order using the PostgreSQL 18.6 observations as fixed inputs.
+The database selector checks exact chapter and text across 12 ceiling and
+limit combinations. The witness starts at repository import and covers
+rank arithmetic for these rows.
+
+```bash
+cargo test --locked -p integration-tests --test database chapter_lore_search_never_crosses_the_chapter_boundary -- --exact
+```
+
 ## Executable checks
 
 ```bash
