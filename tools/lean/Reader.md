@@ -24,6 +24,15 @@ update count, turn number, and update time. An unchanged object with a changed
 count also blocks replacement if it contains a recoverable turn or pending
 journal entry. A duplicate idle read alone permits the confirmation refresh.
 
+The foreground publication guard for #1067 compares the turn and effective
+source chapter on the same owned player timeline. Either coordinate can
+block a regression. Equal coordinates still permit a different recovery
+state. The model assumes a valid decoded world and matching timeline IDs.
+[The source before #1067](https://github.com/Wisdoverse/novelworld/blob/9e53cc7f960e9eb361e24a506317acb81951a91d/frontend/src/entities/narrative/api.ts)
+checked scope but allowed a late foreground response to replace a confirmed
+snapshot. Run `pnpm --dir frontend test src/entities/narrative/api.test.ts`
+to check both orders and the query cache.
+
 The counterexample to the old revision check uses equal turn numbers and
 timestamps. The delayed idle response replaces a view that contains an
 active turn. The first fix (`f6e488ae`) compared cache references. A foreground

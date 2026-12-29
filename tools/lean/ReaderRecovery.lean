@@ -284,4 +284,26 @@ example : confirmedClear readerScope activeView pending ⟨confirmedFailure, som
 example : afterPost (some pending) 13 (.http 503 .other) = some pending := by decide
 example : locked false none (afterPost (some pending) 13 (.http 422 .other)) = false := by decide
 
+structure WorldRevision where
+  turn : Nat
+  source : Nat
+  recovery : Bool
+  deriving DecidableEq
+
+def publishForeground (sameTimeline : Bool) (cached incoming : WorldRevision) : WorldRevision :=
+  if sameTimeline && decide (incoming.turn < cached.turn ∨ incoming.source < cached.source)
+  then cached else incoming
+
+theorem foreground_revision_is_monotone (cached incoming : WorldRevision) :
+    let published := publishForeground true cached incoming
+    cached.turn ≤ published.turn ∧ cached.source ≤ published.source := by
+  by_cases older : incoming.turn < cached.turn ∨ incoming.source < cached.source
+  · simp [publishForeground, older]
+  · have intended := not_or.mp older
+    simp [publishForeground, older, Nat.le_of_not_gt intended.1, Nat.le_of_not_gt intended.2]
+
+theorem equal_revision_can_change_recovery (turn source : Nat) (old new : Bool) :
+    publishForeground true ⟨turn, source, old⟩ ⟨turn, source, new⟩ = ⟨turn, source, new⟩ := by
+  simp [publishForeground]
+
 end ReaderRecovery
