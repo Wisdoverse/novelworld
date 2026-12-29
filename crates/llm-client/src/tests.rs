@@ -600,27 +600,45 @@ fn test_parser(frame: sse::SseFrame) -> Result<Vec<ChatStreamEvent>> {
     }
 }
 
+const RETRY_COUNTS: [u32; 6] = [0, 1, 2, 3, 4, u32::MAX];
+
 #[test]
 fn test_should_retry_on_429() {
-    assert!(RetryPolicy::should_retry(429, 0));
-    assert!(RetryPolicy::should_retry(429, 1));
-    assert!(RetryPolicy::should_retry(429, 2));
-    assert!(!RetryPolicy::should_retry(429, 3)); // exceeds max
+    assert_eq!(RetryPolicy::max_retries(), 3);
+    for (attempt, expected) in RETRY_COUNTS
+        .into_iter()
+        .zip([true, true, true, false, false, false])
+    {
+        assert_eq!(RetryPolicy::should_retry(429, attempt), expected);
+    }
 }
 
 #[test]
 fn test_should_retry_on_5xx() {
-    assert!(RetryPolicy::should_retry(500, 0));
-    assert!(RetryPolicy::should_retry(502, 0));
-    assert!(RetryPolicy::should_retry(503, 0));
+    for status in 500..=u16::MAX {
+        for (attempt, expected) in RETRY_COUNTS
+            .into_iter()
+            .zip([true, true, true, false, false, false])
+        {
+            assert_eq!(
+                RetryPolicy::should_retry(status, attempt),
+                expected,
+                "{status}, {attempt}"
+            );
+        }
+    }
 }
 
 #[test]
 fn test_should_not_retry_on_4xx() {
-    assert!(!RetryPolicy::should_retry(400, 0));
-    assert!(!RetryPolicy::should_retry(401, 0));
-    assert!(!RetryPolicy::should_retry(403, 0));
-    assert!(!RetryPolicy::should_retry(404, 0));
+    for status in (0..429).chain(430..500) {
+        for attempt in RETRY_COUNTS {
+            assert!(
+                !RetryPolicy::should_retry(status, attempt),
+                "{status}, {attempt}"
+            );
+        }
+    }
 }
 
 async fn loopback_json_attempts(
@@ -686,22 +704,50 @@ async fn truncated_json_does_not_fallback_or_retry() {
 
 #[test]
 fn test_retry_delay() {
-    let d = RetryPolicy::delay(500, 0, None);
-    assert_eq!(d.as_secs(), 1);
-    let d = RetryPolicy::delay(500, 1, None);
-    assert_eq!(d.as_secs(), 2);
-    let d = RetryPolicy::delay(500, 2, None);
-    assert_eq!(d.as_secs(), 4);
+    for status in [429, 500, 503] {
+        for (attempt, seconds) in [(0, 1), (1, 2), (2, 4)] {
+            for header in [
+                None,
+                Some(""),
+                Some("abc"),
+                Some(" 30"),
+                Some("-1"),
+                Some("18446744073709551616"),
+                Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            ] {
+                assert_eq!(
+                    RetryPolicy::delay(status, attempt, header).as_secs(),
+                    seconds,
+                    "{header:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
 fn test_retry_after_header() {
-    let d = RetryPolicy::delay(429, 0, Some("30"));
-    assert_eq!(d.as_secs(), 30);
-    let d = RetryPolicy::delay(503, 0, Some("120"));
-    assert_eq!(d.as_secs(), 120);
-    let d = RetryPolicy::delay(429, 0, Some("86400"));
-    assert_eq!(d.as_secs(), 120);
+    for status in [429, 500, 503] {
+        for attempt in 0..3 {
+            for seconds in 0_u64..=240 {
+                assert_eq!(
+                    RetryPolicy::delay(status, attempt, Some(&seconds.to_string())).as_secs(),
+                    seconds.min(120),
+                );
+            }
+            for (header, expected) in [
+                ("00030", 30),
+                ("+30", 30),
+                ("86400", 120),
+                ("18446744073709551615", 120),
+            ] {
+                assert_eq!(
+                    RetryPolicy::delay(status, attempt, Some(header)).as_secs(),
+                    expected
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -746,14 +792,37 @@ fn provider_error_text_is_discarded_and_success_bodies_are_bounded() {
 
 #[test]
 fn redirects_are_not_followed_or_observed_as_target_responses() {
-    for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+    for status in [
+        "300 Multiple Choices",
+        "301 Moved Permanently",
+        "302 Found",
+        "303 See Other",
+        "304 Not Modified",
+        "305 Use Proxy",
+        "306 Unused",
+        "307 Temporary Redirect",
+        "308 Permanent Redirect",
+        "309 Unassigned",
+    ] {
         let source = TcpListener::bind("127.0.0.1:0").unwrap();
         let source_address = source.local_addr().unwrap();
+        source.set_nonblocking(true).unwrap();
         let target = TcpListener::bind("127.0.0.1:0").unwrap();
         target.set_nonblocking(true).unwrap();
         let target_address = target.local_addr().unwrap();
         let server = thread::spawn(move || {
-            let (mut socket, _) = source.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut socket = loop {
+                match source.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "source request did not arrive");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("source accept: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
@@ -782,9 +851,14 @@ fn redirects_are_not_followed_or_observed_as_target_responses() {
         let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = records.clone();
         let result = tokio::runtime::Runtime::new().unwrap().block_on(async {
-            LlmClient::new()
-                .with_openai_compatible("test", "synthetic-key", format!("http://{source_address}"))
-                .chat(
+            let client = LlmClient::new().with_openai_compatible(
+                "test",
+                "synthetic-key",
+                format!("http://{source_address}"),
+            );
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                client.chat(
                     ChatRequest::new(crate::LlmOperation::CharacterExtraction, "test/model")
                         .max_tokens(4_096)
                         .observe_responses(move |evidence| {
@@ -795,8 +869,10 @@ fn redirects_are_not_followed_or_observed_as_target_responses() {
                             ));
                             Ok(())
                         }),
-                )
-                .await
+                ),
+            )
+            .await
+            .expect("redirect probe must complete")
         });
         let source_request = server.join().unwrap();
         let error = result.unwrap_err();
@@ -812,10 +888,10 @@ fn redirects_are_not_followed_or_observed_as_target_responses() {
             records.lock().unwrap()[0].0,
             status[..3].parse::<u16>().unwrap()
         );
-        assert!(matches!(
-            target.accept(),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
-        ));
+        assert!(
+            matches!(target.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "unexpected target connection for {status}",
+        );
         assert!(String::from_utf8_lossy(&source_request)
             .to_ascii_lowercase()
             .contains("authorization: bearer synthetic-key"));
