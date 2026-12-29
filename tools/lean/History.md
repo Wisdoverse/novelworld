@@ -50,6 +50,15 @@ with no reader character ID. A character reader needs that exact stored
 character ID and character identity type. Missing markers on historical rows
 are not current provenance.
 
+The [paginated query's original guards](https://github.com/Wisdoverse/novelworld/blob/96c680d0266740bd99494a847a29bf2a68f5f283/services/agent-service/src/infrastructure/persistence/pg_chat_repo.rs#L578-L642)
+are the input to `bounded_history_matches_original`. Paginated history
+now coalesces the inclusive persona-to-turn bound to false on a missing
+marker. Message-to-turn chapter equality and the message progress ceiling
+imply the former turn and persona progress bounds. A marker at chapter five
+for a chapter-four turn still fails at progress five. The proof compares
+visible rows for all reader and legacy-access inputs. The existing ordering
+model then applies to those same rows.
+
 The paginated read also checks that the legacy client sees only a turn with a
 matching plain input fingerprint. The model takes that SQL subquery's result
 as an input. `find_recent` and `count` apply the joined guard without that
