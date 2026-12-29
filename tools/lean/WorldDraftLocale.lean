@@ -92,4 +92,24 @@ example :
     eligible (localeOnly form .zh) = true ∧ needsConfirmation wrong = true ∧
       eligible wrong = false := by decide
 
+-- One mounted dialog. The principal and create-mode check is supplied by the caller.
+def deliverSeriesSourceDraft (inScope : Bool) (requested selected : Nat)
+    (before current response : String) : String :=
+  if inScope = true ∧ requested = selected ∧ before = current then response else current
+
+theorem series_source_draft_preserves_text (inScope : Bool) (requested selected : Nat)
+    (before current response : String)
+    (stale : inScope = false ∨ requested ≠ selected ∨ before ≠ current) :
+    deliverSeriesSourceDraft inScope requested selected before current response = current := by
+  rcases stale with outOfScope | changedSource | changedText
+  · simp [deliverSeriesSourceDraft, outOfScope]
+  · simp [deliverSeriesSourceDraft, changedSource]
+  · simp [deliverSeriesSourceDraft, changedText]
+
+theorem series_source_draft_fills (selected : Nat) (before response : String) :
+    deliverSeriesSourceDraft true selected selected before before response = response := by
+  simp [deliverSeriesSourceDraft]
+
+example : deliverSeriesSourceDraft true 1 2 "" "" "late draft" = "" := by decide
+
 end WorldDraftLocale
