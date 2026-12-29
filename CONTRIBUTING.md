@@ -235,6 +235,11 @@ are skipped. Manual verification (`make verify`) and reusable release CI run
 the full suite. Docker image publication and portable builds retain their
 existing release/manual triggers.
 
+CI gives each triggered branch push its own concurrency group because the push
+selects checks from its before and after commits. A newer run for the same pull
+request still replaces the older run. Manual and release-tag runs are grouped by
+their event and ref.
+
 When CI selects Lean, the policy job runs `bash tools/lean/check.sh` after verifying
 the pinned Linux toolchain archive. Proof failures block the required aggregate
 check. The Lean result covers the proof models. Review that the models still
@@ -425,7 +430,8 @@ stored fact on a turn whose projection ends as `skipped`.
 Run `cargo test --locked -p integration-tests --test repository_contracts` against
 the disposable PostgreSQL database below to check the implementation.
 
-In `repository_contracts`, use `delete_fixture_user` for terminal teardown
+In `repository_contracts`, use `insert_test_user` for standard user setup.
+Use `delete_fixture_user` for terminal teardown
 of one fixture user. Keep deletions that exercise product behavior and any
 deletion followed by another operation explicit.
 
@@ -709,7 +715,10 @@ the home start button to exercise navigation. These checks cover route
 selection and initial mode in jsdom.
 
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
-changes. Run the PostgreSQL/Redis integration suite when changing persistence,
+changes. Wait for mounted toast and chat entry states before accessibility or
+geometry checks. Check transient notices through scan completion.
+
+Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:
 
 ```bash

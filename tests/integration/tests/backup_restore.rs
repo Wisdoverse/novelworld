@@ -228,117 +228,195 @@ async fn every_deletion_path_writes_a_minimal_erasure_record() {
 
 #[tokio::test]
 async fn erasure_replay_is_idempotent_and_requeues_each_source_key_once() {
-    let pool = scratch_database("novelworld_erasure_replay").await;
-    let owner = Uuid::new_v4();
-    let keyed_novel = Uuid::new_v4();
-    let unknown_novel = Uuid::new_v4();
-    let keyless_novel = Uuid::new_v4();
-    let keyed_source = format!("source-files/{owner}/{keyed_novel}");
-    let reconstructed_source = format!("source-files/{owner}/{unknown_novel}");
-    seed_account(&pool, owner, &[(keyed_novel, Some(keyed_source.clone()))]).await;
+    use chrono::{DateTime, Utc};
 
-    // A record whose subject row is in no dump, carrying the had_source fact its
-    // own deletion observed in the lost lineage. Reconstructing the key from the
-    // record's UUIDs is the only way to reach the object, and nothing else in
-    // this database hints that retained-source storage was ever in use.
-    sqlx::query(
-        "INSERT INTO erasure_records (subject_type, subject_id, user_id, had_source) \
-         VALUES ('novel', $1, $2, TRUE)",
-    )
-    .bind(unknown_novel)
-    .bind(owner)
+    #[derive(Clone, Copy)]
+    enum Restored {
+        Absent,
+        Keyless,
+        Keyed,
+    }
+    #[derive(Clone, Copy)]
+    enum Journal {
+        NoSource,
+        Unstamped,
+        Stamped,
+    }
+    #[derive(Clone, Copy)]
+    enum Due {
+        Earlier,
+        Later,
+    }
+    type JournalRow = (
+        String,
+        Uuid,
+        Uuid,
+        DateTime<Utc>,
+        bool,
+        Option<DateTime<Utc>>,
+    );
+    type QueueRow = (String, i32, DateTime<Utc>, Option<String>, DateTime<Utc>);
+    let read_journal = "SELECT subject_type, subject_id, user_id, erased_at, had_source, \
+                               source_requeued_at FROM erasure_records ORDER BY 1, 2";
+    let read_queue = "SELECT object_key, attempts, next_attempt_at, last_error, created_at \
+                      FROM source_file_deletions ORDER BY 1";
+
+    let pool = scratch_database("novelworld_erasure_replay").await;
+    sqlx::raw_sql(include_str!(
+        "../../../infra/postgres/migrations/0014_source_file_storage.sql"
+    ))
     .execute(&pool)
     .await
     .unwrap();
-    // A novel that never held a retained source: nothing to delete, so replay
-    // must never enqueue a speculative key for it.
-    sqlx::query(
-        "INSERT INTO erasure_records (subject_type, subject_id, user_id) VALUES ('novel', $1, $2)",
+    let owner = Uuid::new_v4();
+    let retained = Uuid::new_v4();
+    let mut novels = vec![(retained, None)];
+    let mut cases = Vec::new();
+    for restored in [Restored::Absent, Restored::Keyless, Restored::Keyed] {
+        for journal in [Journal::NoSource, Journal::Unstamped, Journal::Stamped] {
+            for conflict in [None, Some(Due::Earlier), Some(Due::Later)] {
+                let novel = Uuid::new_v4();
+                let key = format!("source-files/{owner}/{novel}");
+                let keyed = matches!(restored, Restored::Keyed);
+                if !matches!(restored, Restored::Absent) {
+                    novels.push((novel, keyed.then(|| key.clone())));
+                }
+                cases.push((novel, key, keyed, journal, conflict));
+            }
+        }
+    }
+    seed_account(&pool, owner, &novels).await;
+
+    // The trigger's default due time and the replay stamp use this transaction's clock.
+    let mut replay = pool.begin().await.unwrap();
+    let (now, before, after): (DateTime<Utc>, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT pg_catalog.now(), pg_catalog.now() - INTERVAL '1 day', \
+                pg_catalog.now() + INTERVAL '1 day'",
     )
-    .bind(keyless_novel)
-    .bind(owner)
-    .execute(&pool)
+    .fetch_one(&mut *replay)
     .await
     .unwrap();
-    // A record written before its subject row is deleted — what the disaster
-    // restore does for an unlisted novel — so it cannot know had_source yet.
-    sqlx::query(
-        "INSERT INTO erasure_records (subject_type, subject_id, user_id) VALUES ('novel', $1, $2)",
-    )
-    .bind(keyed_novel)
-    .bind(owner)
-    .execute(&pool)
-    .await
-    .unwrap();
+    let mut expected_journal = Vec::new();
+    let mut expected_queue = Vec::new();
+    for (novel, key, keyed, journal, conflict) in cases {
+        // With no conflict this includes the original absent row with and without
+        // a source record, and the keyed row whose journal has yet to learn the key.
+        let observed_source = !matches!(journal, Journal::NoSource);
+        let prior_stamp = matches!(journal, Journal::Stamped).then_some(before);
+        sqlx::query(
+            "INSERT INTO erasure_records \
+             (subject_type, subject_id, user_id, erased_at, had_source, source_requeued_at) \
+             VALUES ('novel', $1, $2, $3, $4, $5)",
+        )
+        .bind(novel)
+        .bind(owner)
+        .bind(before)
+        .bind(observed_source)
+        .bind(prior_stamp)
+        .execute(&mut *replay)
+        .await
+        .unwrap();
+
+        let had_source = keyed || observed_source;
+        let stamp = if had_source {
+            prior_stamp.or(Some(now))
+        } else {
+            None
+        };
+        expected_journal.push(("novel".to_owned(), novel, owner, before, had_source, stamp));
+        if let Some(conflict) = conflict {
+            let due = match conflict {
+                Due::Earlier => before,
+                Due::Later => after,
+            };
+            let last_error = "synthetic earlier failure";
+            sqlx::query(
+                "INSERT INTO source_file_deletions \
+                 (object_key, attempts, next_attempt_at, last_error, created_at) \
+                 VALUES ($1, 3, $2, $3, $4)",
+            )
+            .bind(&key)
+            .bind(due)
+            .bind(last_error)
+            .bind(before)
+            .execute(&mut *replay)
+            .await
+            .unwrap();
+            let expected_due = if keyed && matches!(conflict, Due::Later) {
+                now
+            } else {
+                due
+            };
+            expected_queue.push((key, 3, expected_due, Some(last_error.to_owned()), before));
+        } else if keyed || (observed_source && prior_stamp.is_none()) {
+            expected_queue.push((key, 0, now, None, now));
+        }
+    }
+    assert_eq!((expected_journal.len(), expected_queue.len()), (27, 23));
+    expected_journal.sort_unstable_by_key(|row| row.1);
+    expected_queue.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
     sqlx::raw_sql(ERASURE_MIGRATION)
-        .execute(&pool)
+        .execute(&mut *replay)
         .await
         .unwrap();
+    replay.commit().await.unwrap();
 
-    let novels: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM novels")
-        .fetch_one(&pool)
+    let users: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM users")
+        .fetch_all(&pool)
         .await
         .unwrap();
-    let chapters: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chapters")
-        .fetch_one(&pool)
+    let novels: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM novels")
+        .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!((novels, chapters), (0, 0));
+    let chapters: Vec<(Uuid, i32)> =
+        sqlx::query_as("SELECT novel_id, chapter_number FROM chapters ORDER BY 1, 2")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(users, [owner]);
+    assert_eq!(novels, [retained]);
+    assert_eq!(chapters, [(retained, 1), (retained, 2)]);
     assert_eq!(
-        outbox(&pool).await,
-        vec![reconstructed_source.clone(), keyed_source.clone()]
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
+        sqlx::query_as::<_, JournalRow>(read_journal)
+            .fetch_all(&pool)
+            .await
+            .unwrap(),
+        expected_journal,
+        "replay preserves the journal and records observed sources"
     );
-    // The delete raised had_source on the record that was written without it,
-    // and the keyless novel neither gained the flag nor a re-queue stamp.
-    let mut state = records(&pool).await;
-    state.sort();
     assert_eq!(
-        state,
-        vec![
-            ("novel".to_string(), keyed_novel, owner, true, true),
-            ("novel".to_string(), keyless_novel, owner, false, false),
-            ("novel".to_string(), unknown_novel, owner, true, true),
-        ]
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>()
+        sqlx::query_as::<_, QueueRow>(read_queue)
+            .fetch_all(&pool)
+            .await
+            .unwrap(),
+        expected_queue,
+        "replay queues only the eligible keys and preserves conflict state"
     );
 
-    // A second deployment replays cleanly: no new re-queue, no row changes. The
-    // outbox is self-consuming, so the durable per-record bookkeeping — not the
-    // outbox — is what makes the re-queue exactly once per lineage.
-    let stamps: Vec<(String, Uuid, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
-        "SELECT subject_type, subject_id, source_requeued_at FROM erasure_records ORDER BY 1, 2",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
     sqlx::query("DELETE FROM source_file_deletions")
         .execute(&pool)
         .await
         .unwrap();
-
-    sqlx::raw_sql(ERASURE_MIGRATION)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    assert!(outbox(&pool).await.is_empty());
-    assert_eq!(
-        sqlx::query_as::<_, (String, Uuid, Option<chrono::DateTime<chrono::Utc>>)>(
-            "SELECT subject_type, subject_id, source_requeued_at FROM erasure_records ORDER BY 1, 2",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap(),
-        stamps
-    );
+    for _ in 0..2 {
+        sqlx::raw_sql(ERASURE_MIGRATION)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            outbox(&pool).await.is_empty(),
+            "replay reissued a consumed deletion"
+        );
+        assert_eq!(
+            sqlx::query_as::<_, JournalRow>(read_journal)
+                .fetch_all(&pool)
+                .await
+                .unwrap(),
+            expected_journal,
+            "replay changed the journal after the queue was consumed"
+        );
+    }
 }
 
 #[tokio::test]

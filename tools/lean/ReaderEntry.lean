@@ -6,11 +6,16 @@ inductive Mode where
   | narrative | advanced
   deriving DecidableEq, Repr
 
+structure SeriesBinding where
+  seriesId : Nat
+  revision : Nat
+  deriving DecidableEq, Repr
+
 structure Binding where
   canon : Nat
   schema : Nat
   prompt : Nat
-  series : Option Nat
+  series : Option SeriesBinding
   deriving DecidableEq, Repr
 
 structure Template where
@@ -113,6 +118,26 @@ theorem advanced_submission_matches_template (advanced : s.mode = .advanced)
       Bool.and_eq_true, List.all_eq_true]
   · contradiction
 
+theorem different_series_bindings_different_payload
+    {left right : Form} {leftTemplate rightTemplate : Template}
+    {leftPayload rightPayload : Submission}
+    (leftMode : left.mode = .advanced) (rightMode : right.mode = .advanced)
+    (leftSelected : left.template = some leftTemplate)
+    (rightSelected : right.template = some rightTemplate)
+    (leftSubmit : nativeSubmit left = some leftPayload)
+    (rightSubmit : nativeSubmit right = some rightPayload)
+    (different : leftTemplate.binding.series ≠ rightTemplate.binding.series) :
+    leftPayload ≠ rightPayload := by
+  obtain ⟨_, selected, _, _, _, _, _, projectLeft⟩ :=
+    advanced_submission_matches_template leftMode leftSubmit
+  cases Option.some.inj (selected.symm.trans leftSelected)
+  obtain ⟨_, selected, _, _, _, _, _, projectRight⟩ :=
+    advanced_submission_matches_template rightMode rightSubmit
+  cases Option.some.inj (selected.symm.trans rightSelected)
+  intro samePayload
+  have sameRules := congrArg Submission.rules (projectLeft.symm.trans (samePayload.trans projectRight))
+  exact different (congrArg Binding.series (Rules.advanced.inj sameRules).1)
+
 theorem advanced_does_not_fall_back (advanced : s.mode = .advanced) :
     nativeSubmit s ≠ some ⟨location, .narrative⟩ := by
   intro submits
@@ -135,7 +160,7 @@ theorem native_submit_keeps_location (submitted : nativeSubmit s = some result) 
 theorem unspecified_location_stays_null (locations : List Nat) :
     normalizeLocation none locations = none := rfl
 
-def sample : Template := ⟨⟨7, 2, 9, some 12⟩, [1, 2], 8, 12, 20⟩
+def sample : Template := ⟨⟨7, 2, 9, some ⟨12, 1⟩⟩, [1, 2], 8, 12, 20⟩
 def advancedForm : Form :=
   ⟨.advanced, false, false, some sample, [(1, some 10), (2, some 10)], initialLocation []⟩
 def missingTemplate : Form := { advancedForm with template := none }
@@ -161,5 +186,17 @@ example : nativeSubmit { advancedForm with timelineLocked := true } = none := by
 
 example : requestSubmit { missingTemplate with mode := .narrative } true false =
     some ⟨none, .narrative⟩ := by decide
+
+def revisedSample : Template := { sample with
+  binding := { sample.binding with series := some ⟨13, 7⟩ } }
+
+def revisedForm : Form := { advancedForm with
+  template := some revisedSample, scores := [(1, some 12), (2, some 8)] }
+
+example : nativeSubmit revisedForm =
+    some ⟨none, .advanced revisedSample.binding [(1, some 12), (2, some 8)]⟩ := by decide
+
+example : nativeSubmit { revisedForm with mode := .narrative } = some ⟨none, .narrative⟩ :=
+  narrative_after_switch rfl rfl
 
 end ReaderEntry
