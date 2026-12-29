@@ -15,6 +15,14 @@ last, character before user before any other role, and descending message ID.
 The inner join excludes messages without a turn. Prompt assembly selects the
 newest limited rows and reverses that prefix for oldest-first display.
 
+In #1011, `find_recent` reduces the three persona and turn bounds from
+`fac38a212a0c3b7ad5fb2eb89ab8d6e7881aed6f` to an inclusive persona range
+against the turn chapter. The joined chapter equality and the message
+progress ceiling already put the turn chapter at or below reader
+progress. The explicit false default excludes null markers. The
+`chat_requires_committed_scoped_evidence` theorem describes the
+resulting visibility condition.
+
 The key for `find_by_layer` in [the memory repository](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs)
 is descending importance, timestamp, and ID. `find_permanent_candidates`
 limits the UUID-v5 journey bucket by timestamp and ID and the legacy bucket
@@ -41,6 +49,15 @@ must equal the turn chapter, and a present persona marker must satisfy
 with no reader character ID. A character reader needs that exact stored
 character ID and character identity type. Missing markers on historical rows
 are not current provenance.
+
+The [paginated query's original guards](https://github.com/Wisdoverse/novelworld/blob/96c680d0266740bd99494a847a29bf2a68f5f283/services/agent-service/src/infrastructure/persistence/pg_chat_repo.rs#L578-L642)
+are the input to `bounded_history_matches_original`. Paginated history
+now coalesces the inclusive persona-to-turn bound to false on a missing
+marker. Message-to-turn chapter equality and the message progress ceiling
+imply the former turn and persona progress bounds. A marker at chapter five
+for a chapter-four turn still fails at progress five. The proof compares
+visible rows for all reader and legacy-access inputs. The existing ordering
+model then applies to those same rows.
 
 The paginated read also checks that the legacy client sees only a turn with a
 matching plain input fingerprint. The model takes that SQL subquery's result

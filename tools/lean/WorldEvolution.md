@@ -64,6 +64,17 @@ a resolved adjudication. See
 [`ActionCheck`, settlement and resolution](../../services/narrative-service/src/domain/entities/game_rules.rs#L378-L576)
 and [the completion equality check](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L495-L570).
 
+[WorldEvolutionRead.lean](WorldEvolutionRead.lean) follows [the chapter resolver at 00364e54](https://github.com/Wisdoverse/novelworld/blob/00364e54eaaf14c91c7343afb99e2a884caa5edf/services/narrative-service/src/application/handlers/mod.rs#L3031-L3080).
+An eligible stored choice or continuation takes precedence. An extended world
+with an absent projection returns canon, independently of earlier reads.
+The model assumes an owned and visible canonical chapter, scoped projections,
+and a permitted reader identity. It ends at delegation to legacy recovery.
+The Narrative handler tests exercise admission and replay with fixture ports.
+A separate rewind case reaches the continuation provider stub before the
+progress recheck. The D20 fixture checks effective targets in both investigation
+catalogs and declines ambiguous matches. It preserves the entry context and
+the rule template.
+
 The [transition parser](../../services/narrative-service/src/domain/entities/world_session.rs#L523-L619)
 clears every proposed player effect and canonical override after a failed
 check. A failed targeted action can commit an empty mutation with the
@@ -214,6 +225,29 @@ crosses four waits with changes of route, identity, user, book and operation.
 The [browser scenarios](../../frontend/e2e/world-source-progression.spec.ts)
 also check the recorded location and preceding narrative without an opening.
 
+## Open-world draft locale
+
+[WorldDraftLocale.lean](WorldDraftLocale.lean) follows the
+[scene fingerprint and localized suggestions](https://github.com/Wisdoverse/novelworld/blob/3942a970180adb4b75faa85456f682ea75285710/frontend/src/features/world-action/ui/WorldActionForm.tsx#L72-L141)
+and the [scene-change effect](https://github.com/Wisdoverse/novelworld/blob/3942a970180adb4b75faa85456f682ea75285710/frontend/src/features/world-action/ui/WorldActionForm.tsx#L147-L170).
+`locale_history_preserves_draft_and_eligibility` checks any finite sequence
+of locale changes. `locale_history_cannot_confirm` keeps a pending draft
+blocked until a separate confirmation. Adding a locale bit to scene identity
+makes an edited draft require confirmation even when every scene fact is the
+same. The model assumes a stable fingerprint for equivalent views, stable
+target identifiers and suggestion keys, and an already computed nonblank
+text check. React delivery and rendering use separate frontend evidence.
+
+The form tests use the shared language selector across two locales, single
+switches and round trips, three choices and edited or untouched drafts.
+They also check an equivalent refetch and retain the real scene-change
+confirmation case. The ReaderPage tests locate the actual selector in its
+header and fallback shells while using mocked query and widget fixtures.
+
+```bash
+pnpm test src/features/world-action/ui/WorldActionForm.test.tsx src/pages/reader/ui/ReaderPage.test.tsx
+```
+
 ## Proof controls
 
 Check faults on disposable copies with the pinned Lean command. Run the
@@ -232,6 +266,7 @@ concrete changed behavior separately from the original proof.
 | Retry a provider failure while generating a choice consequence | `choice_stops_on_terminal_outcome` |
 | Accept a receipt with wrong source coordinates | `wrong_receipt_stops_before_writing_hint` |
 | Skip the post-cancellation reader guard | `final_navigation_requires_current_progress` |
+| Include the language in scene identity | `locale_history_preserves_draft_and_eligibility` |
 
 Compare the linked owners against the sync revision when changing a
 modeled decision. The Lean results establish the stated projections.

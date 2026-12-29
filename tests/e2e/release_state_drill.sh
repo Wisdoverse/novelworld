@@ -658,18 +658,28 @@ if [[ -n "${MOCK_COLD_RESTORE_RUN:-}" ]]; then
     && " $* " != *" --profile "* && -z "${COMPOSE_PROFILES+x}" ]] || exit 73
   case " $* " in
     *" stop "*)
-      if [[ "${MOCK_COLD_RESTORE_FAILURE:-}" == stop ]]; then
-        printf 'mock cold restore stop failed\n' >&2
-        exit 74
-      fi
       while [[ "$1" != stop ]]; do shift; done
-      [[ "$2 $3" == "--timeout 120" ]] || exit 75
+      [[ "$*" == "stop --timeout 120 nginx frontend gateway user-service novel-service agent-service narrative-service" ]] \
+        || exit 75
+      printf 'stop\n' >>"$MOCK_COLD_RESTORE_RUN/steps"
       shift 3
       for service; do
+        if [[ "${MOCK_COLD_RESTORE_FAILURE:-}" == stop \
+          || ( "${MOCK_COLD_RESTORE_FAILURE:-}" == partial-stop && "$service" == frontend ) ]]; then
+          printf 'mock cold restore %s failed\n' "$MOCK_COLD_RESTORE_FAILURE" >&2
+          exit 74
+        fi
         sed -i "/^$service\$/d" "$MOCK_COLD_RESTORE_RUNNING"
       done
       ;;
     *" up "*" postgres "|*" run --rm --no-deps postgres-migrate ")
+      step=database
+      [[ "${*: -1}" != postgres-migrate ]] || step=migration
+      printf '%s\n' "$step" >>"$MOCK_COLD_RESTORE_RUN/steps"
+      if [[ "${MOCK_COLD_RESTORE_FAILURE:-}" == "$step" ]]; then
+        printf 'mock cold restore %s failed\n' "$step" >&2
+        exit 76
+      fi
       cmp -s "$RELEASE_STATE_DIR/schema-transition.pending" "$MOCK_COLD_RESTORE_RUN/synced" \
         || { printf 'mock cold restore marker is unsynced\n' >&2; exit 76; }
       if [[ "${*: -1}" == postgres-migrate ]]; then
@@ -784,7 +794,9 @@ if [[ -n "${MOCK_FINAL_SYNC_DIR:-}" ]]; then
     fi
   fi
 fi
+[ -z "${MOCK_GUARD_SYNC_LOG:-}" ] || printf 'sync\n' >>"$MOCK_GUARD_SYNC_LOG"
 if [[ -n "${MOCK_COLD_RESTORE_RUN:-}" && -f "$RELEASE_STATE_DIR/schema-transition.pending" ]]; then
+  printf 'sync\n' >>"$MOCK_COLD_RESTORE_RUN/steps"
   if [[ "${MOCK_COLD_RESTORE_FAILURE:-}" == sync ]]; then
     printf 'mock cold restore sync failed\n' >&2
     exit 78
@@ -795,16 +807,24 @@ exit 0
 EOF
 cat >"$roll_bin/git" <<'EOF'
 #!/usr/bin/env bash
-if [[ -n "${MOCK_GIT_STATUS_FAILURE:-}" ]]; then
+if [[ -n "${MOCK_GIT_STATUS_LOG:-}" ]]; then
   case "${1:-}" in
-    checkout) printf 'checkout\n' >>"$MOCK_GIT_STATUS_LOG" ;;
+    checkout)
+      printf 'checkout\n' >>"$MOCK_GIT_STATUS_LOG"
+      if [[ "$MOCK_GIT_HISTORY" == checkout ]]; then
+        printf 'mock checkout failed\n' >&2
+        exit 83
+      fi
+      ;;
     status)
       printf 'status\n' >>"$MOCK_GIT_STATUS_LOG"
-      if grep -Fqx checkout "$MOCK_GIT_STATUS_LOG"; then
-        [[ "$MOCK_GIT_STATUS_FAILURE" != post ]] || exit 82
-      else
-        [[ "$MOCK_GIT_STATUS_FAILURE" != pre ]] || exit 82
-      fi
+      phase=pre
+      if grep -Fqx checkout "$MOCK_GIT_STATUS_LOG"; then phase=post; fi
+      case "$MOCK_GIT_HISTORY" in
+        "$phase-dirty") printf '?? fixture\n'; exit 0 ;;
+        "$phase-failed-output") printf '?? fixture\n'; exit 82 ;;
+        "$phase-failed-empty") exit 82 ;;
+      esac
       ;;
   esac
 fi
@@ -937,7 +957,7 @@ marked_cold_restore() (
     MOCK_CURL_LOG="$attempt/curl" "$release" restore
 )
 
-for failure in stop sync; do
+for failure in stop partial-stop sync database migration; do
   marked_state=$(new_state)
   cp "$roll_marker" "$marked_state/schema-transition.pending"
   cp "$roll_marker" "$marked_state/candidate.env"
@@ -950,17 +970,34 @@ for failure in stop sync; do
   cmp "$roll_marker" "$marked_state/candidate.env"
   test ! -e "$marked_state/current.env"
   test ! -e "$marked_state/previous.env"
-  test ! -e "$attempt/synced"
-  test ! -e "$attempt/migrations"
-  test ! -e "$attempt/curl"
-  if grep -Eq '(^| )(up|run)( |$)' "$attempt/docker"; then
-    printf 'drill: FAIL marked cold restore reached database startup or migration after %s failed\n' "$failure" >&2
+  case "$failure" in
+    stop|partial-stop) steps=(stop) ;;
+    sync) steps=(stop sync) ;;
+    database) steps=(stop sync database) ;;
+    migration) steps=(stop sync database migration) ;;
+  esac
+  diff -u <(printf '%s\n' "${steps[@]}") "$attempt/steps"
+  if grep -E '(^| )(up|run)( |$)' "$attempt/docker" \
+    | grep -Ev ' (up .* postgres|run --rm --no-deps postgres-migrate)$'; then
+    printf 'drill: FAIL marked cold restore ran extra operations after %s failed\n' "$failure" >&2
     exit 1
   fi
+  case "$failure" in
+    stop) cmp "$marked_cold_apps" "$running"; test ! -e "$attempt/synced" ;;
+    partial-stop)
+      diff -u <(sed '/^nginx$/d' "$marked_cold_apps") "$running"
+      test ! -e "$attempt/synced"
+      ;;
+    sync) test ! -s "$running"; test ! -e "$attempt/synced" ;;
+    *) test ! -s "$running"; cmp "$roll_marker" "$attempt/synced" ;;
+  esac
+  test ! -e "$attempt/migrations"
+  test ! -e "$attempt/curl"
 
   attempt=$(mktemp -d "$work/marked-cold-attempt.XXXXXX")
   expect_ok "marked cold restore retries after a failed $failure" 'qualification-phase readiness end' \
     marked_cold_restore ''
+  diff -u <(printf '%s\n' stop sync database migration) <(head -n 4 "$attempt/steps")
   cmp "$roll_marker" "$marked_state/current.env"
   cmp "$roll_marker" "$attempt/synced"
   test ! -e "$marked_state/previous.env"
@@ -1106,13 +1143,18 @@ roll_base_manifest=$(mktemp "$work/roll-base.XXXXXX")
 write_manifest "$roll_base_manifest" "$roll_base_sha"
 
 for scope in ordinary qualification; do
-  for phase in pre post; do
+  for history in pre-{dirty,failed-empty,failed-output} checkout post-{dirty,failed-empty,failed-output} clean; do
     guard_state=$(new_state)
     cp "$roll_marker" "$guard_state/schema-transition.pending"
     if [[ "$scope" == ordinary ]]; then
       cp "$roll_base_manifest" "$guard_state/current.env"
     fi
     git -C "$roll_repo" checkout --quiet --detach "$roll_base_sha"
+    case "$history" in
+      *-dirty) message='working tree is not clean' ;;
+      *-failed-*) message='cannot inspect working tree status' ;;
+      checkout) message='mock checkout failed' ;;
+    esac
     (
       cd "$roll_repo"
       export PATH="$roll_bin:$PATH" RELEASE_STATE_DIR="$guard_state"
@@ -1120,26 +1162,42 @@ for scope in ordinary qualification; do
         export RELEASE_COMPOSE_PROJECT=nwq-0123456789 RELEASE_CONTAINER_PREFIX=nwq-0123456789
         export RELEASE_HTTP_BIND=127.0.0.1 RELEASE_HTTP_PORT=18080
       fi
-      MOCK_GIT_STATUS_LOG="$guard_state/git" MOCK_GIT_STATUS_FAILURE="$phase" \
-        MOCK_DOCKER_LOG="$guard_state/docker" MOCK_CURL_LOG="$guard_state/curl" \
-        expect_fail "$scope restore rejects a failed $phase-checkout status" \
-          'cannot inspect working tree status' "$release" restore
+      export MOCK_GIT_STATUS_LOG="$guard_state/git" MOCK_GIT_HISTORY="$history"
+      export MOCK_GUARD_SYNC_LOG="$guard_state/sync"
+      export MOCK_DOCKER_LOG="$guard_state/docker" MOCK_CURL_LOG="$guard_state/curl"
+      if [[ "$history" == clean ]]; then
+        expect_ok "$scope restore with two clean status checks" '' "$release" restore
+      else
+        expect_fail "$scope restore stops at $history" "$message" "$release" restore
+      fi
     )
-    if [[ "$phase" == pre ]]; then
-      test "$(cat "$guard_state/git")" = status
-      test "$(git -C "$roll_repo" rev-parse HEAD)" = "$roll_base_sha"
+    case "$history" in
+      pre-*) steps=(status); expected_head=$roll_base_sha ;;
+      checkout) steps=(status checkout); expected_head=$roll_base_sha ;;
+      *) steps=(status checkout status); expected_head=$roll_sha ;;
+    esac
+    diff -u <(printf '%s\n' "${steps[@]}") "$guard_state/git"
+    test "$(git -C "$roll_repo" rev-parse HEAD)" = "$expected_head"
+    if [[ "$history" == clean ]]; then
+      cmp "$roll_marker" "$guard_state/current.env"
+      test ! -e "$guard_state/schema-transition.pending"
+      grep -Fq 'run --rm --no-deps postgres-migrate' "$guard_state/docker"
+      if [[ "$scope" == ordinary ]]; then
+        cmp "$roll_base_manifest" "$guard_state/previous.env"
+      else
+        test ! -e "$guard_state/previous.env"
+      fi
     else
-      test "$(cat "$guard_state/git")" = "$(printf 'status\ncheckout\nstatus')"
-      test "$(git -C "$roll_repo" rev-parse HEAD)" = "$roll_sha"
-    fi
-    cmp "$roll_marker" "$guard_state/schema-transition.pending"
-    test ! -e "$guard_state/previous.env"
-    test ! -e "$guard_state/docker"
-    test ! -e "$guard_state/curl"
-    if [[ "$scope" == ordinary ]]; then
-      cmp "$roll_base_manifest" "$guard_state/current.env"
-    else
-      test ! -e "$guard_state/current.env"
+      cmp "$roll_marker" "$guard_state/schema-transition.pending"
+      test ! -e "$guard_state/previous.env"
+      test ! -e "$guard_state/docker"
+      test ! -e "$guard_state/curl"
+      test ! -e "$guard_state/sync"
+      if [[ "$scope" == ordinary ]]; then
+        cmp "$roll_base_manifest" "$guard_state/current.env"
+      else
+        test ! -e "$guard_state/current.env"
+      fi
     fi
   done
 done
