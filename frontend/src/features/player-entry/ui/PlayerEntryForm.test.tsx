@@ -20,11 +20,14 @@ const template: GameRuleTemplate = {
   action_rules: [],
 };
 
-const mocks = vi.hoisted(() => ({ mutate: vi.fn(), error: null as unknown }));
+const mocks = vi.hoisted(() => ({ ruleTarget: vi.fn(), mutate: vi.fn(), error: null as unknown }));
 
 vi.mock('@/entities/narrative', () => ({
-  useGenerateGameRules: () => ({
-    mutate: mocks.mutate,
+  useGenerateGameRules: (novelId: string) => ({
+    mutate: (...args: unknown[]) => {
+      mocks.ruleTarget(novelId);
+      mocks.mutate(...args);
+    },
     isPending: false,
     isError: mocks.error !== null,
     error: mocks.error,
@@ -47,6 +50,7 @@ const advancedRules = {
 };
 
 function renderEntry({
+  novelId = 'novel',
   checkpointChapter = 1,
   locations = [{ id: 'temple', name: '破庙' }],
   background = '独自行走江湖',
@@ -54,7 +58,7 @@ function renderEntry({
 } = {}) {
   const onSubmit = vi.fn().mockResolvedValue(undefined);
   const props = {
-    novelId: 'novel',
+    novelId,
     checkpointChapter,
     unlockedThroughChapter: checkpointChapter,
     locations,
@@ -86,12 +90,74 @@ function renderEntry({
   };
 }
 
+const seriesFixtures = [
+  {
+    seriesId: 'series-1', sourceNovel: 'source-novel', targetNovel: 'novel', canonVersion: 3,
+    seriesName: '山海系列', sharedBackground: '共享的基础世界背景', playerBackground: '角色自己的经历',
+  },
+  {
+    seriesId: 'series-2', sourceNovel: 'another-source-novel', targetNovel: 'another-target-novel', canonVersion: 6,
+    seriesName: '江河系列', sharedBackground: '江河系列的共享背景', playerBackground: '角色沿江追寻故乡',
+  },
+] as const;
+
+type SeriesFixture = (typeof seriesFixtures)[number];
+
+function prepareSeriesEntry(fixture: SeriesFixture, revision: number, qinggong: number) {
+  const { seriesId, sourceNovel, targetNovel, canonVersion, seriesName, sharedBackground, playerBackground } = fixture;
+  const sourceTemplate: GameRuleTemplate = {
+    ...structuredClone(template),
+    novel_id: sourceNovel,
+    canon_model_version: canonVersion,
+    series: {
+      binding: { series_id: seriesId, revision },
+      target_novel_id: targetNovel,
+      name: seriesName,
+      background: sharedBackground,
+    },
+  };
+  const originalTemplate = structuredClone(sourceTemplate);
+  mocks.mutate.mockImplementation((_input, options) => options.onSuccess(sourceTemplate));
+  const entry = renderEntry({ novelId: targetNovel, background: playerBackground });
+  fireEvent.click(entry.advanced);
+  fireEvent.click(screen.getByRole('button', { name: '生成小说专属规则' }));
+  expect(mocks.ruleTarget.mock.calls).toEqual([[targetNovel]]);
+  expect(screen.getByText(`系列共享基础规则：${seriesName}`)).toBeTruthy();
+  expect(screen.getByText(sharedBackground)).toBeTruthy();
+  expect(screen.getByText(/规则出处来自系列来源书。角色属性点、装备和阅读进度仍各自独立。/)).toBeTruthy();
+  const attributes = { qinggong, jianghu: 20 - qinggong };
+  if (qinggong !== 10) {
+    const [lightness, experience] = screen.getAllByRole('spinbutton');
+    fireEvent.change(lightness, { target: { value: String(attributes.qinggong) } });
+    fireEvent.change(experience, { target: { value: String(attributes.jianghu) } });
+  }
+  expect(screen.getByText('属性点 20 / 20')).toBeTruthy();
+  return { ...entry, attributes, sourceTemplate, originalTemplate };
+}
+
+function assertSeriesSubmission(fixture: SeriesFixture, revision: number, qinggong: number) {
+  const { form, onSubmit, input, attributes, sourceTemplate, originalTemplate } = prepareSeriesEntry(fixture, revision, qinggong);
+  expect(form.checkValidity()).toBe(true);
+  act(() => form.requestSubmit());
+  expect(onSubmit.mock.calls).toEqual([[{
+    ...input,
+    rules: {
+      ...advancedRules,
+      canon_model_version: fixture.canonVersion,
+      attributes,
+      series_binding: { series_id: fixture.seriesId, revision },
+    },
+  }]]);
+  expect(sourceTemplate).toStrictEqual(originalTemplate);
+}
+
 describe('PlayerEntryForm advanced rules', () => {
   beforeEach(() => {
     setLocale('zh-CN');
     mocks.error = null;
     template.novel_id = 'novel';
     template.series = undefined;
+    mocks.ruleTarget.mockClear();
     mocks.mutate.mockReset();
     mocks.mutate.mockImplementation((_input, options) => options.onSuccess(template));
   });
@@ -205,27 +271,27 @@ describe('PlayerEntryForm advanced rules', () => {
   });
 
   it('submits the exact series binding while keeping the template source novel', () => {
-    template.novel_id = 'source-novel';
-    template.series = {
-      binding: { series_id: 'series-1', revision: 1 },
-      target_novel_id: 'novel',
-      name: '山海系列',
-      background: '共享的基础世界背景',
-    };
-    const { advanced, form, input, onSubmit } = renderEntry({ background: '角色自己的经历' });
+    assertSeriesSubmission(seriesFixtures[0], 1, 10);
+  });
+
+  const otherSeriesAllocations = seriesFixtures.flatMap(fixture =>
+    [1, 7].flatMap(revision =>
+      [8, 9, 10, 11, 12]
+        .filter(qinggong => fixture !== seriesFixtures[0] || revision !== 1 || qinggong !== 10)
+        .map(qinggong => ({ fixture, seriesId: fixture.seriesId, revision, qinggong })),
+    ),
+  );
+  it.each(otherSeriesAllocations)('submits shared rule allocation $qinggong for $seriesId revision $revision',
+    ({ fixture, revision, qinggong }) => assertSeriesSubmission(fixture, revision, qinggong),
+  );
+
+  it('submits narrative rules after switching back from an edited shared allocation', () => {
+    const { advanced, form, input, onSubmit, sourceTemplate, originalTemplate } = prepareSeriesEntry(seriesFixtures[1], 7, 12);
     fireEvent.click(advanced);
-    fireEvent.click(screen.getByRole('button', { name: '生成小说专属规则' }));
-    expect(screen.getByText('系列共享基础规则：山海系列')).toBeTruthy();
-    expect(screen.getByText(/规则出处来自系列来源书。角色属性点、装备和阅读进度仍各自独立。/)).toBeTruthy();
+    expect(screen.queryAllByRole('spinbutton')).toHaveLength(0);
+    expect(form.checkValidity()).toBe(true);
     act(() => form.requestSubmit());
-    expect(onSubmit.mock.calls).toEqual([[{
-      ...input,
-      rules: {
-        ...advancedRules,
-        attributes: { qinggong: 10, jianghu: 10 },
-        series_binding: { series_id: 'series-1', revision: 1 },
-      },
-    }]]);
-    expect(template.novel_id).toBe('source-novel');
+    expect(onSubmit.mock.calls).toEqual([[{ ...input, rules: narrativeRules }]]);
+    expect(sourceTemplate).toStrictEqual(originalTemplate);
   });
 });

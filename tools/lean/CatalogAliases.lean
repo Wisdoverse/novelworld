@@ -36,6 +36,27 @@ theorem conflict_survives_insertions {first second : Nat} (different : first ≠
     | cons owner rest ih => exact ih
   simpa [addAlias, different] using persist later
 
+theorem retained_alias_agreement (first owner : Nat) (rest : List Nat) :
+    resolve none ((first :: rest).foldl addAlias .absent) = some owner ↔
+      first = owner ∧ ∀ claim ∈ rest, claim = owner := by
+  induction rest generalizing first with
+  | nil => simp [resolve, addAlias]
+  | cons next rest ih =>
+    by_cases same : first = next
+    · subst next
+      simpa [List.foldl_cons, addAlias, and_assoc] using ih first
+    · have ambiguous := conflict_survives_insertions same rest
+      constructor
+      · intro h
+        change resolve none (rest.foldl addAlias (addAlias (.unique first) next)) = some owner at h
+        simp [ambiguous, resolve] at h
+      · intro ⟨firstOwner, all⟩
+        exact False.elim (same (firstOwner.trans (all next (by simp)).symm))
+
+-- A second owner is discarded by the cut, so resolving before it loses the endpoint.
+example : resolve none ([1, 2].foldl addAlias .absent) = none ∧
+    resolve none ([1].foldl addAlias .absent) = some 1 := by decide
+
 -- Keys are the output of the source's Unicode whitespace and lowercase normalization.
 def promptKeys (seen : List Nat) : List Nat → List Nat
   | [] => []

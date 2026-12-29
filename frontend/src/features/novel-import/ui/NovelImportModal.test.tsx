@@ -1,9 +1,8 @@
-import { beforeEach as beforeLocaleTest } from 'vitest';
 import { setLocale } from '@/shared/lib/i18n';
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AxiosError, type AxiosResponse } from 'axios';
 import { toast } from 'sonner';
 import { apiClient } from '@/shared/api/client';
@@ -19,6 +18,23 @@ function TestHost() {
       {open ? <NovelImportModal onClose={() => setOpen(false)} /> : null}
     </>
   );
+}
+
+function renderWithQueryClient(child: ReactNode) {
+  const queryClient = new QueryClient({
+    defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
+  });
+  render(<QueryClientProvider client={queryClient}>{child}</QueryClientProvider>);
+}
+
+function renderImport() {
+  const onClose = vi.fn();
+  renderWithQueryClient(<NovelImportModal onClose={onClose} />);
+  return onClose;
+}
+
+function selectFiles(files: File[]) {
+  fireEvent.change(document.querySelector<HTMLInputElement>('input[type="file"]')!, { target: { files } });
 }
 
 describe('NovelImportModal', () => {
@@ -37,22 +53,13 @@ describe('NovelImportModal', () => {
         ],
       },
     });
-    const onClose = vi.fn();
-    const queryClient = new QueryClient({
-      defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <NovelImportModal onClose={onClose} />
-      </QueryClientProvider>,
-    );
-    const input = document.querySelector<HTMLInputElement>('input[type="file"]');
+    const onClose = renderImport();
     const files = [
       new File(['first'], 'first.txt', { type: 'text/plain' }),
       new File(['second'], 'second.pdf', { type: 'application/pdf' }),
     ];
 
-    fireEvent.change(input!, { target: { files } });
+    selectFiles(files);
     fireEvent.click(screen.getByRole('button', { name: '导入 2 本' }));
 
     await waitFor(() => expect(request).toHaveBeenCalledOnce());
@@ -63,30 +70,48 @@ describe('NovelImportModal', () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it.each([
-    ['source_storage_unavailable', '已确认接收 0 本；另有 2 本结果未知，请先核对书架，避免重复上传。'],
-    ['service_unavailable', '已确认接收 0 本；另有 2 本结果未知，请先核对书架，避免重复上传。'],
-  ])('explains batch upload error %s', async (code, message) => {
-    vi.spyOn(apiClient, 'post').mockRejectedValue(new AxiosError('Upload failed', 'ERR_BAD_RESPONSE', undefined, undefined, {
-      status: 503,
-      data: { error: { code, message: 'Service is temporarily unavailable' } },
-    } as AxiosResponse));
-    const queryClient = new QueryClient({
-      defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <NovelImportModal onClose={vi.fn()} />
-      </QueryClientProvider>,
+  describe.each(['en', 'zh-CN'] as const)('upload guidance in %s', (locale) => {
+    const failures = [
+      [429, 'upload_capacity_busy', 'Uploads are busy. Try again later.', '上传繁忙，请稍后重试。'],
+      [503, 'import_capacity_busy', 'Parsing is busy. Import again later.', '解析任务繁忙，请稍后再导入。'],
+      [503, 'source_storage_unavailable', 'File storage is temporarily unavailable. Try again later.', '文件存储暂时不可用，请稍后重试。'],
+      [503, 'service_unavailable', 'The import service is temporarily unavailable. Try again later.', '导入服务暂时不可用，请稍后重试。'],
+      [502, 'bad_gateway', 'The import service is temporarily unavailable. Try again later.', '导入服务暂时不可用，请稍后重试。'],
+    ] as const;
+    it.each(failures.flatMap(([status, code, en, zh]) => [false, true].map(batch => ({ status, code, en, zh, batch }))))(
+      'explains $code (batch=$batch)', async ({ status, code, en, zh, batch }) => {
+        setLocale(locale);
+        const request = vi.spyOn(apiClient, 'post').mockRejectedValue(new AxiosError('Upload failed', 'ERR_BAD_RESPONSE', undefined, undefined, {
+          status, data: { error: { code, message: 'Service is temporarily unavailable' } },
+        } as AxiosResponse));
+        const onClose = renderImport();
+        const files = [new File(['first'], 'first.txt', { type: 'text/plain' })];
+        if (batch) files.push(new File(['second'], 'second.txt', { type: 'text/plain' }));
+        selectFiles(files);
+        const chinese = locale === 'zh-CN';
+        const submit = batch ? (chinese ? '导入 2 本' : 'Import 2 novels') : (chinese ? '开始导入' : 'Start import');
+        fireEvent.click(screen.getByRole('button', { name: submit }));
+
+        const unknown = batch && code !== 'upload_capacity_busy';
+        const message = unknown
+          ? (chinese
+            ? '已确认接收 0 本；另有 2 本结果未知，请先核对书架，避免重复上传。'
+            : '0 novels confirmed accepted; 2 outcomes are unknown. Check your shelf before uploading again.')
+          : (chinese ? zh : en);
+        await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+        expect(vi.mocked(toast.error).mock.calls).toEqual([[message]]);
+        expect(request).toHaveBeenCalledOnce();
+        expect(request.mock.calls[0][0]).toBe(batch ? '/novels/upload/batch' : '/novels/upload');
+        expect(toast.success).not.toHaveBeenCalled();
+        expect(onClose).not.toHaveBeenCalled();
+        if (unknown) {
+          const alert = screen.getByRole('alert');
+          for (const file of files) expect(alert.textContent).toContain(file.name);
+        } else {
+          expect(screen.queryByRole('alert')).toBeNull();
+        }
+      },
     );
-    fireEvent.change(document.querySelector<HTMLInputElement>('input[type="file"]')!, {
-      target: { files: [
-        new File(['first'], 'first.txt', { type: 'text/plain' }),
-        new File(['second'], 'second.txt', { type: 'text/plain' }),
-      ] },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '导入 2 本' }));
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(message));
   });
 
   it.each([422, 503])('stops after partial acceptance with status %s and preserves safe remaining files', async (status) => {
@@ -96,10 +121,8 @@ describe('NovelImportModal', () => {
       .mockRejectedValueOnce(new AxiosError('Upload failed', 'ERR_BAD_RESPONSE', undefined, undefined, {
         status, data: { error: { code: 'invalid_request', message: 'Invalid upload' } },
       } as AxiosResponse));
-    const onClose = vi.fn();
-    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false }, queries: { retry: false } } });
-    render(<QueryClientProvider client={queryClient}><NovelImportModal onClose={onClose} /></QueryClientProvider>);
-    fireEvent.change(document.querySelector<HTMLInputElement>('input[type="file"]')!, { target: { files } });
+    const onClose = renderImport();
+    selectFiles(files);
     fireEvent.click(screen.getByRole('button', { name: '导入 12 本' }));
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
     expect(request).toHaveBeenCalledTimes(2);
@@ -127,10 +150,8 @@ describe('NovelImportModal', () => {
       active--;
       return { data: { novels: (data as FormData).getAll('file').map((file, index) => ({ novel_id: `${(file as File).name}-${index}`, status: 'accepted' })) } };
     });
-    const onClose = vi.fn();
-    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false }, queries: { retry: false } } });
-    render(<QueryClientProvider client={queryClient}><NovelImportModal onClose={onClose} /></QueryClientProvider>);
-    fireEvent.change(document.querySelector<HTMLInputElement>('input[type="file"]')!, { target: { files } });
+    const onClose = renderImport();
+    selectFiles(files);
     fireEvent.click(screen.getByRole('button', { name: '导入 50 本' }));
     await waitFor(() => expect(request).toHaveBeenCalledOnce());
     expect((screen.getByRole('button', { name: '取消' }) as HTMLButtonElement).disabled).toBe(true);
@@ -150,12 +171,8 @@ describe('NovelImportModal', () => {
       await gate;
       return { data: { novels: (data as FormData).getAll('file').map((_, index) => ({ novel_id: `id-${index}`, status: 'accepted' })) } };
     });
-    const onClose = vi.fn();
-    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false }, queries: { retry: false } } });
-    render(<QueryClientProvider client={queryClient}><NovelImportModal onClose={onClose} /></QueryClientProvider>);
-    fireEvent.change(document.querySelector<HTMLInputElement>('input[type="file"]')!, { target: {
-      files: Array.from({ length: 6 }, (_, index) => new File(['text'], `${index}.txt`)),
-    } });
+    const onClose = renderImport();
+    selectFiles(Array.from({ length: 6 }, (_, index) => new File(['text'], `${index}.txt`)));
     fireEvent.click(screen.getByRole('button', { name: '导入 6 本' }));
     await waitFor(() => expect(request).toHaveBeenCalledOnce());
     expect(request.mock.calls[0][2]?.headers).toEqual({ Authorization: 'Bearer token-A' });
@@ -167,14 +184,7 @@ describe('NovelImportModal', () => {
   });
 
   it('traps focus, closes with Escape, and restores focus to the opener', async () => {
-    const queryClient = new QueryClient({
-      defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <TestHost />
-      </QueryClientProvider>,
-    );
+    renderWithQueryClient(<TestHost />);
 
     const opener = screen.getByRole('button', { name: '打开导入' });
     opener.focus();
@@ -198,5 +208,4 @@ describe('NovelImportModal', () => {
   });
 });
 
-// This suite retains the Simplified Chinese journey; locale tests cover the English default.
-beforeLocaleTest(() => setLocale('zh-CN'));
+beforeEach(() => setLocale('zh-CN'));
