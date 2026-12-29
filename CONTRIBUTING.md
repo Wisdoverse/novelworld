@@ -714,7 +714,10 @@ the home start button to exercise navigation. These checks cover route
 selection and initial mode in jsdom.
 
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
-changes. Run the PostgreSQL/Redis integration suite when changing persistence,
+changes. Wait for mounted toast and chat entry states before accessibility or
+geometry checks. Check transient notices through scan completion.
+
+Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:
 
 ```bash

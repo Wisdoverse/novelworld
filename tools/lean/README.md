@@ -127,6 +127,26 @@ and role check at each attempt to Boolean values. It assumes the same
 deterministic fact identity at each retry. Embedding and fact payload matching
 are outside this proof. See [SPEC §6.2.4](../../SPEC.md#624-permanent-layer).
 
+After any finite trace from the initial state, the outstanding request's
+source equals the world's current source. Expiry leaves the SQL row in
+`in_progress`. Reclaim or supersession replaces the expired owner in one
+transaction. The slot opens after a fenced failure or after the pending
+projection is saved or skipped. Historical journal entries retain the source
+at which they were committed.
+
+The repository checks exercise fresh adjacent source commands against live,
+expired, and pending turns, then replay an accepted receipt after release.
+The shared row lock and the extension's statement timeout are transaction
+local. The timeout tests compare the same session's inherited settings after
+rollback and successful retry. The proof abstracts the PostgreSQL transaction,
+lease clock, and acknowledgement boundaries. The test outcomes establish
+SQLSTATE and durable state under the fixture conditions.
+
+```bash
+cargo test --locked -p integration-tests --test repository_contracts world_source_busy_preserves_outstanding_turn_authority -- --exact
+cargo test --locked -p integration-tests --test repository_contracts row_lock_wait_is_bounded_and_writes_nothing
+```
+
 The scan proof models `rotate_pending_memory_projections` as rotation of the
 selected prefix to the tail. It proves that after each earlier row rotates,
 the target reaches the front. That statement assumes a fixed finite queue of
@@ -218,8 +238,18 @@ restored data. Actual process quiescence through replay is an assumption,
 along with verified non-conflicting sources, ordered window timestamps,
 and the required file identity and admin checks. Subject membership
 represents user rows only.
-Novel replay, source requeues, token rotation, and physical PostgreSQL
-recovery are separate checks.
+
+For a journaled novel, the model separates the keyed row's physical delete
+from journal reconstruction. [Migration 0014](../../infra/postgres/migrations/0014_source_file_storage.sql)
+queues a deleted row's retained key even with a prior replay stamp and advances
+an existing due time only when it is later than the transaction clock. Migration
+0016 keeps the source fact and any existing stamp. Reconstruction for a newly
+stamped record preserves a conflicting due time. After replay and queue
+consumption, any finite sequence of replays of that subject in the same
+lineage preserves the journal and leaves the queue empty. The keyed row and
+the journal use the same canonical `source-files/{owner}/{novel}` key. The
+model assumes no intervening restoration or other writers to the subject or
+queue.
 
 The gate checks decision coverage. In the counterexample, a restore
 replaces a database with an old dump and stops before importing the live
@@ -229,8 +259,13 @@ visibility guarantee therefore also needs truthful decisions for uncovered
 accounts. See [SPEC §12.4](../../SPEC.md#124-backup-restore-and-erasure-replay)
 and [ErasureRestore.tla](../model-check/ErasureRestore.tla).
 
-Skipping removal of a journaled account breaks the replay test. The Python
-preflight tests exercise the restore script with local fixtures.
+The PostgreSQL test checks real queue rows and journal timestamps across
+restored rows, prior stamps and queue conflicts. The Python preflight test
+checks the selected Compose context and the command prefix through each
+migration failure with a Docker substitute. A final replay failure must
+withhold the restore completion notice and start instruction. The evidence ends
+at the migration results and script instruction. Object deletion, restoration
+of a live deployment and the operator's restart require separate runtime evidence.
 
 ```bash
 cargo test --locked -p integration-tests --test backup_restore erasure_replay_is_idempotent_and_requeues_each_source_key_once -- --exact

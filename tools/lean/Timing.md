@@ -114,3 +114,6 @@ cargo test --locked -p llm-client --lib retry_delay_cannot_outlive_the_total_dea
 
 The models check finite local decisions. Runtime scheduling, durable state,
 provider I/O, metrics and deployment require separate evidence.
+
+The [grounded chat nearest-rank bound](./ChatLatency.md) checks the fixed-delay
+synthetic study and its archived observations.

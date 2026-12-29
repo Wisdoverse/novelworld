@@ -1,6 +1,6 @@
 import { test, expect, type Locator } from '@playwright/test';
 import { installStubs } from './stubs';
-import { tabWalk, tabTo, currentFocus, settleAnimations } from './helpers';
+import { tabWalk, tabTo, currentFocus, settleAnimations, settleChatPanel } from './helpers';
 
 // Keyboard operability on the critical journey: real Tab focus movement,
 // visible focus indicators, Enter/Space activation, and focus containment.
@@ -133,6 +133,7 @@ test.describe('critical journey — keyboard operability', () => {
     const chat = page.getByRole('region', { name: '与 林晚 对话' });
     await expect(drawer).toBeHidden();
     await settleAnimations(page);
+    await settleChatPanel(chat);
     await expect(chat.getByRole('button', { name: '关闭聊天' })).toBeFocused();
     const input = chat.getByRole('textbox');
     await tabTo(page, input);
@@ -150,6 +151,7 @@ test.describe('critical journey — keyboard operability', () => {
     await tabTo(page, drawer.getByRole('button', { name: /林晚/ }));
     await page.keyboard.press('Enter');
     await settleAnimations(page);
+    await settleChatPanel(chat);
     await tabTo(page, input);
     await expect(input).toHaveValue('保留这条草稿');
     await page.keyboard.press('Escape');
@@ -191,6 +193,7 @@ test.describe('critical journey — keyboard operability', () => {
       await page.getByRole('dialog').getByRole('button', { name: /林晚/ }).click();
       await settleAnimations(page);
       const chat = page.getByRole('region', { name: '与 林晚 对话' });
+      await settleChatPanel(chat);
       await tabTo(page, page.getByRole('button', { name: '角色', exact: true }), direction);
       await expect(chat).toBeHidden();
       const stops = await tabWalk(page);
