@@ -1,6 +1,7 @@
 """Offline checks; CI also supplies an isolated disposable PostgreSQL."""
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -1727,26 +1728,55 @@ compose config --format json embedding
                 "model_sha": profile["embedding_model_revision"],
             }
             command_failures = {}
+            health_times = []
+            now = 0
+
+            def reset():
+                nonlocal now
+                now = 0
+                calls.clear()
+                health_times.clear()
+                command_failures.clear()
+                journey.base_prestarted = False
+                journey.private_report = {}
+                journey.report["stages"].clear()
 
             def bounded(command, *, stdin=b"", **_kwargs):
+                nonlocal now
                 calls.append((command, stdin))
                 if command[-1] == "/usr/bin/curl":
                     step = "curl_check"
                 elif command[-1].endswith("/health"):
                     step = "health"
+                    if health_times:
+                        now = health_times.pop(0)
                 elif command[-1].endswith("/info"):
                     step = "info"
                 elif command[-1].endswith("/v1/embeddings"):
                     step = "embedding"
                 else:
                     step = None
+                nginx = journey.prefix + "-nginx"
+                if step == "curl_check":
+                    self.assertEqual(command, ["docker", "exec", nginx, "test", "-x", "/usr/bin/curl"])
+                else:
+                    expected_prefix = ["docker", "exec", "-i", nginx, "/usr/bin/curl",
+                                       "--fail", "--silent", "--show-error", "--max-time", "5"]
+                    if step == "embedding":
+                        expected_prefix += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
+                    endpoint = "/v1/embeddings" if step == "embedding" else f"/{step}"
+                    self.assertEqual(command, [*expected_prefix, "http://embedding:80" + endpoint])
+                payload = (b'{"input":"NovelWorld local embedding probe","model":"'
+                           + profile["embedding_model"].encode() + b'"}')
+                self.assertEqual(stdin, payload if step == "embedding" else b"")
                 if step in command_failures:
                     failure = command_failures[step]
                     if isinstance(failure, list):
                         failure = failure.pop(0)
                         if not command_failures[step]:
                             del command_failures[step]
-                    raise failure
+                    if failure is not None:
+                        raise failure
                 if command[-1].endswith("/info"):
                     return (info_response if isinstance(info_response, bytes)
                             else CONTROL.canonical(info_response))
@@ -1763,8 +1793,13 @@ compose config --format json embedding
                             else CONTROL.canonical(embedding_response))
                 return b""
 
-            with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                    mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
+            @contextmanager
+            def probe_commands():
+                with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
+                        mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
+                    yield
+
+            with probe_commands():
                 journey.prestart_v5()
             self.assertTrue(journey.base_prestarted)
             self.assertEqual(journey.private_report["local_embedding_prestart"]["runtime_image"],
@@ -1781,28 +1816,41 @@ compose config --format json embedding
             self.assertEqual(list(self.output.iterdir()), [])
 
             if schema == CONTROL.REGISTRATION_SCHEMA_V7:
-                for environment in (None, {}, [], [7], ["RAYON_NUM_THREADS=4"],
-                                    ["RAYON_NUM_THREADS=4", "MKL_NUM_THREADS=8"],
-                                    ["RAYON_NUM_THREADS=8", "MKL_NUM_THREADS=4"],
-                                    ["RAYON_NUM_THREADS=4", "MKL_NUM_THREADS=4", "MKL_NUM_THREADS=4"],
-                                    ["RAYON_NUM_THREADS=4", "MKL_NUM_THREADS=4", "RAYON_NUM_THREADS=4"]):
-                    with self.subTest(environment=environment), \
-                            mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command") as probe:
-                        with self.assertRaises(RUNNER.QualificationFailure) as invalid:
+                rayon, mkl = "RAYON_NUM_THREADS=4", "MKL_NUM_THREADS=4"
+                cases = [(invalid, False) for invalid in (None, {}, [7])]
+                cases += [
+                    ([*left, *right], left == [rayon] and right == [mkl])
+                    for left in ([], [rayon], ["RAYON_NUM_THREADS=8"], [rayon, rayon])
+                    for right in ([], [mkl], ["MKL_NUM_THREADS=8"], [mkl, mkl])
+                ]
+                unrelated = ["PATH=/usr/bin", "RAYON_NUM_THREADS_HINT=8", "MKL_NUM_THREADS_HINT=8"]
+                cases += [([rayon, mkl, rayon], False), ([mkl, rayon, mkl], False),
+                          (["PATH=/usr/bin", mkl, rayon], True)]
+                cases += [([*unrelated, *ordering], True)
+                          for ordering in ((rayon, mkl), (mkl, rayon))]
+                for environment, accepted in cases:
+                    with self.subTest(environment=environment), probe_commands():
+                        reset()
+                        if accepted:
                             journey.prestart_v5()
-                        self.assertEqual(invalid.exception.code, "local_embedding_thread_limits_invalid")
-                        probe.assert_not_called()
-                environment = ["PATH=/usr/bin", "MKL_NUM_THREADS=4", "RAYON_NUM_THREADS=4"]
-                with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                        mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
+                            self.assertTrue(journey.base_prestarted)
+                        else:
+                            with self.assertRaises(RUNNER.QualificationFailure) as invalid:
+                                journey.prestart_v5()
+                            self.assertEqual(invalid.exception.code, "local_embedding_thread_limits_invalid")
+                            self.assertEqual(calls, [])
+            else:
+                environment = ["RAYON_NUM_THREADS=8", "RAYON_NUM_THREADS=4", "UNRELATED=1"]
+                reset()
+                with probe_commands():
                     journey.prestart_v5()
+                self.assertTrue(journey.base_prestarted)
 
             for invalid_response in (None, [], "not-an-object"):
                 with self.subTest(profile=path, response=invalid_response):
+                    reset()
                     embedding_response = invalid_response
-                    with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
+                    with probe_commands():
                         with self.assertRaises(RUNNER.QualificationFailure) as invalid:
                             journey.prestart_v5()
                     self.assertEqual(invalid.exception.code, "local_embedding_probe_invalid")
@@ -1812,12 +1860,12 @@ compose config --format json embedding
                 ("embedding", b"{not-json", "local_embedding_probe_invalid"),
             ):
                 with self.subTest(profile=path, malformed_json=step):
+                    reset()
                     if step == "info":
                         info_response = malformed
                     else:
                         embedding_response = malformed
-                    with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
+                    with probe_commands():
                         with self.assertRaises(RUNNER.QualificationFailure) as invalid:
                             journey.prestart_v5()
                     self.assertEqual(invalid.exception.code, expected)
@@ -1836,76 +1884,138 @@ compose config --format json embedding
                 "usage": {"prompt_tokens": 6, "total_tokens": 6},
                 "data": [{"embedding": [0.0] * 1024}],
             }
-            command_cases = (
-                ("curl_check", RUNNER.diagnostic.DiagnosticFailure(
-                    "diagnostic_command_failed", exit_code=22),
-                 "local_embedding_curl_check_command_failed_exit_22"),
-                ("info", RUNNER.diagnostic.DiagnosticFailure(
-                    "diagnostic_command_failed", exit_code=28),
-                 "local_embedding_info_command_failed_exit_28"),
-                ("embedding", RUNNER.diagnostic.DiagnosticFailure("diagnostic_command_timeout"),
-                 "local_embedding_embedding_command_timeout"),
-            )
-            for step, failure, expected in command_cases:
-                with self.subTest(profile=path, step=step):
-                    command_failures.clear()
-                    command_failures[step] = failure
-                    with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded):
-                        with self.assertRaises(RUNNER.diagnostic.DiagnosticFailure) as classified:
+            def failure(exit_code):
+                return RUNNER.diagnostic.DiagnosticFailure(
+                    "diagnostic_command_timeout" if exit_code is None else "diagnostic_command_failed",
+                    exit_code=exit_code,
+                )
+
+            retryable = [failure(code) for code in (6, 7, 22, 28, None)]
+            unsafe = RUNNER.diagnostic.DiagnosticFailure("diagnostic_command_failed_unknown")
+            # The outcome table has one row on each side of the inclusive deadline.
+            histories = [
+                ((result.exit_code, observed, prefix), [*early, result, None],
+                 [*times, observed, observed + 1], prefix + sleeps, error)
+                for result in retryable
+                for observed, sleeps, error in ((1199, 1, None),
+                                                (1200, 0, "local_embedding_health_timeout"),
+                                                (1201, 0, "local_embedding_health_timeout"))
+                for prefix, early, times in ((0, [], []), (1, [retryable[0]], [10]))
+            ]
+            histories.extend((
+                ("mixed_success", [*retryable, None], [0, 1, 2, 3, 1199, 1200], 5, None),
+                ("unsafe_after_retry", [retryable[0], unsafe], [0, 1201], 1, unsafe.code),
+                ("signal_after_retry", [retryable[1], failure(-6)], [0, 1], 1,
+                 "local_embedding_health_command_failed_signal_6"),
+                ("late_success", [None], [1201], 0, None),
+            ))
+            histories.extend((code, [RUNNER.diagnostic.DiagnosticFailure(code)], [0], 0, code)
+                             for code in ("diagnostic_command_stop_unproven",
+                                          "diagnostic_command_output_oversized",
+                                          "diagnostic_command_bounds_invalid",
+                                          "diagnostic_command_failed_unknown"))
+            histories.append(("no_exit_code", [RUNNER.diagnostic.DiagnosticFailure(
+                "diagnostic_command_failed")], [0], 0, "local_embedding_health_command_failed"))
+            histories.extend((code, [failure(code)], [0], 0, f"local_embedding_health_command_failed_{suffix}")
+                             for code, suffix in ((5, "exit_5"), (125, "exit_125"), (-9, "signal_9")))
+            for label, results, timestamps, sleeps, error in histories:
+                with self.subTest(schema=schema, history=label):
+                    reset()
+                    command_failures["health"] = results.copy()
+                    health_times[:] = timestamps
+                    with probe_commands(), \
+                            mock.patch.object(RUNNER.time, "monotonic", side_effect=lambda: now), \
+                            mock.patch.object(RUNNER.time, "sleep") as sleep:
+                        if error is None:
                             journey.prestart_v5()
-                    self.assertEqual(classified.exception.code, expected)
+                        else:
+                            with self.assertRaises((RUNNER.QualificationFailure,
+                                                    RUNNER.diagnostic.DiagnosticFailure)) as stopped:
+                                journey.prestart_v5()
+                            self.assertEqual(stopped.exception.code, error)
+                            if error != "local_embedding_health_timeout":
+                                self.assertEqual(stopped.exception.exit_code, results[-1].exit_code)
+                    self.assertEqual(sleep.call_args_list, [mock.call(1)] * sleeps)
+                    expected = ["/usr/bin/curl"] + ["http://embedding:80/health"] * (sleeps + 1)
+                    if error is None:
+                        expected += ["http://embedding:80/info", "http://embedding:80/v1/embeddings"]
+                    self.assertEqual([argv[-1] for argv, _ in calls], expected)
+                    self.assertEqual(journey.base_prestarted, error is None)
+                    self.assertEqual("local_embedding_prestart" in journey.private_report, error is None)
 
-            with self.subTest(profile=path, health_failure="retryable_curl_exit_6"):
-                command_failures.clear()
-                command_failures["health"] = [RUNNER.diagnostic.DiagnosticFailure(
-                    "diagnostic_command_failed", exit_code=6)]
-                calls.clear()
-                with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                        mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded), \
-                        mock.patch.object(RUNNER.time, "sleep") as sleep:
-                    journey.prestart_v5()
-                sleep.assert_called_once_with(1)
-                self.assertEqual(sum(command[-1].endswith("/health") for command, _ in calls), 2)
-
-            for failure_code, expected_code in (
-                ("diagnostic_command_stop_unproven", "diagnostic_command_stop_unproven"),
-                ("diagnostic_command_output_oversized", "diagnostic_command_output_oversized"),
-                ("diagnostic_command_bounds_invalid", "diagnostic_command_bounds_invalid"),
-                ("diagnostic_command_failed_unknown", "diagnostic_command_failed_unknown"),
-                ("diagnostic_command_failed", "local_embedding_health_command_failed"),
+            for step, endpoints in (
+                ("curl_check", ["/usr/bin/curl"]),
+                ("info", ["/usr/bin/curl", "http://embedding:80/health", "http://embedding:80/info"]),
+                ("embedding", ["/usr/bin/curl", "http://embedding:80/health",
+                               "http://embedding:80/info", "http://embedding:80/v1/embeddings"]),
             ):
-                with self.subTest(profile=path, health_failure=failure_code):
-                    command_failures.clear()
-                    command_failures["health"] = RUNNER.diagnostic.DiagnosticFailure(failure_code)
-                    calls.clear()
-                    with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded), \
-                            mock.patch.object(RUNNER.time, "sleep") as sleep:
-                        with self.assertRaises(RUNNER.diagnostic.DiagnosticFailure) as propagated:
-                            journey.prestart_v5()
-                    self.assertEqual(propagated.exception.code, expected_code)
-                    sleep.assert_not_called()
-                    self.assertEqual(sum(command[-1].endswith("/health") for command, _ in calls), 1)
+                for error, suffix in ((failure(7), "command_failed_exit_7"),
+                                      (failure(22), "command_failed_exit_22"),
+                                      (failure(28), "command_failed_exit_28"),
+                                      (failure(None), "command_timeout"),
+                                      (failure(-22), "command_failed_signal_22"),
+                                      (unsafe, None)):
+                    with self.subTest(schema=schema, step=step, suffix=suffix):
+                        reset()
+                        command_failures[step] = error
+                        with probe_commands(), \
+                                mock.patch.object(RUNNER.time, "monotonic", side_effect=lambda: now), \
+                                mock.patch.object(RUNNER.time, "sleep") as sleep:
+                            with self.assertRaises(RUNNER.diagnostic.DiagnosticFailure) as stopped:
+                                journey.prestart_v5()
+                        self.assertEqual(stopped.exception.code,
+                                         f"local_embedding_{step}_{suffix}" if suffix else unsafe.code)
+                        self.assertEqual(stopped.exception.exit_code, error.exit_code)
+                        self.assertEqual([argv[-1] for argv, _ in calls], endpoints)
+                        sleep.assert_not_called()
+                        self.assertFalse(journey.base_prestarted)
 
-            for exit_code, expected in ((5, "exit_5"), (125, "exit_125"), (-9, "signal_9")):
-                with self.subTest(profile=path, health_exit=exit_code):
-                    command_failures.clear()
-                    command_failures["health"] = RUNNER.diagnostic.DiagnosticFailure(
-                        "diagnostic_command_failed", exit_code=exit_code)
-                    calls.clear()
-                    with mock.patch.object(RUNNER, "docker_inspect", side_effect=inspect), \
-                            mock.patch.object(RUNNER.diagnostic, "bounded_command", side_effect=bounded), \
-                            mock.patch.object(RUNNER.time, "sleep") as sleep:
-                        with self.assertRaises(RUNNER.diagnostic.DiagnosticFailure) as propagated:
-                            journey.prestart_v5()
-                    self.assertEqual(
-                        propagated.exception.code,
-                        f"local_embedding_health_command_failed_{expected}",
-                    )
-                    self.assertEqual(propagated.exception.exit_code, exit_code)
-                    sleep.assert_not_called()
-                    self.assertEqual(sum(command[-1].endswith("/health") for command, _ in calls), 1)
+            if schema == CONTROL.REGISTRATION_SCHEMA_V6:
+                original = journey
+                for step, error, expected in (
+                    ("curl_check", failure(7), "local_embedding_curl_check_command_failed_exit_7"),
+                    ("health", unsafe, "diagnostic_command_failed_unknown"),
+                    ("embedding", failure(None), "local_embedding_embedding_command_timeout"),
+                ):
+                    with self.subTest(frozen_step=step), tempfile.TemporaryDirectory(
+                        dir=self.directory
+                    ) as directory:
+                        root = Path(directory)
+                        output = root / "output"
+                        output.mkdir(mode=0o700)
+                        with mock.patch.multiple(
+                            self, directory=root, output=output, base=root / "base.env",
+                            candidate=root / "candidate.env", registration_file=root / "registration.json",
+                        ):
+                            value = self.v6_value()
+                            value.update(output_dir=str(output), budget_id=str(uuid.uuid4()))
+                            value["ledger_path"] = str(root / (value["budget_id"] + ".jsonl"))
+                            journey = self.journey(value)
+                        reset()
+                        command_failures[step] = error
+                        with mock.patch.multiple(
+                            journey, preflight=mock.DEFAULT, prepare_compose=mock.DEFAULT,
+                            adopt_initial_release=mock.DEFAULT, compose=mock.DEFAULT,
+                            prestart_cleanup_v5=mock.DEFAULT, execute=mock.DEFAULT,
+                            write_report=mock.DEFAULT,
+                        ) as effects, mock.patch.object(
+                            journey.diagnostic_ledger, "start"
+                        ) as started, probe_commands(), mock.patch.object(
+                            RUNNER.time, "monotonic", side_effect=lambda: now
+                        ):
+                            self.assertEqual(RUNNER.run_diagnostic(journey), 1)
+                        for effect in (started, effects["execute"], effects["write_report"]):
+                            effect.assert_not_called()
+                        effects["prestart_cleanup_v5"].assert_called_once()
+                        row = json.loads(Path(value["ledger_path"]).read_text())
+                        self.assertEqual(row["status"], "Frozen")
+                        self.assertEqual(row["failure_codes"], [expected])
+                        self.assertTrue(row["cleanup_proven"])
+                        evidence = output / "prestart-failure-private.json"
+                        self.assertEqual(list(output.iterdir()), [evidence])
+                        self.assertEqual(row["prestart_evidence_sha256"], CONTROL.digest(evidence.read_bytes()))
+                        self.assertEqual(json.loads(evidence.read_bytes())["primary_failure_code"], expected)
+                journey = original
 
     def test_v5_prestart_cleanup_removes_only_labelled_project_resources(self):
         journey = object.__new__(RUNNER.Journey)
@@ -2229,7 +2339,7 @@ compose config --format json embedding
                 "cohort_id": RUNNER.sha256_bytes(RUNNER.canonical_json(identity))}
 
     def prompt_identity_journey(self, versions, *, registered,
-                                canon_versions=None, branch_versions=None):
+                                canon_versions=None, branch_versions=None, decoys=()):
         # Disposable offline SQL stub executes the same aggregate query;
         # FILTER and JSON ->> syntax also work in SQLite, without a provider.
         database = sqlite3.connect(":memory:")
@@ -2250,6 +2360,10 @@ compose config --format json embedding
         database.executemany("INSERT INTO world_turns VALUES (?, ?, ?, ?)", [
             ("novel", "completed", number, json.dumps({"prompt_version": version}))
             for number, version in versions
+        ])
+        database.executemany("INSERT INTO world_turns VALUES (?, ?, ?, ?)", [
+            (novel, status, number, json.dumps({"prompt_version": version}))
+            for novel, status, number, version in decoys
         ])
         journey = object.__new__(RUNNER.Journey)
         journey.report = {"journey": {}}
@@ -2444,15 +2558,66 @@ compose config --format json embedding
             "duplicate": [*valid[:11], valid[10]],
             "outside_stage": [*valid[:11], (12, "world-turn-v3")],
         }
+        self.assertEqual(valid[5:7], [(5, "world-turn-v2"), (6, "world-turn-v3")])
+        cases.update(extra=[*valid, valid[0]], before_window=[(-1, valid[0][1]), *valid[1:]])
+        for index, (_, version) in enumerate(valid):
+            other = "world-turn-v3" if version == "world-turn-v2" else "world-turn-v2"
+            same_stage = valid[(index + 1) % 6 + (6 if index >= 6 else 0)]
+            for label, row in (("other", (index, other)), ("unknown", (index, "world-turn-v99")),
+                               ("null", (index, None)), ("repeated", same_stage)):
+                cases[f"{index}-{label}"] = [*valid[:index], row, *valid[index + 1:]]
+
+        decoys = [("novel", "failed", 6, "world-turn-v2"),
+                  ("another-novel", "completed", 5, "world-turn-v3")]
         for registered in (True, False):
-            for label, rows in cases.items():
+            for label, rows in {**cases, "ordered": valid, "reversed": valid[::-1],
+                                "interleaved": valid[::2] + valid[1::2]}.items():
                 with self.subTest(label=label, registered_diagnostic=registered):
-                    journey, _ = self.prompt_identity_journey(rows, registered=registered)
+                    journey, registration = self.prompt_identity_journey(
+                        rows, registered=registered, decoys=decoys)
                     if not registered:
                         journey.cohort_manifest = self.cohort_v2()
-                    with self.assertRaises(RUNNER.QualificationFailure) as rejected:
+                    identity = (registration if registered else journey.cohort_manifest["identity"])
+                    stages = identity["prompt_schema_identities"]
+                    base = stages["base"]["prompt_versions"]
+                    candidate = stages["candidate"]["prompt_versions"]
+                    for key in ("canon", "branch"):
+                        self.assertNotEqual(base[key], candidate[key])
+                    if label in ("ordered", "reversed", "interleaved"):
                         journey.verify_prompt_identity("novel", include_world=True)
-                    self.assertEqual(rejected.exception.code, "prompt_identity_mismatch")
+                        self.assertEqual(journey.report["journey"]["prompt_identity"], {
+                            "canon": base["canon"], "branch": base["branch"],
+                            "world": {"base": "world-turn-v2", "candidate": "world-turn-v3"},
+                        })
+                    else:
+                        with self.assertRaises(RUNNER.QualificationFailure) as rejected:
+                            journey.verify_prompt_identity("novel", include_world=True)
+                        self.assertEqual(rejected.exception.code, "prompt_identity_mismatch")
+                        self.assertNotIn("prompt_identity", journey.report["journey"])
+
+            for base_world, candidate_world in (("world-turn-v17", "world-turn-v23"),
+                                                ("world-turn-v17", "world-turn-v17")):
+                with self.subTest(registered_diagnostic=registered, base=base_world,
+                                  candidate=candidate_world):
+                    rows = [(number, base_world if number < 6 else candidate_world)
+                            for number in range(12)]
+                    journey, identity = self.prompt_identity_journey(
+                        rows, registered=registered, decoys=decoys)
+                    if not registered:
+                        journey.cohort_manifest = self.cohort_v2()
+                        identity = journey.cohort_manifest["identity"]
+                    stages = identity["prompt_schema_identities"]
+                    stages["base"]["prompt_versions"]["world"] = base_world
+                    stages["candidate"]["prompt_versions"]["world"] = candidate_world
+                    if not registered:
+                        journey.cohort_manifest["cohort_id"] = RUNNER.sha256_bytes(
+                            RUNNER.canonical_json(identity))
+                    journey.verify_prompt_identity("novel", include_world=True)
+                    self.assertEqual(journey.report["journey"]["prompt_identity"], {
+                        "canon": stages["base"]["prompt_versions"]["canon"],
+                        "branch": stages["base"]["prompt_versions"]["branch"],
+                        "world": {"base": base_world, "candidate": candidate_world},
+                    })
 
     def test_registered_world_prompts_require_valid_registration_metadata(self):
         rows = [(number, "world-turn-v3") for number in range(12)]
@@ -3775,6 +3940,36 @@ INSERT INTO canon_story_models
                         RUNNER.QualificationFailure, "^branch_checkpoint_unusable$"
                     ):
                         journey.player_entry_checkpoint(novel_id, 4, code)
+
+                reverse_citations = json.dumps(model(3, 2), separators=(",", ":"))
+                psql(
+                    "INSERT INTO canon_story_models "
+                    "(novel_id, model_version, schema_version, prompt_version, content) "
+                    f"VALUES ('{novel_id}', 4, 1, 'checkpoint-probe-v4', "
+                    f"$model${reverse_citations}$model$::jsonb)"
+                )
+                expected = (
+                    "canonical_key_node_missing", None, 2, 2,
+                    3, 3, 2, 2,
+                    "branch_checkpoint_unusable", None, 2, 2,
+                    3, 3, 2, 2,
+                )
+                for mask, checkpoint in enumerate(expected):
+                    psql(
+                        f"UPDATE chapters SET is_key_node = ((1 << (chapter_number - 1)) & {mask}) <> 0 "
+                        f"WHERE novel_id = '{novel_id}'"
+                    )
+                    for code in ("player_entry_has_no_location",
+                                 "compatibility_player_entry_has_no_location"):
+                        with self.subTest(key_mask=mask, code=code):
+                            if isinstance(checkpoint, int):
+                                self.assertEqual(journey.player_entry_checkpoint(novel_id, 4, code),
+                                                 checkpoint)
+                            else:
+                                with self.assertRaisesRegex(
+                                    RUNNER.QualificationFailure, f"^{checkpoint or code}$"
+                                ):
+                                    journey.player_entry_checkpoint(novel_id, 4, code)
         finally:
             self.assertEqual(
                 psql(

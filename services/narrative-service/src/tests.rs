@@ -80,6 +80,40 @@ fn world_rejection_warning_omits_private_error_details() {
     assert!(json_error.0.contains("PRIVATE_PROVIDER_FIELD"));
     assert!(actor_error.0.contains(&private_actor.to_string()));
 
+    let mut cases = vec![
+        (json_error, "json", "json_payload"),
+        (actor_error, "semantic", "actor_reference"),
+        (
+            WorldSessionError("PRIVATE_UNRECOGNIZED_ERROR".into()),
+            "semantic",
+            "unclassified",
+        ),
+    ];
+    for (prefix, class, category) in [
+        ("world transition JSON is invalid: ", "json", "json_payload"),
+        (
+            "invalid narrative transition: unknown or future event actor ",
+            "semantic",
+            "actor_reference",
+        ),
+        ("dead character ", "semantic", "actor_state"),
+        ("canonical event ", "semantic", "canonical_event"),
+        ("attribute changes ", "semantic", "attribute_change"),
+        ("inventory additions ", "semantic", "player_state"),
+        ("unexpected fault ", "semantic", "unclassified"),
+    ] {
+        for detail in [
+            "PRIVATE_PROVIDER_FRAGMENT",
+            "PRIVATE_ENTITY_REFERENCE \"隐线\"\n继续",
+        ] {
+            cases.push((
+                WorldSessionError(format!("{prefix}{detail}")),
+                class,
+                category,
+            ));
+        }
+    }
+
     let output = Arc::new(Mutex::new(Vec::new()));
     let writer = output.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -89,21 +123,17 @@ fn world_rejection_warning_omits_private_error_details() {
         .with_writer(move || Capture(writer.clone()))
         .finish();
     tracing::subscriber::with_default(subscriber, || {
-        warn_world_transition_rejection(&json_error);
-        warn_world_transition_rejection(&actor_error);
-        warn_world_transition_rejection(&WorldSessionError("PRIVATE_UNRECOGNIZED_ERROR".into()));
+        for (error, _, _) in &cases {
+            warn_world_transition_rejection(error);
+        }
     });
     let logged = String::from_utf8(output.lock().unwrap().clone()).unwrap();
     let records = logged
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(records.len(), 3);
-    for (record, (class, category)) in records.iter().zip([
-        ("json", "json_payload"),
-        ("semantic", "actor_reference"),
-        ("semantic", "unclassified"),
-    ]) {
+    assert_eq!(records.len(), cases.len());
+    for (record, (_, class, category)) in records.iter().zip(cases) {
         assert_eq!(record["level"], "WARN");
         assert_eq!(
             record["fields"],

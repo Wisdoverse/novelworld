@@ -182,9 +182,73 @@ theorem trace_consistent (actions : List Action) : consistent (run initial actio
     | cons action rest ih => exact ih _ (step_consistent (action := action) h)
   exact preserve initial (by simp [consistent, initial])
 
+def sourceConsistent (s : State) : Prop :=
+  match s.slot with
+  | .idle => True
+  | .live claim | .expired claim => claim.request.source = s.source
+  | .projection entry _ => entry.claim.request.source = s.source
+
+theorem step_source_consistent (h : sourceConsistent s) : sourceConsistent (step s action) := by
+  cases action with
+  | begin key request =>
+      simp only [step, beginTurn]
+      split
+      · split <;> exact h
+      · split
+        · exact h
+        · split
+          · exact h
+          · rename_i current
+            have source : request.source = s.source := Decidable.byContradiction
+              (fun stale => current (Or.inr stale))
+            split <;> first | exact h | simpa [sourceConsistent, grant] using source
+  | expire | renew | fail | complete | writeFact | acknowledgeFact | finishSaved | finishSkipped
+  | admitSource =>
+      cases slotEq : s.slot <;> simp only [step, slotEq] <;>
+        (repeat' first | split) <;> simp_all [sourceConsistent]
+
+theorem trace_source_consistent (actions : List Action) : sourceConsistent (run initial actions) := by
+  have preserve (s : State) (h : sourceConsistent s) : sourceConsistent (run s actions) := by
+    induction actions generalizing s with
+    | nil => exact h
+    | cons action rest ih => exact ih _ (step_source_consistent (action := action) h)
+  exact preserve initial (by simp [sourceConsistent, initial])
+
 theorem outstanding_blocks_source (occupied : s.slot ≠ .idle) :
     step s (.admitSource next) = s := by
   simp [step, occupied]
+
+def writerEntry (clock : Nat) : State :=
+  { initial with source := 2, clock }
+
+def queuedRequest (fingerprint turn : Nat) (source : Option Nat) : Request :=
+  ⟨fingerprint, turn, source.getD 2⟩
+
+theorem queued_source_first (clock key fingerprint turn : Nat) (source : Option Nat) :
+    let advanced := step (writerEntry clock) (.admitSource 3)
+    let reservation := beginTurn advanced key (queuedRequest fingerprint turn source)
+    reservation.2 = (if turn = clock ∧ source = some 3 then .granted else .stale) ∧
+      reservation.1.source = 3 ∧ reservation.1.clock = clock := by
+  cases source <;> simp [writerEntry, queuedRequest, step, beginTurn, grant, entryFor, initial]
+  all_goals split <;> simp_all <;> omega
+
+theorem queued_turn_first (clock key fingerprint turn : Nat) (source : Option Nat) :
+    let reservation := beginTurn (writerEntry clock) key (queuedRequest fingerprint turn source)
+    let granted := turn = clock ∧ source.getD 2 = 2
+    let final := step reservation.1 (.admitSource 3)
+    reservation.2 = (if granted then .granted else .stale) ∧
+      final.source = (if granted then 2 else 3) ∧ final.clock = clock := by
+  simp [writerEntry, queuedRequest, step, beginTurn, grant, entryFor, initial]
+  split <;> simp_all <;> omega
+
+example :
+    let advanced := step (writerEntry 0) (.admitSource 3)
+    advanced.source = 3 ∧
+      (beginTurn advanced 11 (queuedRequest 8 0 (some 3))).2 = .granted := by decide
+
+example :
+    (beginTurn (step (writerEntry 0) (.admitSource 3)) 11 (queuedRequest 8 0 none)).2 = .stale :=
+  by decide
 
 theorem stale_completion_cannot_write (live : s.slot = .live claim)
     (stale : key ≠ claim.key ∨ token ≠ claim.attempt) :
@@ -220,6 +284,11 @@ theorem pending_projection_recovers_after_lost_ack
   simp [run, step, pending, committed]
 
 def firstRequest : Request := ⟨8, 0, 1⟩
+
+example :
+    let expired := run initial [.begin 5 firstRequest, .expire, .admitSource 2]
+    (expired.slot, expired.source) = (.expired ⟨5, firstRequest, 1⟩, 1) ∧
+      (run expired [.fail 5 1, .admitSource 2]).source = 2 := by decide
 
 def completed : State := run initial
   [.begin 5 firstRequest, .expire, .begin 5 firstRequest,

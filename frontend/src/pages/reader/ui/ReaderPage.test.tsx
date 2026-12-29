@@ -1,6 +1,6 @@
 import { beforeEach as beforeLocaleTest } from 'vitest';
 import { setLocale } from '@/shared/lib/i18n';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NarrativeNode, OpenWorldView } from '@/shared/types';
 import { ReaderPage, splitChapterAtAnchor } from './ReaderPage';
@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   reset: vi.fn(),
   routeChapter: '2',
   progressSaving: false,
+  progressLoading: false,
   progressError: true,
   progressLoadErrorCode: undefined as string | undefined,
   progressCachedOnError: false,
@@ -156,7 +157,7 @@ vi.mock('@/entities/reading-progress', () => ({
           reader_character_id: mocks.readerCharacterId,
           deviation_mode: 'canon',
         },
-    isLoading: false,
+    isLoading: mocks.progressLoading,
     isError: Boolean(mocks.progressLoadErrorCode),
     error: mocks.progressLoadErrorCode
       ? {
@@ -381,6 +382,7 @@ describe('ReaderPage progress gate', () => {
     mocks.novelId = 'novel';
     mocks.routeChapter = '2';
     mocks.progressSaving = false;
+    mocks.progressLoading = false;
     mocks.progressError = true;
     mocks.progressLoadErrorCode = undefined;
     mocks.progressCachedOnError = false;
@@ -533,6 +535,32 @@ describe('ReaderPage progress gate', () => {
     const { container } = render(<ReaderPage />);
 
     expect(container.firstElementChild?.classList.contains('app-surface')).toBe(true);
+  });
+
+  it.each([
+    ['reader header', 'banner', 'button', '书架', 'Shelf'],
+    ['progress loading', 'main', 'status', '正在恢复阅读进度', 'Restoring reading progress'],
+    ['progress unavailable', 'main', 'heading', '暂时无法打开本章', 'Cannot open this chapter right now'],
+    ['chapter unavailable', 'main', 'heading', '暂时无法加载章节', 'Cannot load this chapter right now'],
+  ] as const)('switches the reader language in the %s', (layout, region, textRole, chinese, english) => {
+    mocks.progressChapter = 2;
+    mocks.progressError = false;
+    mocks.progressLoading = layout === 'progress loading';
+    if (layout === 'progress unavailable') mocks.progressLoadErrorCode = 'progress_unavailable';
+    if (layout === 'chapter unavailable') mocks.chapterError = true;
+    if (layout === 'reader header') {
+      mocks.openWorld = { session: { dead_character_ids: [] } } as unknown as OpenWorldView;
+    }
+    render(<ReaderPage />);
+
+    const reader = within(screen.getByRole(region));
+    expect(reader.getByRole(textRole, { name: chinese })).toBeTruthy();
+    fireEvent.change(reader.getByRole('combobox', { name: '语言' }), { target: { value: 'en' } });
+    expect(reader.getByRole('combobox', { name: 'Language' })).toHaveProperty('value', 'en');
+    expect(reader.getByRole(textRole, { name: english })).toBeTruthy();
+    fireEvent.change(reader.getByRole('combobox', { name: 'Language' }), { target: { value: 'zh-CN' } });
+    expect(reader.getByRole('combobox', { name: '语言' })).toHaveProperty('value', 'zh-CN');
+    expect(reader.getByRole(textRole, { name: chinese })).toBeTruthy();
   });
 
   it('switches the visible chapter body between the source and Chinese translation', () => {
