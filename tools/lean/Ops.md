@@ -38,6 +38,16 @@ cargo test --locked -p gateway --bin gateway metrics::tests::http_methods_and_pa
 cargo test --locked -p gateway --bin gateway metrics::tests::request_metrics_match_overlapping_request_histories -- --exact
 ```
 
+## Local embedding prestart
+
+[Local embedding prestart](./LocalProbe.md) describes the retry model and
+the offline command, profile and registration tests.
+
+## H4 journey source identity
+
+[Journey source identity](./JourneySource.md) documents the stage-bound
+turn table, the latest-Canon checkpoint, and their offline tests.
+
 ## LLM retry warning
 
 [OpsRetry.lean](OpsRetry.lean) models the structured fields emitted by
@@ -87,6 +97,31 @@ python3 tests/e2e/diagnostic_budget_lifecycle_test.py \
   DiagnosticBudgetLifecycleCleanupTest.test_cold_adoption_status_is_private_boolean_summary_and_best_effort \
   DiagnosticBudgetLifecycleCleanupTest.test_cold_adoption_failure_flags_match_exact_codes_without_exposing_private_data \
   DiagnosticBudgetLifecycleCleanupTest.test_cold_adoption_status_projects_only_first_primary_failure_and_base_timings
+```
+
+The #958 extension follows source revision `15e65af19073b2a6dd32bd2003f34e1642d82f41`.
+The [Journey recorder](https://github.com/Wisdoverse/novelworld/blob/15e65af19073b2a6dd32bd2003f34e1642d82f41/tests/e2e/live_deepseek_journey.py#L2574-L2582)
+keeps the first code and stage and records each failure code once.
+`appended_failures_preserve_primary` covers arbitrary later sequences.
+`metric_flag_matches_history` relates exact allowed flags to membership
+in the input history, so order and repeated occurrences leave those flags
+unchanged. A gateway failure before a metric error sets the named gateway
+primary flag. Reversing the order keeps the metric flag and makes the
+primary unclassified.
+
+The model starts after the Journey normalizes the caller's code to a valid
+lower-case token or `unexpected_diagnostic_failure`. The primary field starts
+absent or contains a code and stage. The
+Boolean projection starts after the Python report-shape checks. The model
+ends at the projected values. The test checks serialization and file
+publication in fresh private directories using synthetic
+[metric reconciliation](https://github.com/Wisdoverse/novelworld/blob/15e65af19073b2a6dd32bd2003f34e1642d82f41/tests/e2e/diagnostic_journey.py#L748-L792)
+failures. The 336 histories include both original cases and vary order,
+repetition, gateway placement and report mode independently.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/e2e/diagnostic_budget_lifecycle_test.py \
+  DiagnosticBudgetLifecycleCleanupTest.test_cold_adoption_reports_real_metric_failures_and_preserves_primary
 ```
 
 ## Exact image reference cleanup
@@ -143,6 +178,7 @@ concrete changed output and recheck the original theorem.
 | Omit the gauge decrement on cancellation | `guard_preserves_exact_active_count` |
 | Derive a retry warning field from private payload bytes | `private_bytes_do_not_change_warning` |
 | Report unrecognized failure flags | `failure_flags_match_exactly_the_allowlist` |
+| Overwrite the recorded primary with a later failure | `appended_failures_preserve_primary` |
 | Allow removing the last source image reference | `a_source_image_requires_another_reference` |
 | Assume cleanup succeeded when final inventory is unavailable | `unavailable_inventory_cannot_confirm_cleanup` |
 

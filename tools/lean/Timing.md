@@ -137,3 +137,6 @@ lean -DwarningAsError=true tools/lean/TimingRetry.lean
 
 The models check finite local decisions. Runtime scheduling, durable state,
 provider I/O, metrics and deployment require separate evidence.
+
+The [grounded chat nearest-rank bound](./ChatLatency.md) checks the fixed-delay
+synthetic study and its archived observations.
