@@ -64,6 +64,17 @@ a resolved adjudication. See
 [`ActionCheck`, settlement and resolution](../../services/narrative-service/src/domain/entities/game_rules.rs#L378-L576)
 and [the completion equality check](../../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs#L476-L551).
 
+[WorldEvolutionRead.lean](WorldEvolutionRead.lean) follows [the chapter resolver at 00364e54](https://github.com/Wisdoverse/novelworld/blob/00364e54eaaf14c91c7343afb99e2a884caa5edf/services/narrative-service/src/application/handlers/mod.rs#L3031-L3080).
+An eligible stored choice or continuation takes precedence. An extended world
+with an absent projection returns canon, independently of earlier reads.
+The model assumes an owned and visible canonical chapter, scoped projections,
+and a permitted reader identity. It ends at delegation to legacy recovery.
+The Narrative handler tests exercise admission and replay with fixture ports.
+A separate rewind case reaches the continuation provider stub before the
+progress recheck. The D20 fixture checks effective targets in both investigation
+catalogs and declines ambiguous matches. It preserves the entry context and
+the rule template.
+
 The [transition parser](../../services/narrative-service/src/domain/entities/world_session.rs#L523-L619)
 clears every proposed player effect and canonical override after a failed
 check. A failed targeted action can commit an empty mutation with the
