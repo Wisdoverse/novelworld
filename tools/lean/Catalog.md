@@ -41,6 +41,7 @@ other layers.
 
 ```sh
 cargo test --locked -p novel-service --lib canon_chunk_
+cargo test --locked -p novel-service --lib canon_scan_restores_source_order_after_unordered_checkpoints
 cargo test --locked -p integration-tests --test repository_contracts canon_current_checkpoint_recovery_replaces_invalid_evidence_and_resumes
 cargo test --locked -p integration-tests --test repository_contracts canon_prompt_upgrade_keeps_existing_canon_and_ignores_old_checkpoints
 ```

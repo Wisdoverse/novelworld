@@ -6571,11 +6571,8 @@ mod reading_progress_handler_tests {
                     .expect("chunk includes its original marker");
                 self.releases[index].notified().await;
                 let mut reply: serde_json::Value =
-                    serde_json::from_str(&canon_response(SCAN_ORDER_EVENTS[index])?)?;
+                    serde_json::from_str(&canon_response(SCAN_ORDER_EVENTS[index], index == 2))?;
                 reply["events"][0]["summary"] = SCAN_ORDER_EVENTS[index].into();
-                if index != 2 {
-                    reply["ending"] = serde_json::Value::Null;
-                }
                 Ok(reply.to_string())
             }
         }
