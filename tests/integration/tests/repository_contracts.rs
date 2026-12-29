@@ -5617,24 +5617,12 @@ async fn production_repositories_match_fresh_schema() {
     legacy_state.state["relationships"] = serde_json::json!({});
     legacy_state.state["choices"] = serde_json::json!([{ "chapter": 6 }]);
     world_state_repo.update(&legacy_state).await.unwrap();
-    let future_choice_before: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let future_choice_before = raw_world_state(&pool, user_id, novel_id).await;
     assert!(world_state_repo
         .create_player_entity(&player)
         .await
         .is_err());
-    let future_choice_after: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let future_choice_after = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(future_choice_after, future_choice_before);
     assert!(future_choice_after.get("player_entity").is_none());
 
@@ -5786,13 +5774,7 @@ async fn production_repositories_match_fresh_schema() {
     .await
     .unwrap();
     assert_eq!(persisted_choices.as_array().unwrap().len(), 1);
-    let persisted_state: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let persisted_state = raw_world_state(&pool, user_id, novel_id).await;
     assert!(persisted_state.get("relationships").is_none());
     assert_eq!(
         persisted_state["player_entity"]["relationships"][character_id.to_string()]["score"],
@@ -5842,13 +5824,7 @@ async fn production_repositories_match_fresh_schema() {
             rewritten_chapter_content: format!("Rewritten chapter {chapter_number}"),
         });
     }
-    let before_player_chapter_conflict: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let before_player_chapter_conflict = raw_world_state(&pool, user_id, novel_id).await;
     sqlx::query(
         "INSERT INTO player_chapters (user_id, novel_id, chapter_number, content, origin) \
          VALUES ($1, $2, 2, '另一条已提交分支。', 'choice')",
@@ -5880,13 +5856,7 @@ async fn production_repositories_match_fresh_schema() {
         .unwrap(),
         0
     );
-    let after_player_chapter_conflict: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let after_player_chapter_conflict = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(
         after_player_chapter_conflict,
         before_player_chapter_conflict
@@ -5956,13 +5926,7 @@ async fn production_repositories_match_fresh_schema() {
         .unwrap()
         .fingerprint();
     choice_repo.commit_choice(&more_drafts[1]).await.unwrap();
-    let valid_state: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let valid_state = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(valid_state["choices"].as_array().unwrap().len(), 3);
 
     let too_late = NarrativeNode::new(
@@ -6000,13 +5964,7 @@ async fn production_repositories_match_fresh_schema() {
         .await
         .unwrap()
         .is_none());
-    let after_rejected_choice: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let after_rejected_choice = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(after_rejected_choice, valid_state);
 
     sqlx::query(
@@ -6017,13 +5975,7 @@ async fn production_repositories_match_fresh_schema() {
     .execute(&pool)
     .await
     .unwrap();
-    let malformed_player_state: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let malformed_player_state = raw_world_state(&pool, user_id, novel_id).await;
     more_drafts[2].expected_world_state_fingerprint = WorldState {
         user_id,
         novel_id,
@@ -6066,13 +6018,7 @@ async fn production_repositories_match_fresh_schema() {
     .execute(&pool)
     .await
     .unwrap();
-    let malformed_choices_state: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let malformed_choices_state = raw_world_state(&pool, user_id, novel_id).await;
     more_drafts[2].expected_world_state_fingerprint = WorldState {
         user_id,
         novel_id,
@@ -6862,13 +6808,7 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
     .execute(&pool)
     .await
     .unwrap();
-    let corrupted_before: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let corrupted_before = raw_world_state(&pool, user_id, novel_id).await;
 
     let player = PlayerEntity::new(
         user_id,
@@ -6929,13 +6869,7 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
             if message.contains("durable branch choices")
     ));
 
-    let corrupted_after: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let corrupted_after = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(corrupted_after, corrupted_before);
     assert!(corrupted_after["choices"].as_array().unwrap().is_empty());
     assert!(corrupted_after.get("player_entity").is_none());
@@ -6990,14 +6924,7 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
         .execute(&pool)
         .await
         .unwrap();
-        let state_before: serde_json::Value = sqlx::query_scalar(
-            "SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2",
-        )
-        .bind(user_id)
-        .bind(novel_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let state_before = raw_world_state(&pool, user_id, novel_id).await;
 
         assert!(matches!(
             world_repo
@@ -7024,14 +6951,7 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
             Some(WorldStateError::TimelineConflict(_))
         ));
 
-        let state_after: serde_json::Value = sqlx::query_scalar(
-            "SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2",
-        )
-        .bind(user_id)
-        .bind(novel_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let state_after = raw_world_state(&pool, user_id, novel_id).await;
         assert_eq!(state_after, state_before);
         assert!(state_after.get("player_entity").is_none());
         assert!(state_after.get("open_world").is_none());
@@ -7058,13 +6978,7 @@ async fn world_turn_complete_rechecks_durable_choice_projection() {
     let turn_repo = PgWorldTurnRepository::new(pool.clone());
     let claim = world_turn_claim(user_id, novel_id);
     let attempt = world_turn_acquire(&turn_repo, &claim).await;
-    let state_before: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let state_before = raw_world_state(&pool, user_id, novel_id).await;
 
     let node = NarrativeNode::new(
         novel_id,
@@ -7107,13 +7021,7 @@ async fn world_turn_complete_rechecks_durable_choice_projection() {
         Some(WorldStateError::TimelineConflict(message))
             if message.contains("durable branch choices")
     ));
-    let state_after: serde_json::Value =
-        sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
-            .bind(user_id)
-            .bind(novel_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let state_after = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(state_after, state_before);
     let turn_status: (String, i64) =
         sqlx::query_as("SELECT status, attempt FROM world_turns WHERE id = $1")
@@ -7619,6 +7527,16 @@ async fn hold_world_state_row_lock(user_id: Uuid, novel_id: Uuid) -> PgConnectio
         .await
         .unwrap();
     holder
+}
+
+// Read stored JSON without domain decoding or creating a missing row.
+async fn raw_world_state(pool: &PgPool, user_id: Uuid, novel_id: Uuid) -> serde_json::Value {
+    sqlx::query_scalar("SELECT state FROM world_states WHERE user_id = $1 AND novel_id = $2")
+        .bind(user_id)
+        .bind(novel_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 async fn world_state_row(pool: &PgPool, user_id: Uuid, novel_id: Uuid) -> WorldState {
