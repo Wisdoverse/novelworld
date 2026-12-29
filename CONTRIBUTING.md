@@ -119,6 +119,9 @@ Before deletion, migrate inbound links.
 
 Start with the
 [historical repair evidence index](https://github.com/Wisdoverse/novelworld/issues/847).
+See [issue #992](https://github.com/Wisdoverse/novelworld/issues/992) to
+check the 100 questions in #762 against the original commits, their first
+parents and the bounded tests or replays.
 Record new evidence in the owning issue. Preserve the original commit and its
 parent. Name the predicate and its witness. Record the evidence class, bounds,
 and a counterexample or negative control. Keep mixed items open until each
