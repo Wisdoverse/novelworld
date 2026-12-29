@@ -1529,11 +1529,11 @@ fn resolve_name(name: &str, known: &HashMap<String, String>) -> Option<String> {
     if let Some(id) = known.get(&key) {
         return Some(id.clone());
     }
-    let matches = known
+    let mut matches = known
         .iter()
-        .filter(|(known_name, _)| known_name.contains(&key) || key.contains(known_name.as_str()))
-        .collect::<Vec<_>>();
-    (matches.len() == 1).then(|| matches[0].1.clone())
+        .filter(|(known_name, _)| known_name.contains(&key) || key.contains(known_name.as_str()));
+    let (_, id) = matches.next()?;
+    matches.next().is_none().then(|| id.clone())
 }
 
 fn source_evidence(chapter_number: i32, evidence: &ExtractedEvidence) -> SourceEvidence {
@@ -2282,44 +2282,61 @@ mod tests {
             content: "夜雨过后城门打开。信使穿过广场。钟声停止人群离开。".into(),
         };
         let valid = base_extraction("夜雨过后城门打开。", true);
-        let old_json = serde_json::to_string(&valid).unwrap();
-        let ending = valid.ending.as_ref().unwrap();
-        let evidence_first = format!(
-            r#"{{"evidence":{},"summary":{},"faction_states":[{{"evidence":{},"name":{},"state":{}}}],"location_states":[{{"evidence":{},"name":{},"state":{}}}]}}"#,
-            serde_json::to_string(&ending.evidence).unwrap(),
-            serde_json::to_string(&ending.summary).unwrap(),
-            serde_json::to_string(&ending.faction_states[0].evidence).unwrap(),
-            serde_json::to_string(&ending.faction_states[0].name).unwrap(),
-            serde_json::to_string(&ending.faction_states[0].state).unwrap(),
-            serde_json::to_string(&ending.location_states[0].evidence).unwrap(),
-            serde_json::to_string(&ending.location_states[0].name).unwrap(),
-            serde_json::to_string(&ending.location_states[0].state).unwrap(),
-        );
-        let prefix = old_json.split_once(",\"ending\":").unwrap().0;
-        let new_json = format!("{prefix},\"ending\":{evidence_first}}}");
-        assert_ne!(old_json, new_json);
-        for raw in [&old_json, &new_json] {
-            let parsed = parse_chunk(raw, &chunk).unwrap();
-            assert_eq!(
-                serde_json::to_value(parsed).unwrap(),
-                serde_json::to_value(&valid).unwrap()
-            );
-        }
+        let quotes = [
+            "夜雨过后城门打开。",
+            "钟声停止人群离开。",
+            // Neither separated anchor reaches the 12-scalar repair floor.
+            "夜雨过后城门打开。钟声停止人群离开。",
+        ];
+        for case in 0..27 {
+            let mut candidate = valid.clone();
+            let ending = candidate.ending.as_mut().unwrap();
+            let mut choices = case;
+            let mut unsupported = false;
+            for evidence in [
+                &mut ending.evidence,
+                &mut ending.faction_states[0].evidence,
+                &mut ending.location_states[0].evidence,
+            ] {
+                let choice = choices % quotes.len();
+                evidence.excerpt = quotes[choice].into();
+                unsupported |= choice == 2;
+                choices /= quotes.len();
+            }
 
-        for path in [
-            "/ending/evidence/excerpt",
-            "/ending/faction_states/0/evidence/excerpt",
-            "/ending/location_states/0/evidence/excerpt",
-        ] {
-            let mut invalid = serde_json::to_value(&valid).unwrap();
-            // Each joined source span is eight normalized characters, below the 12-char anchor.
-            *invalid.pointer_mut(path).unwrap() = "夜雨过后城门打开。钟声停止人群离开。".into();
-            let error = parse_chunk(&serde_json::to_string(&invalid).unwrap(), &chunk).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "invalid canonical extraction: evidence excerpt must be a source-verbatim substring",
-                "{path}"
+            let old_json = serde_json::to_string(&candidate).unwrap();
+            let ending = candidate.ending.as_ref().unwrap();
+            let evidence_first = format!(
+                r#"{{"evidence":{},"summary":{},"faction_states":[{{"evidence":{},"name":{},"state":{}}}],"location_states":[{{"evidence":{},"name":{},"state":{}}}]}}"#,
+                serde_json::to_string(&ending.evidence).unwrap(),
+                serde_json::to_string(&ending.summary).unwrap(),
+                serde_json::to_string(&ending.faction_states[0].evidence).unwrap(),
+                serde_json::to_string(&ending.faction_states[0].name).unwrap(),
+                serde_json::to_string(&ending.faction_states[0].state).unwrap(),
+                serde_json::to_string(&ending.location_states[0].evidence).unwrap(),
+                serde_json::to_string(&ending.location_states[0].name).unwrap(),
+                serde_json::to_string(&ending.location_states[0].state).unwrap(),
             );
+            let prefix = old_json.split_once(",\"ending\":").unwrap().0;
+            let new_json = format!("{prefix},\"ending\":{evidence_first}}}");
+            assert_ne!(old_json, new_json);
+            for raw in [&old_json, &new_json] {
+                let result = parse_chunk(raw, &chunk);
+                if !unsupported {
+                    assert_eq!(
+                        serde_json::to_value(result.unwrap()).unwrap(),
+                        serde_json::to_value(&candidate).unwrap()
+                    );
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.reason_code(), "evidence_mismatch", "case {case}");
+                    assert_eq!(
+                        error.to_string(),
+                        "invalid canonical extraction: evidence excerpt must be a source-verbatim substring",
+                        "case {case}"
+                    );
+                }
+            }
         }
     }
 
@@ -2437,19 +2454,53 @@ mod tests {
         for example in examples {
             assert!(guidance.contains(example));
             assert!(!supplied.contains(example));
+        }
+        assert!(guidance.contains("shortest single contiguous non-empty verbatim span of SOURCE"));
 
-            let mut chunk = prompt_chunk.clone();
-            let mut extraction = base_extraction(source, false);
-            extraction.world_rules[0].evidence = extracted_evidence(example);
-            let raw = serde_json::to_string(&extraction).unwrap();
-            assert_eq!(
-                parse_chunk(&raw, &chunk).unwrap_err().reason_code(),
-                "evidence_mismatch"
-            );
-
-            chunk.content.push(' ');
-            chunk.content.push_str(example);
-            parse_chunk(&raw, &chunk).unwrap();
+        for final_chunk in [false, true] {
+            for mask in 0..4 {
+                let mut chunk = prompt_chunk.clone();
+                chunk.is_final = final_chunk;
+                for (index, example) in examples.iter().enumerate() {
+                    if mask & (1 << index) != 0 {
+                        chunk.content.push(' ');
+                        chunk.content.push_str(example);
+                    }
+                }
+                let prompt = build_prompt("Novel", &chunk, &[]).unwrap();
+                assert_eq!(
+                    prompt.split_once("<SOURCE>\n").unwrap().1,
+                    format!("{}\n</SOURCE>", chunk.content)
+                );
+                let fixture = serde_json::to_value(base_extraction(source, final_chunk)).unwrap();
+                for (index, example) in examples.iter().enumerate() {
+                    for path in [
+                        "/world_rules/0/evidence/excerpt",
+                        "/arc/evidence/excerpt",
+                        "/events/0/evidence/excerpt",
+                        "/threads/0/evidence/excerpt",
+                        "/ending/location_states/0/evidence/excerpt",
+                    ] {
+                        let mut reply = fixture.clone();
+                        let Some(excerpt) = reply.pointer_mut(path) else {
+                            assert!(!final_chunk && path.starts_with("/ending/"));
+                            continue;
+                        };
+                        *excerpt = (*example).into();
+                        let result = parse_chunk(&reply.to_string(), &chunk);
+                        if mask & (1 << index) == 0 {
+                            let error = result.unwrap_err();
+                            assert_eq!(error.reason_code(), "evidence_mismatch");
+                            assert_eq!(
+                                error.to_string(),
+                                "invalid canonical extraction: evidence excerpt must be a source-verbatim substring"
+                            );
+                        } else {
+                            assert_eq!(serde_json::to_value(result.unwrap()).unwrap(), reply);
+                        }
+                    }
+                }
+            }
         }
 
         assert!(guidance.contains("Lio's claim about Lio's uncle"));
@@ -3101,6 +3152,63 @@ mod tests {
     }
 
     #[test]
+    fn optional_reference_lookup_matches_exhaustive_catalogs() {
+        let entries = [("a", "1"), ("a b", "2"), ("a b c", "2"), ("界塔", "3")];
+        let queries = [
+            (" A ", "a"),
+            ("\tA  B\t", "a b"),
+            ("b", "b"),
+            ("b c", "b c"),
+            ("A B C D", "a b c d"),
+            ("塔", "塔"),
+            ("The 界塔", "the 界塔"),
+            ("absent", "absent"),
+            (" ", ""),
+        ];
+        let mut comparisons = 0;
+        for size in 0..=entries.len() {
+            for mut layout in 0..entries.len().pow(size as u32) {
+                let ordered: Vec<_> = (0..size)
+                    .map(|_| {
+                        let entry = entries[layout % entries.len()];
+                        layout /= entries.len();
+                        entry
+                    })
+                    .collect();
+                if ordered.iter().collect::<HashSet<_>>().len() != size {
+                    continue;
+                }
+                for namespace in ["location", "faction"] {
+                    let known = ordered
+                        .iter()
+                        .map(|(key, id)| (key.to_string(), format!("{namespace}-{id}")))
+                        .collect();
+                    for (query, normalized) in queries {
+                        let exact = ordered.iter().find(|(key, _)| *key == normalized);
+                        let matches: Vec<_> = ordered
+                            .iter()
+                            .filter(|(key, _)| key.contains(normalized) || normalized.contains(key))
+                            .collect();
+                        let expected = exact
+                            .or(match matches.as_slice() {
+                                [only] => Some(*only),
+                                _ => None,
+                            })
+                            .map(|(_, id)| format!("{namespace}-{id}"));
+                        assert_eq!(
+                            resolve_name(query, &known),
+                            expected,
+                            "{query:?} in {known:?}"
+                        );
+                        comparisons += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(comparisons, 65 * 2 * queries.len());
+    }
+
+    #[test]
     fn assembles_all_categories_deterministically_and_validates_the_model() {
         let novel_id = Uuid::new_v4();
         let hero = Character::new(novel_id, "Hero".into(), CharacterRole::Protagonist);
@@ -3212,6 +3320,35 @@ mod tests {
 
     #[test]
     fn ordered_source_span_resumes_after_partial_utf8_match() {
+        for scalar in ['a', 'é', '界', '🦀'] {
+            for count in 2..=6 {
+                let fragment = format!("{}終", scalar.to_string().repeat(count));
+                let lane = format!("起{scalar}{fragment}末");
+                let source = format!("{lane}・{lane}");
+                for (excerpts, start) in [
+                    (
+                        &[fragment.as_str(), "末"][..],
+                        '起'.len_utf8() + scalar.len_utf8(),
+                    ),
+                    (&["起", fragment.as_str(), "末"][..], 0),
+                ] {
+                    let span = shortest_ordered_source_span(&source, excerpts).unwrap();
+                    assert_eq!(span, &source[start..lane.len()]);
+                    assert_eq!(span.as_ptr(), source[start..].as_ptr());
+                }
+
+                let overlapping = format!("{scalar}終");
+                assert_eq!(
+                    shortest_ordered_source_span(&lane, &[&fragment, &overlapping]),
+                    None
+                );
+                assert_eq!(
+                    shortest_ordered_source_span(&lane, &[&fragment, "不在"]),
+                    None
+                );
+            }
+        }
+
         assert_eq!(
             shortest_ordered_source_span("哈哈哈终末", &["哈哈终", "末"]),
             Some("哈哈终末")

@@ -113,11 +113,29 @@ WITH shelf_novels AS (
                'model_version', m.model_version, 'schema_version', m.schema_version,
                'prompt_version', m.prompt_version, 'content', m.content,
                'created_at', m.created_at,
-               'source', CASE WHEN jsonb_path_exists(
-                   m.content, '$.** ? (exists(@.confidence) && @.confidence < 1.0)'
-               ) OR NOT jsonb_path_exists(
-                   m.content, '$.** ? (exists(@.confidence))'
-               ) THEN 'uncertain' ELSE 'canon' END
+               'source', CASE WHEN m.schema_version = 1
+                   AND NOT jsonb_path_exists(
+                       m.content, '$.** ? (exists(@.confidence) && @.confidence < 1.0)'
+                   )
+                   AND (
+                       SELECT bool_and(COALESCE(
+                           jsonb_typeof(fact #> '{evidence,confidence}') = 'number'
+                           AND fact #> '{evidence,confidence}' >= '1'::jsonb,
+                           FALSE
+                       ))
+                       FROM jsonb_each(m.content) AS part(key, value)
+                       CROSS JOIN LATERAL jsonb_array_elements(
+                           CASE
+                               WHEN key = 'ending' THEN jsonb_build_array(value)
+                               WHEN key IN ('arcs', 'events', 'locations', 'factions',
+                                            'world_rules', 'character_goals', 'relationships',
+                                            'deaths', 'unresolved_threads')
+                                    AND jsonb_typeof(value) = 'array' THEN value
+                               ELSE '[null]'::jsonb
+                           END
+                       ) AS item(fact)
+                   )
+               THEN 'canon' ELSE 'uncertain' END
            )
     FROM canon_story_models m
     JOIN shelf_novels n ON n.id = m.novel_id

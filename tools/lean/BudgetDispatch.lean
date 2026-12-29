@@ -245,6 +245,36 @@ theorem fallback_requires_settlement (cfg : Config) (s next : State) (reply : Re
     subst next
     simp [json] at plain
 
+theorem redirect_has_no_continuation (cfg : Config) (s : State)
+    (status : Nat) (header : Option Nat) (wake : Nat)
+    (redirect : 300 ≤ status ∧ status < 400) :
+    (afterDispatch cfg s (.retryableOrHttp status header wake)).next = none := by
+  have terminal : ¬ mayRetry status s.retries := by
+    unfold mayRetry
+    omega
+  simp [afterDispatch, terminal]
+
+theorem retry_continuation_within_limit (cfg : Config) (s : State)
+    (status : Nat) (header : Option Nat) (wake : Nat) (next : State)
+    (continued : (afterDispatch cfg s (.retryableOrHttp status header wake)).next = some next) :
+    next.retries ≤ 3 := by
+  by_cases admitted : mayRetry status s.retries
+  · simp [afterDispatch, admitted] at continued
+    subst next
+    exact admitted.1
+  · simp [afterDispatch, admitted] at continued
+
+theorem admitted_retry_delay_capped (status attempt : Nat) (header : Option Nat)
+    (admitted : mayRetry status attempt) : retryDelay attempt header ≤ 120 := by
+  cases header with
+  | some seconds => exact Nat.min_le_right seconds 120
+  | none =>
+    have below := admitted.1
+    have choices : attempt = 0 ∨ attempt = 1 ∨ attempt = 2 := by omega
+    rcases choices with h | h | h <;> subst attempt <;> decide
+
+example : mayRetry 600 0 := by decide
+
 theorem retry_delay_blocks_new_grant (cfg : Config) (s : State) (obs : Observation)
     (status : Nat) (header : Option Nat) (wake : Nat) (next : State)
     (continued : (afterDispatch cfg s (.retryableOrHttp status header wake)).next = some next)
