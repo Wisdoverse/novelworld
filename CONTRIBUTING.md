@@ -117,21 +117,18 @@ Add one concise immutable comment for that event or decision.
 Before deleting an obsolete comment, preserve unique audit and no-rerun evidence.
 Before deletion, migrate inbound links.
 
-See [issue #1010](https://github.com/Wisdoverse/novelworld/issues/1010) to
-reproduce the 184 fix-prefixed commit subjects at the #847 history cutoff.
+Start with the [historical repair index](https://github.com/Wisdoverse/novelworld/issues/847).
+[#992](https://github.com/Wisdoverse/novelworld/issues/992) checks the 100 questions in #762.
+[#1000](https://github.com/Wisdoverse/novelworld/issues/1000) covers 50 more records from #767.
+[#1010](https://github.com/Wisdoverse/novelworld/issues/1010) reconstructs the 184 lowercase
+fix subjects at the #847 cutoff. [#1018](https://github.com/Wisdoverse/novelworld/issues/1018)
+checks the 29 records labeled corrective in #803. The #1010 list overlaps
+#992 and #1000. The #1018 pairs fall outside all three lists.
 
-Start with the
-[historical repair evidence index](https://github.com/Wisdoverse/novelworld/issues/847).
-See [issue #992](https://github.com/Wisdoverse/novelworld/issues/992) to
-check the 100 questions in #762 against the original commits, their first
-parents and the bounded tests or replays.
 Record new evidence in the owning issue. Preserve the original commit and its
 parent. Name the predicate and its witness. Record the evidence class, bounds,
 and a counterexample or negative control. Keep mixed items open until each
 predicate has evidence.
-See [issue #1000](https://github.com/Wisdoverse/novelworld/issues/1000) for
-50 additional historical records from #767, spanning features, policy, and
-repairs. The records do not claim universal coverage.
 
 During the current private rapid-iteration phase,
 [human acceptance is not required](./docs/QUALIFICATION_POLICY.md#rapid-iteration-acceptance).
@@ -265,6 +262,10 @@ cargo test --workspace --exclude integration-tests
 cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -D warnings
 ```
 
+The architecture self-test checks SQL from both branches of a conditional,
+SQL inside a macro, and an environment key inside `format!`. The configuration
+fixture expects `LAYER008` for a standalone function in `main.rs`.
+
 Run `cargo test --locked -p novel-service --test canon_grounding_auth` to
 check authorization status and cache headers on Novel routes. Compare
 Content-Type and exact response bytes when changing an HTTP error.
@@ -291,6 +292,10 @@ Run `cargo test --locked -p novel-service --lib novel_lease_` to check lease ren
 The tests use Tokio's paused clock and scripted repositories for imports and
 D20 rule generation. They check cadence, claim arguments, lease loss, and stopping.
 
+Run the Canon extractor unit tests with `cargo test --locked -p novel-service --lib canon_story_extractor`.
+The source fixture helper takes the chapter number, chunk index, final flag,
+and source text explicitly.
+
 Run the Canon chunk retry tests with `cargo test --locked -p novel-service canon_chunk`.
 The tests use scripted responses to check correction feedback, the dispatch limit,
 and source evidence in the saved checkpoint and Canon model. They run offline.
@@ -311,6 +316,9 @@ checkpoints. A repaired chunk survives a grouping failure and is reused on
 retry. Successful completion persists source evidence and removes the
 checkpoints. These finite histories use synthetic source and model responses.
 
+Keep chapter, events, choice text, IDs, and timestamps explicit when seeding
+Narrative choice records for these tests.
+
 Run the branch retry property with
 `cargo test --locked -p narrative-service --lib branch_generation_retry_boundaries`.
 It checks bounded response histories and reader authority before each retry.
@@ -326,6 +334,10 @@ and provider behavior require separate evidence.
 Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
 to check the SSE decoder and provider parsers at every byte split. This
 synthetic test checks cumulative token accounting and failure handling offline.
+
+Run `cargo test --locked -p llm-client embedding_honors_retry_after_and_records_exact_attempts`
+and `cargo test --locked -p llm-client provider_metrics_count_logical_requests_attempts_usage_and_stream_terminals`
+to check metric counts for selected labels using loopback fixtures.
 
 Run `cargo test --locked -p narrative-service open_world_view_recovers_a_context_valid_active_turn_only`
 to check recovery visibility before and after source admission. The fixture varies the claimed
@@ -472,6 +484,11 @@ string, array, object).
 SQL NULL and absent choice keys are separate cases from JSON null. This finite
 domain establishes the tested stored shapes. Arbitrary JSON semantics and
 concurrent migration safety need separate evidence.
+
+Run `cargo test --locked -p novel-service --lib lore_search_keeps_the_first_32_distinct_candidates`
+to compare lore terms with the ordered candidate stream. The generated inputs
+include a 1,000-character query. The [lore term model](tools/lean/LoreWriter.md#query-term-limit)
+covers the 32-term bound and the old overflow.
 
 The lore backfill test exercises all eight survivor sets of three stored
 windows on that disposable PostgreSQL instance. It checks row identity,
@@ -759,6 +776,10 @@ TEST_DATABASE_URL=postgres://test:test@localhost:25432/novelworld_test \
   cargo test --locked -p novel-service --test import_metrics -- --ignored
 docker compose -f docker-compose.test.yml down -v
 ```
+
+Run both ignored `world_source_http` tests against freshly migrated PostgreSQL
+when changing next-source progress. The scenario covers saved reads through a
+separate read-only router and joins concurrent advances before checking progress.
 
 Use [the shared PostgreSQL test setup](tests/integration/tests/common/mod.rs)
 for direct connections to the integration test database. Set the connection cap

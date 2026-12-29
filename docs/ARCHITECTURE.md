@@ -181,6 +181,10 @@ Implementation entrypoints are [Novel template validation](../services/novel-ser
 and [world-turn persistence](../services/narrative-service/src/infrastructure/persistence/pg_world_turn_repo.rs).
 The ADRs own the rule, adjudication, and template-version decisions.
 
+Narrative's PostgreSQL world-state, choice, and world-turn adapters share one
+private world-state row decoder. Each operation defines its SQL, locking,
+and handling of missing rows.
+
 ADR 0011 adds Novel-owned `user_world_series` definitions and
 `user_novel_world_series` shelf links. Novel records the source book and
 association at creation; a shared background may remain pending until a
@@ -313,6 +317,10 @@ the transaction, validate bounded output, and emit success only after the
 authoritative transaction commits. Completed keys replay without another model
 call. Source canon remains immutable; player actions commit to a user-owned
 timeline overlay.
+
+Agent prepares newly acquired chat turns under one lease before either
+provider path starts. The acquired turn constructs both persisted messages
+after the final world revision and reading-context checks.
 
 ## Failure semantics
 
