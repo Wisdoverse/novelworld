@@ -117,12 +117,21 @@ Add one concise immutable comment for that event or decision.
 Before deleting an obsolete comment, preserve unique audit and no-rerun evidence.
 Before deletion, migrate inbound links.
 
+See [issue #1010](https://github.com/Wisdoverse/novelworld/issues/1010) to
+reproduce the 184 fix-prefixed commit subjects at the #847 history cutoff.
+
 Start with the
 [historical repair evidence index](https://github.com/Wisdoverse/novelworld/issues/847).
+See [issue #992](https://github.com/Wisdoverse/novelworld/issues/992) to
+check the 100 questions in #762 against the original commits, their first
+parents and the bounded tests or replays.
 Record new evidence in the owning issue. Preserve the original commit and its
 parent. Name the predicate and its witness. Record the evidence class, bounds,
 and a counterexample or negative control. Keep mixed items open until each
 predicate has evidence.
+See [issue #1000](https://github.com/Wisdoverse/novelworld/issues/1000) for
+50 additional historical records from #767, spanning features, policy, and
+repairs. The records do not claim universal coverage.
 
 During the current private rapid-iteration phase,
 [human acceptance is not required](./docs/QUALIFICATION_POLICY.md#rapid-iteration-acceptance).
@@ -256,12 +265,24 @@ cargo test --workspace --exclude integration-tests
 cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -D warnings
 ```
 
+The architecture self-test checks SQL from both branches of a conditional,
+SQL inside a macro, and an environment key inside `format!`. The configuration
+fixture expects `LAYER008` for a standalone function in `main.rs`.
+
+Run `cargo test --locked -p novel-service --test canon_grounding_auth` to
+check authorization status and cache headers on Novel routes. Compare
+Content-Type and exact response bytes when changing an HTTP error.
+
 Run `cargo test --locked -p llm-client retry_delay_cannot_outlive_the_total_deadline`
 to check chat and embedding backoff over loopback HTTP. The paused Tokio clock
 advances after each route accepts a retry. A separate zero-delay retry confirms
 that loopback I/O can progress while the clock is paused. These tests check the
 250 ms test deadline and dispatch count. Production latency requires separate
 evidence.
+
+Run `cargo test --locked -p narrative-service --lib principal_contract_tests`
+for the Narrative HTTP contract tests. Compare status, cache headers, and
+response bytes when changing an identity response.
 
 Run `cargo test --locked -p novel-service --lib legacy_relationship_progress_matrix`
 to check the legacy relationship handler. The 105 cases cover two readers, every
@@ -309,6 +330,10 @@ and provider behavior require separate evidence.
 Run `cargo test --locked -p llm-client cumulative_stream_usage_is_invariant`
 to check the SSE decoder and provider parsers at every byte split. This
 synthetic test checks cumulative token accounting and failure handling offline.
+
+Run `cargo test --locked -p llm-client embedding_honors_retry_after_and_records_exact_attempts`
+and `cargo test --locked -p llm-client provider_metrics_count_logical_requests_attempts_usage_and_stream_terminals`
+to check metric counts for selected labels using loopback fixtures.
 
 Run `cargo test --locked -p narrative-service open_world_view_recovers_a_context_valid_active_turn_only`
 to check recovery visibility before and after source admission. The fixture varies the claimed
@@ -435,6 +460,9 @@ Use `delete_fixture_user` for terminal teardown
 of one fixture user. Keep deletions that exercise product behavior and any
 deletion followed by another operation explicit.
 
+Use `raw_world_state` to inspect persisted JSON, including malformed fixtures.
+`world_state_row` uses `get_or_create` and returns a domain object.
+
 Run retained-source replay checks with a loopback S3 fixture and the disposable
 PostgreSQL database below.
 
@@ -444,12 +472,19 @@ cargo test --locked -p integration-tests --test repository_contracts source_stag
 ```
 
 Run `cargo test --locked -p integration-tests --test legacy_migration -- --test-threads=1`
-against disposable PostgreSQL with `psql` installed. The stored turn, choice,
-and template cases test INSERT and UPDATE against fresh and upgraded schemas,
-with one sample per JSON kind (null, boolean, number, string, array, object).
+against disposable PostgreSQL with `psql` installed. Shared setup uses fixed
+fixture database names, explicit schemas, and the original pool limits. The
+stored turn, choice, and template cases test INSERT and UPDATE against fresh
+and upgraded schemas, with one sample per JSON kind (null, boolean, number,
+string, array, object).
 SQL NULL and absent choice keys are separate cases from JSON null. This finite
 domain establishes the tested stored shapes. Arbitrary JSON semantics and
 concurrent migration safety need separate evidence.
+
+Run `cargo test --locked -p novel-service --lib lore_search_keeps_the_first_32_distinct_candidates`
+to compare lore terms with the ordered candidate stream. The generated inputs
+include a 1,000-character query. The [lore term model](tools/lean/LoreWriter.md#query-term-limit)
+covers the 32-term bound and the old overflow.
 
 The lore backfill test exercises all eight survivor sets of three stored
 windows on that disposable PostgreSQL instance. It checks row identity,
@@ -500,6 +535,10 @@ python3 tests/e2e/diagnostic_budget_lifecycle.py \
   --owner-binary target/debug/user-service \
   --client-binary target/debug/examples/diagnostic_budget_driver
 ```
+
+Set the mode explicitly when a unit test needs a directory to be public.
+The cold-report test checks the rejection code before inventory or evidence
+writes.
 
 Images are fetched before isolation. The fixture packages the four normal
 service binaries (from the same directory as `--owner-binary`) without source
