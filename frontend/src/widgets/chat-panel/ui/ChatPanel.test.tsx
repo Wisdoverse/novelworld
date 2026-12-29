@@ -1,4 +1,5 @@
 import { beforeEach as beforeLocaleTest } from 'vitest';
+import type { ComponentProps } from 'react';
 import { setLocale } from '@/shared/lib/i18n';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -54,6 +55,21 @@ const character = {
   avatar_status: 'pending',
 } satisfies Character;
 
+function makeChatPanel(overrides: Partial<ComponentProps<typeof ChatPanel>> = {}) {
+  return (
+    <ChatPanel
+      character={character}
+      novelId="novel"
+      currentChapter={1}
+      readerIdentityScope="self"
+      canChat
+      isOpen
+      onClose={() => undefined}
+      {...overrides}
+    />
+  );
+}
+
 describe('ChatMarkdown', () => {
   it('does not load model-authored image URLs', () => {
     const { container } = render(
@@ -101,17 +117,7 @@ describe('ChatPanel history', () => {
   it('blocks sending until failed history can be retried', () => {
     mocks.history.isError = true;
 
-    render(
-      <ChatPanel
-        character={character}
-        novelId="novel"
-        currentChapter={1}
-        readerIdentityScope="self"
-        canChat
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    render(makeChatPanel());
 
     expect(screen.getByRole('alert').textContent).toContain('对话记录加载失败');
     expect(screen.getByRole('button', { name: '重试加载' })).toBeTruthy();
@@ -136,17 +142,7 @@ describe('ChatPanel history', () => {
       },
     });
 
-    render(
-      <ChatPanel
-        character={character}
-        novelId="novel"
-        currentChapter={1}
-        readerIdentityScope="self"
-        canChat
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    render(makeChatPanel());
 
     expect(screen.getByRole('alert').textContent).toContain('生成失败，请重试');
     expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
@@ -192,9 +188,7 @@ describe('ChatPanel history', () => {
       } })
       .mockResolvedValue({ isSuccess: true });
 
-    render(<ChatPanel character={character} novelId="novel" currentChapter={1}
-      readerIdentityScope="self" canChat isOpen onClose={() => undefined}
-      onRefreshReadingContext={refreshContext} />);
+    render(makeChatPanel({ onRefreshReadingContext: refreshContext }));
 
     expect(refreshContext).toHaveBeenCalledOnce();
     expect(screen.queryByText('Cached server reply')).toBeNull();
@@ -246,9 +240,7 @@ describe('ChatPanel history', () => {
         payload: { novel_id: 'novel', message: 'Question', current_chapter: 1, expected_chapter: 1 },
       } },
     });
-    const panel = () => <ChatPanel character={character} novelId="novel" currentChapter={1}
-      readerIdentityScope="self" canChat canReadHistory isOpen onClose={() => undefined}
-      onRefreshReadingContext={refreshContext} />;
+    const panel = () => makeChatPanel({ canReadHistory: true, onRefreshReadingContext: refreshContext });
 
     const { rerender } = render(panel());
     expect(screen.getByText('Active stream text')).toBeTruthy();
@@ -283,8 +275,7 @@ describe('ChatPanel history', () => {
     });
     useChatStore.getState().cancelMessage(selfSession);
     const failed = useChatStore.getState().failedTurn[selfSession];
-    render(<ChatPanel character={character} novelId="novel" currentChapter={1}
-      readerIdentityScope="self" canChat isOpen onClose={() => undefined} />);
+    render(makeChatPanel());
     expect(screen.getByRole('alert').textContent).toContain('已停止接收，可重试此消息');
     act(() => setLocale('en'));
     expect(screen.getByRole('alert').textContent).toContain('Receiving stopped. You can retry this message.');
@@ -305,17 +296,7 @@ describe('ChatPanel history', () => {
       chapter_context: 2,
       created_at: '2026-08-23T00:00:00Z',
     }];
-    render(
-      <ChatPanel
-        character={character}
-        novelId="novel"
-        currentChapter={2}
-        readerIdentityScope="self"
-        canChat={false}
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    render(makeChatPanel({ currentChapter: 2, canChat: false }));
 
     expect(mocks.historyEnabled).toBe(false);
     expect(screen.queryByText('不应显示的旧对话')).toBeNull();
@@ -331,19 +312,12 @@ describe('ChatPanel history', () => {
       created_at: '2026-08-23T00:00:00Z',
     }];
 
-    const { rerender } = render(
-      <ChatPanel
-        character={character}
-        novelId="novel"
-        currentChapter={2}
-        readerIdentityScope="self"
-        canChat={false}
-        canReadHistory
-        chatUnavailableReason="read_more"
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    const { rerender } = render(makeChatPanel({
+      currentChapter: 2,
+      canChat: false,
+      canReadHistory: true,
+      chatUnavailableReason: 'read_more',
+    }));
 
     expect(mocks.historyEnabled).toBe(true);
     expect(screen.getByText('已保存的对话')).toBeTruthy();
@@ -351,19 +325,12 @@ describe('ChatPanel history', () => {
     expect(screen.getByRole('button', { name: '发送消息' }).hasAttribute('disabled')).toBe(true);
 
     mocks.history.isError = true;
-    rerender(
-      <ChatPanel
-        character={character}
-        novelId="novel"
-        currentChapter={2}
-        readerIdentityScope="self"
-        canChat={false}
-        canReadHistory
-        chatUnavailableReason="self_mode"
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    rerender(makeChatPanel({
+      currentChapter: 2,
+      canChat: false,
+      canReadHistory: true,
+      chatUnavailableReason: 'self_mode',
+    }));
 
     expect(mocks.historyEnabled).toBe(true);
     expect(screen.getByRole('button', { name: '重试加载' }).hasAttribute('disabled')).toBe(false);
@@ -371,17 +338,9 @@ describe('ChatPanel history', () => {
   });
 
   it('uses generic role and avatar fallbacks for a progress-redacted character', () => {
-    const { container } = render(
-      <ChatPanel
-        character={{ id: 'partial', novel_id: 'novel', name: 'Partial' }}
-        novelId="novel"
-        currentChapter={1}
-        readerIdentityScope="self"
-        canChat
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    const { container } = render(makeChatPanel({
+      character: { id: 'partial', novel_id: 'novel', name: 'Partial' },
+    }));
 
     expect(screen.getByText('角色')).toBeTruthy();
     expect(screen.queryByText('主角')).toBeNull();
@@ -400,17 +359,7 @@ describe('ChatPanel history', () => {
     mocks.history.data = [oldMessage];
     useChatStore.setState({ messages: { [selfSession]: [oldMessage] } });
 
-    const { container } = render(
-      <ChatPanel
-        character={character}
-        novelId="new-novel"
-        currentChapter={1}
-        readerIdentityScope="self"
-        canChat
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    const { container } = render(makeChatPanel({ novelId: 'new-novel' }));
 
     expect(mocks.historyEnabled).toBe(false);
     expect(screen.queryByText('上一部小说的私密对话')).toBeNull();
@@ -436,17 +385,7 @@ describe('ChatPanel history', () => {
       },
     });
 
-    render(
-      <ChatPanel
-        character={character}
-        novelId="novel"
-        currentChapter={1}
-        readerIdentityScope="self"
-        canChat
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    render(makeChatPanel());
 
     expect(screen.queryByText('第二章的未来内容')).toBeNull();
     expect(screen.getByRole('textbox').hasAttribute('disabled')).toBe(true);
@@ -468,8 +407,7 @@ describe('ChatPanel history', () => {
         payload: { novel_id: 'novel', message: '未提交的问题', current_chapter: 1, expected_chapter: 1 },
       } },
     });
-    render(<ChatPanel character={character} novelId="novel" currentChapter={1}
-      readerIdentityScope="self" canChat isOpen onClose={() => undefined} />);
+    render(makeChatPanel());
     expect(screen.getByText('未提交的问题')).toBeTruthy();
     expect(screen.getByText('未提交的流式回复')).toBeTruthy();
     expect(screen.getByRole('log', { name: '已保存的对话' }).textContent).toBe('');
@@ -495,17 +433,10 @@ describe('ChatPanel history', () => {
       },
     });
 
-    render(
-      <ChatPanel
-        character={{ ...character, novel_id: 'new-novel' }}
-        novelId="new-novel"
-        currentChapter={1}
-        readerIdentityScope="self"
-        canChat
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    render(makeChatPanel({
+      character: { ...character, novel_id: 'new-novel' },
+      novelId: 'new-novel',
+    }));
 
     expect(screen.queryByText('另一部小说的内容')).toBeNull();
     await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
@@ -531,63 +462,29 @@ describe('ChatPanel history', () => {
       },
     });
 
-    const { rerender } = render(
-      <ChatPanel
-        character={character}
-        novelId="novel"
-        currentChapter={1}
-        readerIdentityScope="self"
-        canChat
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    const { rerender } = render(makeChatPanel());
 
     expect(screen.getByText('self-only marker')).toBeTruthy();
 
-    rerender(
-      <ChatPanel
-        character={character}
-        novelId="novel"
-        currentChapter={1}
-        readerIdentity="角色甲"
-        readerIdentityScope="character:a"
-        canChat
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    rerender(makeChatPanel({
+      readerIdentity: '角色甲',
+      readerIdentityScope: 'character:a',
+    }));
 
     expect(mocks.historyScope).toBe('character:a');
     expect(screen.queryByText('self-only marker')).toBeNull();
     expect(screen.getByText('character-a marker')).toBeTruthy();
 
-    rerender(
-      <ChatPanel
-        character={character}
-        novelId="novel"
-        currentChapter={1}
-        readerIdentity="角色甲（新显示名）"
-        readerIdentityScope="character:a"
-        canChat
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    rerender(makeChatPanel({
+      readerIdentity: '角色甲（新显示名）',
+      readerIdentityScope: 'character:a',
+    }));
     expect(screen.getByText('character-a marker')).toBeTruthy();
 
-    rerender(
-      <ChatPanel
-        character={character}
-        novelId="novel"
-        currentChapter={1}
-        readerIdentity="角色乙"
-        readerIdentityScope="character:b"
-        canChat
-        isOpen
-        onClose={() => undefined}
-      />,
-    );
+    rerender(makeChatPanel({
+      readerIdentity: '角色乙',
+      readerIdentityScope: 'character:b',
+    }));
     expect(mocks.historyScope).toBe('character:b');
     expect(screen.queryByText('character-a marker')).toBeNull();
   });

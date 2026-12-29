@@ -8,6 +8,7 @@
 
 mod common;
 
+use common::fixture_write;
 use common::{connect_test_pool, db_url};
 use futures::StreamExt;
 use narrative_service::{
@@ -59,37 +60,33 @@ async fn scratch_database(name: &str) -> PgPool {
 }
 
 async fn seed_account(pool: &PgPool, user_id: Uuid, novels: &[(Uuid, Option<String>)]) {
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'hash')")
-        .bind(user_id)
-        .bind(format!("erasure-{user_id}@test.invalid"))
-        .execute(pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        pool,
+        "INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'hash')",
+        user_id,
+        format!("erasure-{user_id}@test.invalid")
+    );
     for (novel_id, source_key) in novels {
-        sqlx::query(
+        fixture_write!(
+            pool,
             "INSERT INTO novels (id, user_id, title, original_file_key, status) \
              VALUES ($1, $2, 'Erasure subject', $3, 'ready')",
-        )
-        .bind(novel_id)
-        .bind(user_id)
-        .bind(source_key)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO user_novels (user_id, novel_id) VALUES ($1, $2)")
-            .bind(user_id)
-            .bind(novel_id)
-            .execute(pool)
-            .await
-            .unwrap();
-        sqlx::query(
+            novel_id,
+            user_id,
+            source_key
+        );
+        fixture_write!(
+            pool,
+            "INSERT INTO user_novels (user_id, novel_id) VALUES ($1, $2)",
+            user_id,
+            novel_id
+        );
+        fixture_write!(
+            pool,
             "INSERT INTO chapters (novel_id, chapter_number, content) \
              VALUES ($1, 1, 'First durable chapter'), ($1, 2, 'Second durable chapter')",
-        )
-        .bind(novel_id)
-        .execute(pool)
-        .await
-        .unwrap();
+            novel_id
+        );
     }
 }
 
@@ -133,18 +130,10 @@ async fn every_deletion_path_writes_a_minimal_erasure_record() {
     .await;
     seed_account(&pool, survivor, &[(survivor_novel, None)]).await;
 
-    sqlx::query("DELETE FROM novels WHERE id = $1")
-        .bind(direct_novel)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM novels WHERE id = $1", direct_novel);
     // Removing the uploader only removes that user's shelf. Shared canonical
     // content remains available until the novel itself is deleted.
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(owner)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", owner);
     assert!(
         sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM novels WHERE id = $1)",)
             .bind(cascaded_novel)
@@ -152,11 +141,7 @@ async fn every_deletion_path_writes_a_minimal_erasure_record() {
             .await
             .unwrap()
     );
-    sqlx::query("DELETE FROM novels WHERE id = $1")
-        .bind(cascaded_novel)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM novels WHERE id = $1", cascaded_novel);
 
     let mut expected = vec![
         // The retained-source novel and the ordinary novel were deleted
@@ -203,17 +188,13 @@ async fn every_deletion_path_writes_a_minimal_erasure_record() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Resurrected')")
-        .bind(direct_novel)
-        .bind(survivor)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM novels WHERE id = $1")
-        .bind(direct_novel)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Resurrected')",
+        direct_novel,
+        survivor
+    );
+    fixture_write!(&pool, "DELETE FROM novels WHERE id = $1", direct_novel);
     let (kept_user, kept_erasure): (Uuid, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
         "SELECT user_id, erased_at FROM erasure_records \
          WHERE subject_type = 'novel' AND subject_id = $1",
@@ -395,10 +376,7 @@ async fn erasure_replay_is_idempotent_and_requeues_each_source_key_once() {
         "replay queues only the eligible keys and preserves conflict state"
     );
 
-    sqlx::query("DELETE FROM source_file_deletions")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM source_file_deletions");
     for _ in 0..2 {
         sqlx::raw_sql(ERASURE_MIGRATION)
             .execute(&pool)
@@ -426,19 +404,10 @@ async fn erasure_replay_preserves_the_final_account_invariant() {
     let survivor = Uuid::new_v4();
     seed_account(&pool, owner, &[]).await;
     seed_account(&pool, survivor, &[]).await;
-    sqlx::query(
-        "INSERT INTO runtime_llm_config (provider, api_url, model, api_key_nonce, api_key_ciphertext) \
-         VALUES ('deepseek', 'https://provider.invalid', 'model', '\\x00', '\\x00')",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    fixture_write!(&pool, "INSERT INTO runtime_llm_config (provider, api_url, model, api_key_nonce, api_key_ciphertext) \
+         VALUES ('deepseek', 'https://provider.invalid', 'model', '\\x00', '\\x00')");
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(owner)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", owner);
     sqlx::raw_sql(ERASURE_MIGRATION)
         .execute(&pool)
         .await
@@ -453,17 +422,13 @@ async fn erasure_replay_preserves_the_final_account_invariant() {
     // Replay that leaves no account clears the configuration, exactly as
     // interactive final-account deletion does, returning the installation to
     // first-run setup.
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(survivor)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'hash')")
-        .bind(survivor)
-        .bind(format!("erasure-{survivor}@test.invalid"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", survivor);
+    fixture_write!(
+        &pool,
+        "INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'hash')",
+        survivor,
+        format!("erasure-{survivor}@test.invalid")
+    );
     sqlx::raw_sql(ERASURE_MIGRATION)
         .execute(&pool)
         .await
@@ -576,11 +541,7 @@ async fn erasure_records_stay_out_of_account_export() {
         &[(exported_novel, None), (erased_novel, None)],
     )
     .await;
-    sqlx::query("DELETE FROM novels WHERE id = $1")
-        .bind(erased_novel)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM novels WHERE id = $1", erased_novel);
     assert_eq!(records(&pool).await.len(), 1);
 
     let export = PgAccountExport::new(pool.clone());
@@ -603,17 +564,15 @@ async fn erasure_records_stay_out_of_account_export() {
 async fn restore_attestations_record_every_required_decision_field() {
     let pool = scratch_database("novelworld_restore_attestations").await;
     let subject = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO restore_attestations \
          (subject_id, decision, window_start, window_end, artifact_inventory, \
           operator_identity, designated_admin) \
          VALUES ($1, 'retain', '2026-08-01 00:00:00+00', '2026-08-02 00:00:00+00', \
                  'sha256:aaa,sha256:bbb', 'operator@example.invalid', TRUE)",
-    )
-    .bind(subject)
-    .execute(&pool)
-    .await
-    .unwrap();
+        subject
+    );
     let row = sqlx::query(
         "SELECT subject_id, decision, window_start, window_end, artifact_inventory, \
                 operator_identity, designated_admin, recorded_at FROM restore_attestations",
@@ -639,16 +598,14 @@ async fn restore_attestations_record_every_required_decision_field() {
     let _: chrono::DateTime<chrono::Utc> = row.get("recorded_at");
 
     // The restore records collected erasure records as pre-decided facts.
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO restore_attestations \
          (subject_id, decision, window_start, window_end, artifact_inventory, operator_identity) \
          VALUES ($1, 'replayed', '2026-08-01 00:00:00+00', '2026-08-02 00:00:00+00', \
                  'dump:aaa,erasure:bbb', 'operator@example.invalid')",
-    )
-    .bind(Uuid::new_v4())
-    .execute(&pool)
-    .await
-    .unwrap();
+        Uuid::new_v4()
+    );
 
     // A window that ends before it starts is not a residual window.
     let inverted = sqlx::query(

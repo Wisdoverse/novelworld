@@ -117,4 +117,28 @@ def cumulativeTranscript : List Frame :=
 example : decode true cumulativeTranscript = ([233], .finished) := by decide
 example : decode false cumulativeTranscript = ([84, 85, 86, 233], .finished) := by decide
 
+def markerSuffix [DecidableEq α] (previous current : List α) : Option (List α) :=
+  if current.take previous.length = previous then some (current.drop previous.length) else none
+
+theorem markerSuffix_exact [DecidableEq α] (previous current suffix : List α) :
+    markerSuffix previous current = some suffix ↔ current = previous ++ suffix := by
+  constructor
+  · intro accepted
+    unfold markerSuffix at accepted
+    split at accepted
+    · rename_i hprefix
+      calc
+        current = current.take previous.length ++ current.drop previous.length :=
+          (List.take_append_drop previous.length current).symm
+        _ = previous ++ suffix := by rw [hprefix, Option.some.inj accepted]
+    · contradiction
+  · rintro rfl
+    simp [markerSuffix]
+
+theorem markerRewriteRejected [DecidableEq α] (previous current : List α)
+    (changed : current.take previous.length ≠ previous) :
+    markerSuffix previous current = none := by simp [markerSuffix, changed]
+
+example : markerSuffix [1] [2, 1] = none := by decide
+
 end BudgetStream
