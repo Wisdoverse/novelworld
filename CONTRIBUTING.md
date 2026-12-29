@@ -755,7 +755,10 @@ selection and initial mode in jsdom.
 
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
 changes. Wait for mounted toast and chat entry states before accessibility or
-geometry checks. Check transient notices through scan completion.
+geometry checks. In one chat poll sample, require CSS visibility, positive
+width and height, opacity one, and an absent or identity transform. The poll
+establishes readiness only at the accepted observation. Check transient notices
+through scan completion.
 
 Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:
