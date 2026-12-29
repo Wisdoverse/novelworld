@@ -6,7 +6,7 @@ The original copied encoder for #999 is pinned at
 the current implementation. Run the following commands with Lean 4.37.1.
 
 ```bash
-for proof in MemoryBudget MemorySummary MemoryProvenance; do
+for proof in MemoryBudget MemorySummary MemoryProvenance VectorLiteral; do
   lean -j1 -DwarningAsError=true "tools/lean/$proof.lean" || exit
 done
 ```
@@ -111,12 +111,25 @@ prefix first. The model assumes the input order and supplied eligibility.
 It does not prove SQL execution, vector distances, or the other visibility
 clauses.
 
-The [repository query](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs#L285)
+The [repository query](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs#L291)
 ranks only eligible Long and Permanent rows. The PostgreSQL selector
 uses distinct distances and verifies exact typed results from limit zero
 through the full eligible set. A source-backed Mid row remains available
 through its direct layer read. The Permanent row is separate from the
 legacy quarantine case.
+
+## PostgreSQL vector literal
+
+[VectorLiteral.lean](VectorLiteral.lean) checks that the
+[direct writer](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs#L11)
+preserves brackets, commas, and the coordinate order of the joined form.
+For nonempty Display text per coordinate, the UTF-8 output takes at least
+`max(2, 2n + 1)` bytes for `n` coordinates. The model assumes one byte per
+ASCII punctuation mark and identical Display text in both forms. The
+[Rust oracle](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs#L346)
+checks actual Display bytes for both signs and all exponents. The
+[local measurement #1120](https://github.com/Wisdoverse/novelworld/issues/1120)
+records allocation and CPU observations for conversion alone.
 
 ## Existing executable checks
 
