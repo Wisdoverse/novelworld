@@ -368,4 +368,23 @@ example : chaptersValid [⟨1, [han]⟩, ⟨2, [wide]⟩] = true ∧
     chaptersValid [⟨1, []⟩] = false ∧
     flagFinal [[han], [wide]] = [([han], false), ([wide], true)] := by decide
 
+-- A complete scan supplies every tagged value once. A position sort of
+-- distinct positions must produce this strict order.
+theorem restore_scan_order {α : Type} (source delivery sorted : List (Nat × α))
+    (complete : delivery.Perm source) (reordered : sorted.Perm delivery)
+    (sourceOrder : source.Pairwise (fun a b => a.1 < b.1))
+    (sortedOrder : sorted.Pairwise (fun a b => a.1 < b.1)) : sorted = source := by
+  apply List.Perm.eq_of_pairwise (le := fun a b => a.1 < b.1) _ sortedOrder sourceOrder
+    (reordered.trans complete)
+  intro a b _ _ forward backward
+  omega
+
+-- The chapter-only comparator cannot restore two positions in one chapter.
+example :
+    ([(1, 1), (1, 0), (1, 2)] : List (Nat × Nat)).mergeSort
+      (fun a b => a.1 ≤ b.1) ≠ [(1, 0), (1, 1), (1, 2)] := by
+  rw [List.mergeSort_of_pairwise]
+  · decide
+  · decide
+
 end CanonScan
