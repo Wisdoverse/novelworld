@@ -1,6 +1,6 @@
 import { beforeEach as beforeLocaleTest } from 'vitest';
 import { setLocale } from '@/shared/lib/i18n';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AxiosError } from 'axios';
 import type { WorldSeries } from '@/shared/types';
@@ -95,20 +95,20 @@ const target = {
 };
 const source = { ...target, id: 'source-book', title: '来源书' };
 
-function dialogElement() {
+function dialogElement(novel = target) {
   return (
     <WorldSeriesDialog
       principalId="reader-1"
       isPrincipalCurrent={() => mocks.userId === 'reader-1'}
-      novel={target}
-      readyNovels={[target, source]}
+      novel={novel}
+      readyNovels={[novel, source]}
       onClose={vi.fn()}
     />
   );
 }
 
-function renderDialog() {
-  return render(dialogElement());
+function renderDialog(novel = target) {
+  return render(dialogElement(novel));
 }
 
 describe('WorldSeriesDialog', () => {
@@ -303,11 +303,30 @@ describe('WorldSeriesDialog', () => {
     expect(mocks.associate).not.toHaveBeenCalled();
   });
 
-  it('does not use an arbitrary uploaded title as a new series name', () => {
-    renderDialog();
-    fireEvent.click(screen.getByRole('button', { name: '创建系列' }));
-    expect((screen.getByLabelText('系列名称') as HTMLInputElement).value).toBe('');
-  });
+  it.each([target.title, '来源书', 'A Tale: Volume 2'])(
+    'requires an entered name and confirmation when the uploaded title is %s', async (title) => {
+      renderDialog({ ...target, title });
+      fireEvent.click(screen.getByRole('button', { name: '创建系列' }));
+      const name = screen.getByLabelText('系列名称') as HTMLInputElement;
+      const confirm = screen.getByRole('button', { name: '创建系列并关联来源书与当前书' });
+      fireEvent.change(screen.getByLabelText('系列来源书（未来 D20 规则来源）'),
+        { target: { value: 'source-book' } });
+      expect(name.value).toBe('');
+      expect(confirm.hasAttribute('disabled')).toBe(true);
+      fireEvent.click(confirm);
+      expect(mocks.create).not.toHaveBeenCalled();
+      expect(mocks.associate).not.toHaveBeenCalled();
+
+      fireEvent.change(name, { target: { value: '读者命名' } });
+      expect(mocks.create).not.toHaveBeenCalled();
+      expect(mocks.associate).not.toHaveBeenCalled();
+      fireEvent.click(confirm);
+      await waitFor(() => expect(mocks.create).toHaveBeenCalledExactlyOnceWith({
+        name: '读者命名', background: null, source_novel_id: 'source-book',
+      }));
+      await waitFor(() => expect(mocks.associate).toHaveBeenCalledExactlyOnceWith(series.id));
+    },
+  );
 
   it('creates a background-only series without silently generating D20 rules', async () => {
     mocks.create.mockResolvedValueOnce({ ...series, source_template: null });
@@ -379,6 +398,32 @@ describe('WorldSeriesDialog', () => {
     finish({ series_id: series.id, member_novel_ids: ['source-book', 'target-book'], background: '迟到的建议' });
     await waitFor(() => expect(mocks.previewSeriesBackground).toHaveBeenCalledOnce());
     expect((screen.getByLabelText('共享世界背景（最多 2000 字）') as HTMLTextAreaElement).value).toBe('用户自己写的背景');
+    expect(mocks.confirmBackground).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { changeSource: false, edit: false, expected: '迟到的来源书建议' },
+    { changeSource: true, edit: false, expected: '' },
+    { changeSource: false, edit: true, expected: '手动编辑' },
+    { changeSource: true, edit: true, expected: '手动编辑' },
+  ])('settles a held source draft with source change $changeSource and edit $edit', async ({
+    changeSource, edit, expected,
+  }) => {
+    const draft = { source_novel_id: source.id, canon_model_version: 2, background: '迟到的来源书建议' };
+    let finish!: (result: typeof draft) => void;
+    mocks.previewBackground.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    renderDialog();
+    fireEvent.click(screen.getByRole('button', { name: '创建系列' }));
+    const selector = screen.getByLabelText('系列来源书（未来 D20 规则来源）');
+    const background = screen.getByLabelText('共享世界背景（最多 2000 字）') as HTMLTextAreaElement;
+    fireEvent.change(selector, { target: { value: source.id } });
+    fireEvent.click(screen.getByRole('button', { name: '填入来源书背景初稿（可能含后文）' }));
+    expect(mocks.previewBackground).toHaveBeenCalledExactlyOnceWith(source.id);
+    if (edit) fireEvent.change(background, { target: { value: '手动编辑' } });
+    if (changeSource) fireEvent.change(selector, { target: { value: target.id } });
+    await act(async () => { finish(draft); });
+    expect(background.value).toBe(expected);
+    expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.confirmBackground).not.toHaveBeenCalled();
   });
 

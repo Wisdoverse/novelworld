@@ -219,10 +219,45 @@ const LEGACY_CHAT_REPLAY: &[&str] = &[
     WORLD_TURN_COMPLETION_MIGRATION,
 ];
 
+async fn reset_database(
+    admin: &sqlx::PgPool,
+    name: &'static str,
+    schema: &'static str,
+    max_connections: u32,
+) -> sqlx::PgPool {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+    )))
+    .execute(admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(admin)
+        .await
+        .unwrap();
+    let options = PgConnectOptions::from_str(&db_url())
+        .unwrap()
+        .database(name);
+    let pool = PgPoolOptions::new()
+        .max_connections(max_connections)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::raw_sql(schema).execute(&pool).await.unwrap();
+    pool
+}
+
 async fn apply_migrations(pool: &sqlx::PgPool, migrations: &[&'static str]) {
     for &migration in migrations {
         sqlx::raw_sql(migration).execute(pool).await.unwrap();
     }
+}
+
+async fn chat_turn_migration_error(pool: &sqlx::PgPool) -> sqlx::Error {
+    sqlx::raw_sql(CHAT_TURN_MIGRATION)
+        .execute(pool)
+        .await
+        .unwrap_err()
 }
 
 async fn assert_progress_migration_fails_and_rolls_back(pool: &sqlx::PgPool, expected_error: &str) {
@@ -416,23 +451,7 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
     use novel_service::infrastructure::persistence::novel_pg_repo::NovelPgRepository;
 
     let admin = connect_test_pool(1).await;
-    sqlx::query("DROP DATABASE IF EXISTS novelworld_lore_replay WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE novelworld_lore_replay")
-        .execute(&admin)
-        .await
-        .unwrap();
-    let options = PgConnectOptions::from_str(&db_url())
-        .unwrap()
-        .database("novelworld_lore_replay");
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
-    sqlx::raw_sql(FRESH_SCHEMA).execute(&pool).await.unwrap();
+    let pool = reset_database(&admin, "novelworld_lore_replay", FRESH_SCHEMA, 1).await;
 
     let user = uuid::Uuid::new_v4();
     let novel = uuid::Uuid::new_v4();
@@ -506,10 +525,7 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
         sql_backfill_model(&service_content)
     );
 
-    sqlx::raw_sql(CHAPTER_LORE_MIGRATION)
-        .execute(&pool)
-        .await
-        .unwrap();
+    apply_migrations(&pool, &[CHAPTER_LORE_MIGRATION]).await;
     for ((content, expected), chapter) in cases.iter().zip(&chapters) {
         let rows = chunk_rows(&pool, *chapter).await;
         assert_eq!(&indexed_lengths(&rows), expected, "{content:?}");
@@ -524,10 +540,7 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
     );
 
     let initial = all_chunk_rows(&pool).await;
-    sqlx::raw_sql(CHAPTER_LORE_MIGRATION)
-        .execute(&pool)
-        .await
-        .unwrap();
+    apply_migrations(&pool, &[CHAPTER_LORE_MIGRATION]).await;
     assert_eq!(
         all_chunk_rows(&pool).await,
         initial,
@@ -614,10 +627,7 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
     }
 
     let mutated = all_chunk_rows(&pool).await;
-    sqlx::raw_sql(CHAPTER_LORE_MIGRATION)
-        .execute(&pool)
-        .await
-        .unwrap();
+    apply_migrations(&pool, &[CHAPTER_LORE_MIGRATION]).await;
     let mut recovered_survivors = Vec::new();
     for (mask, (chapter, pieces, original_ids, before)) in survivor_cases.iter().enumerate() {
         let after = chunk_rows(&pool, *chapter).await;
@@ -653,10 +663,7 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
     );
 
     let repaired = all_chunk_rows(&pool).await;
-    sqlx::raw_sql(CHAPTER_LORE_MIGRATION)
-        .execute(&pool)
-        .await
-        .unwrap();
+    apply_migrations(&pool, &[CHAPTER_LORE_MIGRATION]).await;
     for ((chapter, _, _, _), expected_rows) in survivor_cases.iter().zip(recovered_survivors) {
         assert_eq!(chunk_rows(&pool, *chapter).await, expected_rows);
     }
@@ -671,24 +678,7 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
 #[tokio::test]
 async fn full_migration_replay_preserves_incomplete_progress_and_terminal_imports() {
     let admin = connect_test_pool(1).await;
-    sqlx::query("DROP DATABASE IF EXISTS novelworld_progress_replay WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE novelworld_progress_replay")
-        .execute(&admin)
-        .await
-        .unwrap();
-
-    let options = PgConnectOptions::from_str(&db_url())
-        .unwrap()
-        .database("novelworld_progress_replay");
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
-    sqlx::raw_sql(FRESH_SCHEMA).execute(&pool).await.unwrap();
+    let pool = reset_database(&admin, "novelworld_progress_replay", FRESH_SCHEMA, 1).await;
     apply_migrations(&pool, ALL_MIGRATIONS).await;
 
     let user_id = uuid::Uuid::from_u128(0x000000000000000000000000000000a1);
@@ -957,28 +947,14 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
 #[tokio::test]
 async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
     let admin = connect_test_pool(1).await;
-    sqlx::query("DROP DATABASE IF EXISTS novelworld_legacy_progress_missing_status WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE novelworld_legacy_progress_missing_status")
-        .execute(&admin)
-        .await
-        .unwrap();
-
-    let options = PgConnectOptions::from_str(&db_url())
-        .unwrap()
-        .database("novelworld_legacy_progress_missing_status");
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
-    sqlx::raw_sql(LEGACY_SCHEMA).execute(&pool).await.unwrap();
-    sqlx::raw_sql(RUNTIME_MIGRATION)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = reset_database(
+        &admin,
+        "novelworld_legacy_progress_missing_status",
+        LEGACY_SCHEMA,
+        1,
+    )
+    .await;
+    apply_migrations(&pool, &[RUNTIME_MIGRATION]).await;
     sqlx::raw_sql(
         "INSERT INTO public.users (id, email, password_hash) VALUES \
              ('00000000-0000-0000-0000-0000000000b1', 'legacy-progress@test.invalid', 'test-hash'); \
@@ -1056,27 +1032,7 @@ async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
 #[tokio::test]
 async fn current_snapshot_replays_after_shared_uploader_deletion() {
     let admin = connect_test_pool(1).await;
-    sqlx::query("DROP DATABASE IF EXISTS novelworld_restore_replay WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE novelworld_restore_replay")
-        .execute(&admin)
-        .await
-        .unwrap();
-
-    let options = PgConnectOptions::from_str(&db_url())
-        .unwrap()
-        .database("novelworld_restore_replay");
-    let restored = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
-    sqlx::raw_sql(FRESH_SCHEMA)
-        .execute(&restored)
-        .await
-        .unwrap();
+    let restored = reset_database(&admin, "novelworld_restore_replay", FRESH_SCHEMA, 1).await;
 
     let uploader = uuid::Uuid::new_v4();
     let reader_a = uuid::Uuid::new_v4();
@@ -1177,9 +1133,7 @@ async fn current_snapshot_replays_after_shared_uploader_deletion() {
     .unwrap();
 
     for _ in 0..2 {
-        for migration in ALL_MIGRATIONS {
-            sqlx::raw_sql(*migration).execute(&restored).await.unwrap();
-        }
+        apply_migrations(&restored, ALL_MIGRATIONS).await;
     }
 
     let uploader_attribution: uuid::Uuid =
@@ -1243,25 +1197,7 @@ async fn current_snapshot_replays_after_shared_uploader_deletion() {
 #[tokio::test]
 async fn fresh_schema_matches_replayable_chat_turn_contract() {
     let admin = connect_test_pool(1).await;
-    sqlx::query("DROP DATABASE IF EXISTS novelworld_fresh_contract WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE novelworld_fresh_contract")
-        .execute(&admin)
-        .await
-        .unwrap();
-
-    let options = PgConnectOptions::from_str(&db_url())
-        .unwrap()
-        .database("novelworld_fresh_contract");
-    let fresh = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
-
-    sqlx::raw_sql(FRESH_SCHEMA).execute(&fresh).await.unwrap();
+    let fresh = reset_database(&admin, "novelworld_fresh_contract", FRESH_SCHEMA, 1).await;
     let incomplete_user = uuid::Uuid::new_v4();
     let incomplete_novel = uuid::Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
@@ -1549,10 +1485,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .execute(&fresh)
     .await
     .unwrap();
-    sqlx::raw_sql(DURABLE_IMPORT_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[DURABLE_IMPORT_MIGRATION]).await;
     assert_eq!(
         sqlx::query_as::<_, (String, String, Option<String>, String, Option<String>)>(
             "SELECT job.stage, job.status, job.failure_code, \
@@ -1584,10 +1517,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         .fetch_one(&fresh)
         .await
         .unwrap();
-    sqlx::raw_sql(DURABLE_IMPORT_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[DURABLE_IMPORT_MIGRATION]).await;
     assert_eq!(
         sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>(
             "SELECT job.updated_at, novel.updated_at \
@@ -1656,10 +1586,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         .unwrap();
     assert!(!narrative_readiness.is_ready().await);
     for _ in 0..2 {
-        sqlx::raw_sql(WORLD_TURN_JOURNAL_ORDER_MIGRATION)
-            .execute(&fresh)
-            .await
-            .unwrap();
+        apply_migrations(&fresh, &[WORLD_TURN_JOURNAL_ORDER_MIGRATION]).await;
         assert!(narrative_readiness.is_ready().await);
     }
     sqlx::raw_sql(
@@ -1690,10 +1617,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .await
     .unwrap();
     assert!(!narrative_readiness.is_ready().await);
-    sqlx::raw_sql(WORLD_TURN_MEMORY_PROJECTION_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[WORLD_TURN_MEMORY_PROJECTION_MIGRATION]).await;
     assert!(narrative_readiness.is_ready().await);
     sqlx::raw_sql(
         "ALTER TABLE public.world_turns \
@@ -1727,10 +1651,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .execute(&fresh)
     .await
     .unwrap();
-    sqlx::raw_sql(WORLD_TURN_MEMORY_PROJECTION_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[WORLD_TURN_MEMORY_PROJECTION_MIGRATION]).await;
     assert!(narrative_readiness.is_ready().await);
     sqlx::query(
         "ALTER TABLE public.world_turns \
@@ -1757,10 +1678,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .execute(&fresh)
     .await
     .unwrap();
-    sqlx::raw_sql(WORLD_TURN_MEMORY_PROJECTION_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[WORLD_TURN_MEMORY_PROJECTION_MIGRATION]).await;
     assert!(narrative_readiness.is_ready().await);
 
     // A failed concurrent unique-index build leaves an exact-name, exact-SQL
@@ -1838,10 +1756,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         .execute(&fresh)
         .await
         .unwrap();
-    sqlx::raw_sql(WORLD_TURN_MEMORY_PROJECTION_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[WORLD_TURN_MEMORY_PROJECTION_MIGRATION]).await;
     let repaired_index_flags: (bool, bool, bool, bool) = sqlx::query_as(
         "SELECT indisunique, indisvalid, indisready, indislive \
          FROM pg_catalog.pg_index \
@@ -1994,10 +1909,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .await
     .unwrap();
     assert!(!readiness.is_ready().await);
-    sqlx::raw_sql(PERSONA_PROVENANCE_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[PERSONA_PROVENANCE_MIGRATION]).await;
     assert!(readiness.is_ready().await);
 
     sqlx::raw_sql(
@@ -2014,10 +1926,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .await
     .unwrap();
     assert!(!readiness.is_ready().await);
-    sqlx::raw_sql(PERSONA_PROVENANCE_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[PERSONA_PROVENANCE_MIGRATION]).await;
     assert!(readiness.is_ready().await);
 
     sqlx::raw_sql(
@@ -2034,10 +1943,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         .execute(&fresh)
         .await
         .unwrap();
-    sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[CHAT_TURN_MIGRATION]).await;
     assert!(readiness.is_ready().await);
 
     sqlx::raw_sql(
@@ -2054,10 +1960,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         .execute(&fresh)
         .await
         .unwrap();
-    sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[CHAT_TURN_MIGRATION]).await;
     assert!(readiness.is_ready().await);
 
     let seed_id = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
@@ -2070,10 +1973,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .execute(&fresh)
     .await
     .unwrap();
-    sqlx::raw_sql(SEED_REMOVAL_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[SEED_REMOVAL_MIGRATION]).await;
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
             .bind(seed_id)
@@ -2109,10 +2009,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         .execute(&fresh)
         .await
         .unwrap();
-    sqlx::raw_sql(SEED_REMOVAL_MIGRATION)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    apply_migrations(&fresh, &[SEED_REMOVAL_MIGRATION]).await;
 
     sqlx::query(
         "ALTER TABLE public.chapter_translations \
@@ -2250,24 +2147,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
 #[tokio::test]
 async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
     let admin = connect_test_pool(1).await;
-    sqlx::query("DROP DATABASE IF EXISTS novelworld_chat_revision_contract WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE novelworld_chat_revision_contract")
-        .execute(&admin)
-        .await
-        .unwrap();
-
-    let options = PgConnectOptions::from_str(&db_url())
-        .unwrap()
-        .database("novelworld_chat_revision_contract");
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
-    sqlx::raw_sql(FRESH_SCHEMA).execute(&pool).await.unwrap();
+    let pool = reset_database(&admin, "novelworld_chat_revision_contract", FRESH_SCHEMA, 1).await;
     sqlx::query("ALTER TABLE public.chat_turns DROP COLUMN world_revision")
         .execute(&pool)
         .await
@@ -2341,10 +2221,7 @@ async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
     .await
     .unwrap();
 
-    sqlx::raw_sql(CHAT_WORLD_REVISION_MIGRATION)
-        .execute(&pool)
-        .await
-        .unwrap();
+    apply_migrations(&pool, &[CHAT_WORLD_REVISION_MIGRATION]).await;
 
     type MigratedChatTurnRow = (uuid::Uuid, String, Option<String>, Option<Vec<u8>>);
     let migrated: Vec<MigratedChatTurnRow> = sqlx::query_as(
@@ -2429,10 +2306,7 @@ async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    sqlx::raw_sql(CHAT_WORLD_REVISION_MIGRATION)
-        .execute(&pool)
-        .await
-        .unwrap();
+    apply_migrations(&pool, &[CHAT_WORLD_REVISION_MIGRATION]).await;
     assert_eq!(
         sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
             "SELECT updated_at FROM chat_turns WHERE id = $1",
@@ -2501,24 +2375,7 @@ async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
 #[tokio::test]
 async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
     let admin = connect_test_pool(1).await;
-    sqlx::query("DROP DATABASE IF EXISTS novelworld_projection_contract WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE novelworld_projection_contract")
-        .execute(&admin)
-        .await
-        .unwrap();
-
-    let options = PgConnectOptions::from_str(&db_url())
-        .unwrap()
-        .database("novelworld_projection_contract");
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
-    sqlx::raw_sql(FRESH_SCHEMA).execute(&pool).await.unwrap();
+    let pool = reset_database(&admin, "novelworld_projection_contract", FRESH_SCHEMA, 1).await;
     sqlx::raw_sql(
         "ALTER TABLE public.world_turns \
          DROP COLUMN memory_projection_completed_at, \
@@ -2654,10 +2511,7 @@ async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
     .await
     .unwrap();
 
-    sqlx::raw_sql(WORLD_TURN_MEMORY_PROJECTION_MIGRATION)
-        .execute(&pool)
-        .await
-        .unwrap();
+    apply_migrations(&pool, &[WORLD_TURN_MEMORY_PROJECTION_MIGRATION]).await;
 
     let rows: (i64, i32, i32, i32) = sqlx::query_as(
         "SELECT \
@@ -2707,10 +2561,7 @@ async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::raw_sql(WORLD_TURN_MEMORY_PROJECTION_MIGRATION)
-        .execute(&pool)
-        .await
-        .unwrap();
+    apply_migrations(&pool, &[WORLD_TURN_MEMORY_PROJECTION_MIGRATION]).await;
     let replay_preserved_pending: bool = sqlx::query_scalar(
         "SELECT memory_projection_status = 'pending' \
              AND memory_projection_completed_at IS NULL \
@@ -2732,34 +2583,9 @@ async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
 #[tokio::test]
 async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     let admin = connect_test_pool(1).await;
-    sqlx::query("DROP DATABASE IF EXISTS novelworld_legacy_contract WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE novelworld_legacy_contract")
-        .execute(&admin)
-        .await
-        .unwrap();
-
-    let options = PgConnectOptions::from_str(&db_url())
-        .unwrap()
-        .database("novelworld_legacy_contract");
-    let legacy = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
-
-    sqlx::raw_sql(LEGACY_SCHEMA).execute(&legacy).await.unwrap();
+    let legacy = reset_database(&admin, "novelworld_legacy_contract", LEGACY_SCHEMA, 1).await;
     for _ in 0..2 {
-        sqlx::raw_sql(RUNTIME_MIGRATION)
-            .execute(&legacy)
-            .await
-            .unwrap();
-        sqlx::raw_sql(PROGRESS_MIGRATION)
-            .execute(&legacy)
-            .await
-            .unwrap();
+        apply_migrations(&legacy, &[RUNTIME_MIGRATION, PROGRESS_MIGRATION]).await;
     }
 
     sqlx::raw_sql(
@@ -3117,10 +2943,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
             .fetch_all(&legacy)
             .await
             .unwrap();
-    sqlx::raw_sql(DURABLE_IMPORT_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[DURABLE_IMPORT_MIGRATION]).await;
     let uploader_ownership_fk_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS ( \
              SELECT 1 FROM pg_catalog.pg_constraint AS ownership \
@@ -3210,10 +3033,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         .execute(&legacy)
         .await
         .unwrap();
-    let turn_column_error = sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap_err();
+    let turn_column_error = chat_turn_migration_error(&legacy).await;
     assert!(turn_column_error
         .to_string()
         .contains("chat turns columns have an unexpected definition"));
@@ -3221,10 +3041,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         .execute(&legacy)
         .await
         .unwrap();
-    sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
     sqlx::query(
         "ALTER TABLE public.chat_messages \
@@ -3234,10 +3051,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let message_turn_column_error = sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap_err();
+    let message_turn_column_error = chat_turn_migration_error(&legacy).await;
     assert!(message_turn_column_error
         .to_string()
         .contains("chat messages turn column has an unexpected definition"));
@@ -3245,10 +3059,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         .execute(&legacy)
         .await
         .unwrap();
-    sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
     sqlx::raw_sql(
         "ALTER TABLE public.chat_messages \
@@ -3260,10 +3071,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let turn_primary_key_error = sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap_err();
+    let turn_primary_key_error = chat_turn_migration_error(&legacy).await;
     assert!(turn_primary_key_error
         .to_string()
         .contains("chat turns primary key has an unexpected definition"));
@@ -3271,10 +3079,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         .execute(&legacy)
         .await
         .unwrap();
-    sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
     sqlx::query(
         "ALTER TABLE public.chat_turns \
@@ -3284,10 +3089,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let state_constraint_error = sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap_err();
+    let state_constraint_error = chat_turn_migration_error(&legacy).await;
     assert!(state_constraint_error
         .to_string()
         .contains("chat turns state constraint has an unexpected definition"));
@@ -3295,10 +3097,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         .execute(&legacy)
         .await
         .unwrap();
-    sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
     sqlx::query(
         "ALTER TABLE public.chat_turns \
@@ -3309,10 +3108,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let fingerprint_constraint_error = sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap_err();
+    let fingerprint_constraint_error = chat_turn_migration_error(&legacy).await;
     assert!(fingerprint_constraint_error
         .to_string()
         .contains("request fingerprint constraint has an unexpected definition"));
@@ -3323,10 +3119,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
     sqlx::query(
         "ALTER TABLE public.chat_messages \
@@ -3337,10 +3130,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let turn_foreign_key_error = sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap_err();
+    let turn_foreign_key_error = chat_turn_migration_error(&legacy).await;
     assert!(turn_foreign_key_error
         .to_string()
         .contains("chat messages turn foreign key has an unexpected definition"));
@@ -3351,10 +3141,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
     sqlx::query("DROP INDEX public.idx_chat_messages_turn_role_unique")
         .execute(&legacy)
@@ -3367,10 +3154,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let turn_index_error = sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap_err();
+    let turn_index_error = chat_turn_migration_error(&legacy).await;
     assert!(turn_index_error
         .to_string()
         .contains("chat messages turn/role index has an unexpected definition"));
@@ -3378,10 +3162,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         .execute(&legacy)
         .await
         .unwrap();
-    sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
     sqlx::query("DROP INDEX public.idx_chat_turns_one_in_progress")
         .execute(&legacy)
@@ -3395,10 +3176,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let one_in_progress_index_error = sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap_err();
+    let one_in_progress_index_error = chat_turn_migration_error(&legacy).await;
     assert!(one_in_progress_index_error
         .to_string()
         .contains("chat turns one-in-progress index has an unexpected definition"));
@@ -3406,10 +3184,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         .execute(&legacy)
         .await
         .unwrap();
-    sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
     sqlx::query("DROP INDEX public.idx_chat_turns_one_in_progress")
         .execute(&legacy)
@@ -3443,10 +3218,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let duplicate_active_turn_error = sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap_err();
+    let duplicate_active_turn_error = chat_turn_migration_error(&legacy).await;
     assert!(duplicate_active_turn_error
         .to_string()
         .contains("cannot enforce one in-progress chat turn"));
@@ -3460,10 +3232,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    sqlx::raw_sql(CHAT_TURN_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
     sqlx::query(
         "ALTER TABLE public.reading_progress \
@@ -3495,10 +3264,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    sqlx::raw_sql(PROGRESS_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[PROGRESS_MIGRATION]).await;
 
     sqlx::query(
         "ALTER TABLE public.reading_progress \
@@ -3548,10 +3314,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    sqlx::raw_sql(PROGRESS_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[PROGRESS_MIGRATION]).await;
 
     sqlx::raw_sql(
         "INSERT INTO public.users (id, email, password_hash) VALUES \
@@ -3601,10 +3364,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .await
     .unwrap();
     for _ in 0..2 {
-        sqlx::raw_sql(PROGRESS_MIGRATION)
-            .execute(&legacy)
-            .await
-            .unwrap();
+        apply_migrations(&legacy, &[PROGRESS_MIGRATION]).await;
     }
     let repaired_name: String = sqlx::query_scalar(
         "SELECT name FROM public.characters \
@@ -3645,10 +3405,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    sqlx::raw_sql(PROGRESS_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[PROGRESS_MIGRATION]).await;
 
     sqlx::query("DROP INDEX public.idx_narrative_nodes_canonical_chapter")
         .execute(&legacy)
@@ -3662,10 +3419,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    sqlx::raw_sql(RUNTIME_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[RUNTIME_MIGRATION]).await;
     let duplicate_error = sqlx::raw_sql(PLAYER_TIMELINE_MIGRATION)
         .execute(&legacy)
         .await
@@ -3684,10 +3438,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    sqlx::raw_sql(PLAYER_TIMELINE_MIGRATION)
-        .execute(&legacy)
-        .await
-        .unwrap();
+    apply_migrations(&legacy, &[PLAYER_TIMELINE_MIGRATION]).await;
 
     // Account deletion removes private state and shelves, while canonical
     // novels and their durable derived data survive with uploader attribution.
@@ -3917,35 +3668,6 @@ mod zero_cost_diagnostic {
         cost_micro_cny: 0,
     };
 
-    async fn database(admin: &sqlx::PgPool, name: &str) -> sqlx::PgPool {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
-        )))
-        .execute(admin)
-        .await
-        .unwrap();
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(admin)
-            .await
-            .unwrap();
-        let options = PgConnectOptions::from_str(&db_url())
-            .unwrap()
-            .database(name);
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(options)
-            .await
-            .unwrap();
-        sqlx::raw_sql(FRESH_SCHEMA).execute(&pool).await.unwrap();
-        pool
-    }
-
-    async fn apply(pool: &sqlx::PgPool, migrations: &[&'static str]) {
-        for migration in migrations {
-            sqlx::raw_sql(*migration).execute(pool).await.unwrap();
-        }
-    }
-
     fn registration(profile: &str, limits: Option<Amount>) -> Registration {
         let compiled = Profile::compiled_named(profile).unwrap();
         Registration {
@@ -4171,7 +3893,7 @@ mod zero_cost_diagnostic {
             snapshots.push(repo.read(registration).await.unwrap());
         }
         for _ in 0..2 {
-            apply(pool, ALL_MIGRATIONS).await;
+            apply_migrations(pool, ALL_MIGRATIONS).await;
         }
         assert_eq!(ledger_hash(pool).await, before);
         for ((registration, charged), snapshot) in ledgers.iter().zip(snapshots) {
@@ -4298,8 +4020,8 @@ mod zero_cost_diagnostic {
                           AND (reservation_cost_micro_cny <= 4292608)))";
 
         // Fresh schema: init.sql followed by the current migration chain.
-        let fresh = database(&admin, "novelworld_zero_cost_fresh").await;
-        apply(&fresh, ALL_MIGRATIONS).await;
+        let fresh = reset_database(&admin, "novelworld_zero_cost_fresh", FRESH_SCHEMA, 4).await;
+        apply_migrations(&fresh, ALL_MIGRATIONS).await;
         let fresh_ledgers = assert_zero_cost_contract(&fresh).await;
         assert_eq!(reservation_cost_definition(&fresh).await, zero_bound);
         let fresh_repo = PgDiagnosticBudgetRepository::new(fresh.clone());
@@ -4308,7 +4030,8 @@ mod zero_cost_diagnostic {
         assert!(fresh_repo.read(&fresh_ledgers[0].0).await.unwrap().sealed);
 
         // Pre-fix populated schema: the bundle as released before 0037.
-        let upgraded = database(&admin, "novelworld_zero_cost_upgrade").await;
+        let upgraded =
+            reset_database(&admin, "novelworld_zero_cost_upgrade", FRESH_SCHEMA, 4).await;
         let pre_fix: Vec<&'static str> = ALL_MIGRATIONS
             .iter()
             .filter(|migration| **migration != DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION)
@@ -4320,7 +4043,7 @@ mod zero_cost_diagnostic {
                 }
             })
             .collect();
-        apply(&upgraded, &pre_fix).await;
+        apply_migrations(&upgraded, &pre_fix).await;
         assert_eq!(
             reservation_cost_definition(&upgraded).await,
             "CHECK (((reservation_cost_micro_cny >= 1) \
@@ -4369,7 +4092,7 @@ mod zero_cost_diagnostic {
         ledgers.push((denied, Amount::default()));
 
         let pre_fix_ledger = ledger_hash(&upgraded).await;
-        apply(&upgraded, ALL_MIGRATIONS).await;
+        apply_migrations(&upgraded, ALL_MIGRATIONS).await;
         assert_eq!(ledger_hash(&upgraded).await, pre_fix_ledger);
         assert_eq!(reservation_cost_definition(&upgraded).await, zero_bound);
         assert_eq!(
@@ -4507,37 +4230,10 @@ mod world_turn_completion {
         turns
     }
 
-    pub(super) async fn database(
-        admin: &sqlx::PgPool,
-        name: &str,
-        schema: &'static str,
-    ) -> sqlx::PgPool {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
-        )))
-        .execute(admin)
-        .await
-        .unwrap();
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(admin)
-            .await
-            .unwrap();
-        let options = PgConnectOptions::from_str(&db_url())
-            .unwrap()
-            .database(name);
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(options)
-            .await
-            .unwrap();
-        sqlx::raw_sql(schema).execute(&pool).await.unwrap();
-        pool
-    }
-
     /// A legacy runtime schema upgraded by the full chain as released before
     /// 0038. Migration 0013 creates world_turns there with the weak check.
-    async fn pre_fix_database(admin: &sqlx::PgPool, name: &str) -> sqlx::PgPool {
-        let pool = database(admin, name, LEGACY_SCHEMA).await;
+    async fn pre_fix_database(admin: &sqlx::PgPool, name: &'static str) -> sqlx::PgPool {
+        let pool = reset_database(admin, name, LEGACY_SCHEMA, 4).await;
         for migration in ALL_MIGRATIONS
             .iter()
             .filter(|migration| **migration != WORLD_TURN_COMPLETION_MIGRATION)
@@ -4546,12 +4242,6 @@ mod world_turn_completion {
         }
         assert_eq!(definition(&pool).await, WEAK_STATE_CHECK);
         pool
-    }
-
-    async fn apply(pool: &sqlx::PgPool, migrations: &[&'static str]) {
-        for migration in migrations {
-            sqlx::raw_sql(*migration).execute(pool).await.unwrap();
-        }
     }
 
     async fn definition(pool: &sqlx::PgPool) -> String {
@@ -4732,7 +4422,7 @@ mod world_turn_completion {
         replace_check(pool, WEAK_STATE_CHECK).await;
         assert_eq!(definition(pool).await, WEAK_STATE_CHECK);
         assert!(!ready(pool).await, "readiness accepted the weak check");
-        apply(pool, &[WORLD_TURN_COMPLETION_MIGRATION]).await;
+        apply_migrations(pool, &[WORLD_TURN_COMPLETION_MIGRATION]).await;
         assert_eq!(definition(pool).await, STRICT_STATE_CHECK);
         assert!(ready(pool).await);
         // A restore reloads the text pg_dump deparsed from the catalog.
@@ -4745,10 +4435,10 @@ mod world_turn_completion {
     async fn assert_replay_preserves_rows(pool: &sqlx::PgPool) {
         let before = turns_hash(pool).await;
         for _ in 0..2 {
-            apply(pool, &[WORLD_TURN_COMPLETION_MIGRATION]).await;
+            apply_migrations(pool, &[WORLD_TURN_COMPLETION_MIGRATION]).await;
         }
         for _ in 0..2 {
-            apply(pool, ALL_MIGRATIONS).await;
+            apply_migrations(pool, ALL_MIGRATIONS).await;
         }
         assert_eq!(turns_hash(pool).await, before);
         assert_eq!(definition(pool).await, STRICT_STATE_CHECK);
@@ -4764,7 +4454,7 @@ mod world_turn_completion {
         let admin = connect_test_pool(1).await;
 
         // Fresh schema: init.sql only.
-        let fresh = database(&admin, "novelworld_world_turn_fresh", FRESH_SCHEMA).await;
+        let fresh = reset_database(&admin, "novelworld_world_turn_fresh", FRESH_SCHEMA, 4).await;
         assert_completion_contract(&fresh).await;
         assert_readiness_contract(&fresh).await;
         assert_replay_preserves_rows(&fresh).await;
@@ -4775,7 +4465,7 @@ mod world_turn_completion {
             insert(&upgraded, &turn).await.unwrap();
         }
         let populated = turns_hash(&upgraded).await;
-        apply(&upgraded, ALL_MIGRATIONS).await;
+        apply_migrations(&upgraded, ALL_MIGRATIONS).await;
         assert_eq!(turns_hash(&upgraded).await, populated);
         assert_completion_contract(&upgraded).await;
         assert_readiness_contract(&upgraded).await;
@@ -4824,7 +4514,6 @@ mod world_turn_completion {
 }
 
 mod required_choice_and_template_values {
-    use super::world_turn_completion::database;
     use super::*;
     use serde_json::{json, Value};
     use uuid::Uuid;
@@ -5001,8 +4690,8 @@ mod required_choice_and_template_values {
 
     /// A pre-fix schema: the legacy runtime schema upgraded by the full chain
     /// as released before 0039, with the original 0012 bytes.
-    async fn pre_fix_database(admin: &sqlx::PgPool, name: &str) -> sqlx::PgPool {
-        let pool = database(admin, name, LEGACY_SCHEMA).await;
+    async fn pre_fix_database(admin: &sqlx::PgPool, name: &'static str) -> sqlx::PgPool {
+        let pool = reset_database(admin, name, LEGACY_SCHEMA, 4).await;
         for migration in ALL_MIGRATIONS
             .iter()
             .filter(|migration| **migration != REQUIRED_VALUES_MIGRATION)
@@ -5016,12 +4705,6 @@ mod required_choice_and_template_values {
         }
         assert_eq!(definitions(&pool).await, WEAK);
         pool
-    }
-
-    async fn apply(pool: &sqlx::PgPool, migrations: &[&'static str]) {
-        for migration in migrations {
-            sqlx::raw_sql(*migration).execute(pool).await.unwrap();
-        }
     }
 
     async fn definitions(pool: &sqlx::PgPool) -> [String; 3] {
@@ -5315,7 +4998,7 @@ mod required_choice_and_template_values {
         ] {
             replace_check(pool, "user_choices", name, weak).await;
             assert!(!ready(pool).await, "readiness accepted the weak {name}");
-            apply(pool, &[REQUIRED_VALUES_MIGRATION]).await;
+            apply_migrations(pool, &[REQUIRED_VALUES_MIGRATION]).await;
             assert_eq!(definitions(pool).await, STRICT);
             assert!(ready(pool).await);
         }
@@ -5331,10 +5014,10 @@ mod required_choice_and_template_values {
     async fn assert_replay_preserves_rows(pool: &sqlx::PgPool) {
         let before = rows_hash(pool).await;
         for _ in 0..2 {
-            apply(pool, &[REQUIRED_VALUES_MIGRATION]).await;
+            apply_migrations(pool, &[REQUIRED_VALUES_MIGRATION]).await;
         }
         for _ in 0..2 {
-            apply(pool, ALL_MIGRATIONS).await;
+            apply_migrations(pool, ALL_MIGRATIONS).await;
         }
         assert_eq!(rows_hash(pool).await, before);
         assert_eq!(definitions(pool).await, STRICT);
@@ -5425,7 +5108,8 @@ mod required_choice_and_template_values {
         let admin = connect_test_pool(1).await;
 
         // Fresh schema: init.sql only.
-        let fresh = database(&admin, "novelworld_required_values_fresh", FRESH_SCHEMA).await;
+        let fresh =
+            reset_database(&admin, "novelworld_required_values_fresh", FRESH_SCHEMA, 4).await;
         assert_choice_contract(&fresh).await;
         assert_template_contract(&fresh).await;
         assert_readiness_contract(&fresh).await;
@@ -5447,7 +5131,7 @@ mod required_choice_and_template_values {
                 .unwrap();
         }
         let populated = rows_hash(&upgraded).await;
-        apply(&upgraded, ALL_MIGRATIONS).await;
+        apply_migrations(&upgraded, ALL_MIGRATIONS).await;
         assert_eq!(rows_hash(&upgraded).await, populated);
         assert_choice_contract(&upgraded).await;
         assert_template_contract(&upgraded).await;
@@ -5456,8 +5140,14 @@ mod required_choice_and_template_values {
 
         // The edited 0012 keeps the legacy backfill for choices without a
         // transition, byte for byte the same as the released 0012.
-        let legacy = database(&admin, "novelworld_required_values_legacy", LEGACY_SCHEMA).await;
-        apply(&legacy, ALL_MIGRATIONS).await;
+        let legacy = reset_database(
+            &admin,
+            "novelworld_required_values_legacy",
+            LEGACY_SCHEMA,
+            4,
+        )
+        .await;
+        apply_migrations(&legacy, ALL_MIGRATIONS).await;
         assert_eq!(legacy_transition(&legacy).await, released_backfill);
         assert_eq!(released_backfill["prompt_version"], "legacy-prose-v1");
         assert_eq!(definitions(&legacy).await, STRICT);
