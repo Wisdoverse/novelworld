@@ -273,6 +273,10 @@ that loopback I/O can progress while the clock is paused. These tests check the
 250 ms test deadline and dispatch count. Production latency requires separate
 evidence.
 
+Run `cargo test --locked -p narrative-service --lib principal_contract_tests`
+for the Narrative HTTP contract tests. Compare status, cache headers, and
+response bytes when changing an identity response.
+
 Run `cargo test --locked -p novel-service --lib legacy_relationship_progress_matrix`
 to check the legacy relationship handler. The 105 cases cover two readers, every
 non-ready status, a pending book with no chapters, and graph read errors.
