@@ -390,6 +390,22 @@ and latency under a synthetic load. HTTP authorization, application latency,
 production capacity, and long-term write throughput remain outside this
 measurement. [Measurement issue](https://github.com/Wisdoverse/novelworld/issues/756).
 
+The follow-up rewrote the paginated persona bound without adding an index.
+On two fresh PostgreSQL 18.6 fixtures, guarded SQL pooled p95 fell from
+144.112 to 11.322 ms and from 152.047 to 12.862 ms, with 400 prepared calls
+per arm on each cluster. The independent oracle matched all 16 ordered
+cases. The unguarded page median grew by 1.54 and 1.26 ms in separate
+sessions. In two same-session alternating cohorts of 800 calls per side,
+unguarded p95 improved or held near parity.
+
+The recent-message query stays separate. Using the page query to fetch the
+ten most recent messages raised pooled p95 from 11.240 to 12.401 ms and
+from 11.918 to 13.267 ms (10.3% and 11.3%). Changing only the page query
+reduced pooled p95 in the mixed workload from 120.457 to 93.939 ms and
+from 93.091 to 66.951 ms with 160 calls per arm on each cluster. These measurements cover local
+synthetic SQL and exclude application and provider latency.
+[Follow-up measurement](https://github.com/Wisdoverse/novelworld/issues/974).
+
 ## Agent permanent memory query measurement
 
 The self-mode prompt query was measured at `681ff14209d0` on PostgreSQL

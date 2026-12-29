@@ -62,7 +62,7 @@ impl DocumentTextExtractor for EbookTextExtractor {
             DocumentFormat::Pdf => pdf_extract::extract_text_from_mem(data)
                 .map_err(|error| DocumentExtractionError::InvalidPdf(error.to_string()))?,
         };
-        let text = normalize_text(&text);
+        let text = normalize_text(text);
         if text.is_empty() {
             return Err(DocumentExtractionError::EmptyDocument);
         }
@@ -350,29 +350,28 @@ fn path_to_archive_name(path: PathBuf) -> Result<String, DocumentExtractionError
     Ok(parts.join("/"))
 }
 
-fn normalize_text(text: &str) -> String {
-    let text = text
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\0', "");
+fn normalize_text(mut text: String) -> String {
+    if text.contains('\r') {
+        text = text.replace("\r\n", "\n").replace('\r', "\n");
+    }
+    if text.contains('\0') {
+        text.retain(|c| c != '\0');
+    }
+    let text = text.trim();
     let mut normalized = String::with_capacity(text.len());
-    let mut blank_lines = 0;
-    for line in text.lines() {
-        let line = line.trim_end();
-        if line.trim().is_empty() {
-            blank_lines += 1;
-            if blank_lines > 1 {
-                continue;
-            }
-        } else {
-            blank_lines = 0;
+    let mut blank = false;
+    for line in text.lines().map(str::trim_end) {
+        if blank && line.is_empty() {
+            continue;
         }
         if !normalized.is_empty() {
             normalized.push('\n');
         }
         normalized.push_str(line);
+        blank = line.is_empty();
     }
-    normalized.trim().to_owned()
+    normalized.shrink_to_fit();
+    normalized
 }
 
 fn invalid_epub(message: impl Into<String>) -> DocumentExtractionError {
@@ -473,6 +472,135 @@ mod tests {
         assert_eq!(decode_text(&utf16).unwrap(), "第一文");
         let (gbk, _, _) = GBK.encode("第一章");
         assert_eq!(decode_text(&gbk).unwrap(), "第一章");
+    }
+
+    #[test]
+    fn text_normalization_matches_scalar_oracle() {
+        fn oracle(input: &str) -> String {
+            let mut output = String::new();
+            let mut whitespace = String::new();
+            let mut breaks = 0;
+            let mut input = input.chars().peekable();
+            while let Some(scalar) = input.next() {
+                match scalar {
+                    '\r' | '\n' => {
+                        if scalar == '\r' && input.peek() == Some(&'\n') {
+                            input.next();
+                        }
+                        whitespace.clear();
+                        breaks = (breaks + 1).min(2);
+                    }
+                    '\0' => {}
+                    scalar if scalar.is_whitespace() => whitespace.push(scalar),
+                    scalar => {
+                        if !output.is_empty() {
+                            output.extend(std::iter::repeat_n('\n', breaks));
+                            output.push_str(&whitespace);
+                        }
+                        output.push(scalar);
+                        whitespace.clear();
+                        breaks = 0;
+                    }
+                }
+            }
+            output
+        }
+
+        let extract = |input: &str| {
+            EbookTextExtractor.extract_text(Some("novel.txt"), None, input.as_bytes())
+        };
+        assert_eq!(extract("A\r\0\n  B").unwrap(), "A\n\n  B");
+        assert_eq!(
+            extract("\u{2003}甲\t\r\n\t🦀 \n \n\n 乙 \u{2003}").unwrap(),
+            "甲\n\t🦀\n\n 乙"
+        );
+        let alphabet = ['\r', '\n', '\0', ' ', '\t', '\u{2003}', 'A', '界'];
+        for length in 0..=5 {
+            for mut code in 0..alphabet.len().pow(length) {
+                let input = (0..length)
+                    .map(|_| {
+                        let scalar = alphabet[code % alphabet.len()];
+                        code /= alphabet.len();
+                        scalar
+                    })
+                    .collect::<String>();
+                let expected = oracle(&input);
+                let actual = extract(&input);
+                if expected.is_empty() {
+                    let error = actual.unwrap_err();
+                    assert!(matches!(error, DocumentExtractionError::EmptyDocument));
+                    assert_eq!(error.to_string(), "the document contains no readable text");
+                } else {
+                    assert_eq!(actual.unwrap(), expected, "source {input:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_normalization_retains_small_results_and_exact_upload_errors() {
+        let compacted = format!("  A\n{}  B ", "\u{2003}\n".repeat(256 * 1024));
+        let result = EbookTextExtractor
+            .extract_text(Some("novel.txt"), None, compacted.as_bytes())
+            .unwrap();
+        assert_eq!(result, "A\n\n  B");
+        assert!(
+            result.capacity() <= 4096,
+            "retained capacity {}",
+            result.capacity()
+        );
+
+        for (name, bytes, message) in [
+            (
+                "novel.txt",
+                &[0xFF, 0xFE, 0][..],
+                "the text file encoding is not supported",
+            ),
+            (
+                "novel.txt",
+                &[0xEF, 0xBB, 0xBF, 0xFF][..],
+                "the text file encoding is not supported",
+            ),
+            (
+                "novel.bin",
+                b"A",
+                "unsupported file type; upload a TXT, EPUB, or PDF file",
+            ),
+        ] {
+            let error = EbookTextExtractor
+                .extract_text(Some(name), None, bytes)
+                .unwrap_err();
+            assert!(matches!(
+                (name, &error),
+                ("novel.txt", DocumentExtractionError::InvalidTextEncoding)
+                    | ("novel.bin", DocumentExtractionError::UnsupportedType)
+            ));
+            assert_eq!(error.to_string(), message);
+        }
+
+        let mut bytes = vec![b' '; 10 * 1024 * 1024];
+        bytes[0] = b'A';
+        assert_eq!(
+            EbookTextExtractor
+                .extract_text(Some("novel.txt"), None, &bytes)
+                .unwrap(),
+            "A"
+        );
+        bytes.push(b'B');
+        let error = EbookTextExtractor
+            .extract_text(Some("novel.txt"), None, &bytes)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DocumentExtractionError::UploadTooLarge {
+                format: "TXT",
+                max_bytes: 10_485_760
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "TXT file exceeds the 10485760 byte upload limit"
+        );
     }
 
     #[test]
@@ -707,6 +835,10 @@ mod tests {
                 DocumentExtractionError::ExtractedTextTooLarge { .. }
             ),
             "the expanded-text cap must reject the fixture: {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "extracted document text exceeds the 20971520 byte limit"
         );
     }
 }
