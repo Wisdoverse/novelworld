@@ -49,7 +49,7 @@ use crate::domain::services::{
     character_extractor::{
         build_chunk_extraction_prompt, build_extraction_prompt,
         build_representative_sample_and_source_bytes, build_scan_plan, chunk_response_schema,
-        count_scan_chunks, find_first_appearance, json_object_payload, merge_extractions,
+        count_scan_chunks, first_appearances, json_object_payload, merge_extractions,
         needs_chunk_scan, source_name_offset, summary_response_schema, validate_chunk_extraction,
         validate_extraction, ChunkExtractionResult, ExtractionResult, ScanChunk,
         CHARACTER_CHUNK_SCHEMA_VERSION, CHARACTER_SUMMARY_SCHEMA_VERSION, MAX_WORLD_SUMMARY_CHARS,
@@ -2751,11 +2751,12 @@ impl NovelCommandHandler {
         validate_extraction(&extraction)?;
 
         // Save characters.
+        let appearances = first_appearances(&extraction.characters, chapters);
         let characters: Vec<Character> = extraction
             .characters
             .iter()
-            .filter_map(|ec| {
-                let first_appearance = find_first_appearance(ec, &extraction.characters, chapters);
+            .zip(appearances)
+            .filter_map(|(ec, first_appearance)| {
                 let Some(first_appearance) = first_appearance else {
                     tracing::warn!(
                         reason = "missing_source_first_appearance",
