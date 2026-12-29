@@ -314,6 +314,10 @@ authoritative transaction commits. Completed keys replay without another model
 call. Source canon remains immutable; player actions commit to a user-owned
 timeline overlay.
 
+Agent prepares newly acquired chat turns under one lease before either
+provider path starts. The acquired turn constructs both persisted messages
+after the final world revision and reading-context checks.
+
 ## Failure semantics
 
 - A required dependency failure makes the affected service not ready while its
