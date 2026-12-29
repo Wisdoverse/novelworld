@@ -3818,4 +3818,148 @@ mod tests {
             .is_err());
         assert_eq!(state.open_world().unwrap().unwrap().turn_number, 0);
     }
+
+    #[test]
+    fn bounded_actor_selection_controls_prompt_and_stored_events() {
+        let [target, a, b, c, d, goal, next_goal, dead] =
+            [1, 2, 3, 4, 5, 6, 7, 8].map(Uuid::from_u128);
+        let mut canon = context(target);
+        canon.characters = [target, a, b, c, d, goal, next_goal, dead]
+            .into_iter()
+            .map(|id| WorldCharacterRef {
+                id,
+                name: format!("守卫{id}"),
+            })
+            .collect();
+        canon.character_goals = [
+            ("target", target),
+            ("first", goal),
+            ("next", next_goal),
+            ("event-a", a),
+            ("event-b", b),
+            ("event-c", c),
+        ]
+        .into_iter()
+        .map(|(id, character_id)| CharacterGoalRef {
+            id: id.into(),
+            character_id,
+            description: format!("调查城门线索 {id}"),
+            source_chapters: vec![1],
+        })
+        .collect();
+        canon.dead_character_ids = vec![dead];
+        canon.scheduled_events[0].character_ids = vec![a, b, c, d];
+        canon.scheduled_events[0].death_character_ids.clear();
+
+        let mut world = state(&canon);
+        let session = world.open_world().unwrap().unwrap();
+        let action = WorldAction {
+            kind: WorldActionKind::Converse,
+            target_id: Some(target.to_string()),
+            intent: "询问城门消息".into(),
+        };
+        let empty = serde_json::json!({
+            "schema_version": 1,
+            "rendered_narrative": "你在城门询问消息。"
+        });
+        let check = |world: &WorldState,
+                     session: &WorldSession,
+                     action: &WorldAction,
+                     expected: &[Uuid]| {
+            let prompt = build_world_turn_prompt(
+                "城门故事",
+                &world.player_entity().unwrap().unwrap(),
+                action,
+                session,
+                &world.state,
+                &[],
+            )
+            .unwrap();
+            let agents = prompt
+                .lines()
+                .find_map(|line| line.strip_prefix("ACTIVE_AGENTS: "))
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Vec<Uuid>>(agents).unwrap(), expected);
+            let transition =
+                parse_world_turn_transition(&empty.to_string(), action, session.context(), session)
+                    .unwrap();
+            assert_eq!(
+                transition
+                    .events
+                    .iter()
+                    .map(|event| event.actor_character_ids.as_slice())
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(std::slice::from_ref)
+                    .collect::<Vec<_>>()
+            );
+            transition
+        };
+        let valid = check(&world, &session, &action, &[target, a, b, c]);
+        assert_eq!(
+            valid
+                .events
+                .iter()
+                .map(|event| event.location_id.as_deref())
+                .collect::<Vec<_>>(),
+            [None, Some("gate"), Some("gate"), Some("gate")]
+        );
+        let mut rejected = valid.clone();
+        rejected.events.push(TransitionEvent {
+            summary: "守卫继续参与守军迎战".into(),
+            actor_character_ids: vec![d],
+            location_id: Some("gate".into()),
+        });
+        let mut extra = empty.clone();
+        extra["events"] = serde_json::to_value(&rejected.events).unwrap();
+        assert_eq!(
+            parse_world_turn_transition(&extra.to_string(), &action, &canon, &session)
+                .unwrap_err()
+                .rejection_category(),
+            "actor_selection"
+        );
+        let mut missing = valid.clone();
+        missing.events.pop();
+        let before = world.clone();
+        for transition in [rejected, missing] {
+            assert_eq!(
+                transition
+                    .validate_against(&action, &canon, &session)
+                    .unwrap_err()
+                    .rejection_category(),
+                "actor_selection"
+            );
+            assert!(world
+                .apply_world_turn(Uuid::new_v4(), &action, &transition, &canon)
+                .is_err());
+            assert_eq!(world, before);
+        }
+        world
+            .apply_world_turn(Uuid::new_v4(), &action, &valid, &canon)
+            .unwrap();
+        assert_eq!(world.open_world().unwrap().unwrap().turn_number, 1);
+
+        canon.scheduled_events[0].character_ids = vec![target, dead, a, b, c, d];
+        let overlapping = state(&canon);
+        check(
+            &overlapping,
+            &overlapping.open_world().unwrap().unwrap(),
+            &action,
+            &[target, a, b, c],
+        );
+
+        canon.scheduled_events[0].character_ids = vec![target, dead, a];
+        let sparse = state(&canon);
+        let mut sparse_session = sparse.open_world().unwrap().unwrap();
+        let pursue = WorldAction {
+            kind: WorldActionKind::PursueGoal,
+            target_id: Some("target".into()),
+            intent: "协助调查城门线索".into(),
+        };
+        check(&sparse, &sparse_session, &pursue, &[target, a, goal]);
+        sparse_session.turn_number = 2;
+        sparse_session.world_time = 2;
+        check(&sparse, &sparse_session, &pursue, &[target, a, next_goal]);
+    }
 }
