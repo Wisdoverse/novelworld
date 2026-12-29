@@ -4,6 +4,7 @@ import os
 import contextlib
 import copy
 import io
+from itertools import product
 from pathlib import Path
 import subprocess
 import sys
@@ -725,55 +726,66 @@ class DiagnosticBudgetLifecycleCleanupTest(unittest.TestCase):
         counter = {"operation": "setup_connection", "counter": "attempts.requests",
                    "provider_model": "deepseek/" + profile["model"], "value": 1}
         private_model = "synthetic-private-provider-model"
-        cases = {
-            "zero": (("diagnostic_metrics_missing", empty, {}),
-                     ("diagnostic_metrics_invalid", empty,
-                      {"counter_totals": [{**counter, "provider_model": private_model}]})),
-            "nonzero": (("diagnostic_metrics_receipts_unresolved", unresolved, {"counter_totals": []}),
-                        ("diagnostic_metrics_receipt_mismatch", empty, {"counter_totals": [counter]})),
+        failures = {
+            "diagnostic_metrics_missing": (empty, {}),
+            "diagnostic_metrics_invalid": (
+                empty, {"counter_totals": [{**counter, "provider_model": private_model}]}),
+            "diagnostic_metrics_receipts_unresolved": (unresolved, {"counter_totals": []}),
+            "diagnostic_metrics_receipt_mismatch": (empty, {"counter_totals": [counter]}),
         }
+        sequences = [sequence for length in (1, 2, 3) for sequence in product(failures, repeat=length)]
+        self.assertEqual(len(sequences), 84)
+        checked = 0
+        gateway = "gateway_not_ready"
+        first_stage = "synthetic_private_stage"
+        private_failure = "synthetic_private_failure"
+        for sequence, gateway_first in product(sequences, (False, True)):
+            history = (gateway, *sequence) if gateway_first else (*sequence, gateway)
+            history = (*history, private_failure)
+            expected_order = list(dict.fromkeys(history))
+            true_flags = {"payers_stopped", "terminal_snapshot_present",
+                          "gateway_not_ready_present" if gateway_first else "primary_failure_unclassified",
+                          *(code + "_present" for code in sequence)}
+            with tempfile.TemporaryDirectory() as directory:
+                reports = Path(directory)
+                for case in ("zero", "nonzero"):
+                    with self.subTest(case=case, sequence=sequence, gateway_first=gateway_first):
+                        journey = runner.Journey.__new__(runner.Journey)
+                        journey.report = {"llm_metrics": {"private_model": private_model}}
+                        journey.private_report = {
+                            "diagnostic_payers_stopped": True,
+                            "diagnostic_budget_snapshots": {"terminal": failures[sequence[0]][0]},
+                        }
+                        journey.diagnostic_failures = []
+                        for index, code in enumerate(history):
+                            journey.current_stage = first_stage if index == 0 else "synthetic_private_later_stage"
+                            if code in failures:
+                                snapshot, metrics = failures[code]
+                                with self.assertRaises(diagnostic.DiagnosticFailure) as error:
+                                    diagnostic.reconcile_metrics(registration, snapshot, metrics)
+                                self.assertEqual(error.exception.code, code)
+                                code = error.exception.code
+                            journey.diagnostic_failure(code)
 
-        with tempfile.TemporaryDirectory() as directory:
-            reports = Path(directory)
-            for case, failures in cases.items():
-                with self.subTest(case=case):
-                    journey = runner.Journey.__new__(runner.Journey)
-                    journey.report = {"llm_metrics": {"private_model": private_model}}
-                    journey.private_report = {
-                        "diagnostic_payers_stopped": True,
-                        "diagnostic_budget_snapshots": {"terminal": failures[0][1]},
-                    }
-                    journey.current_stage = "synthetic_private_stage"
-                    journey.diagnostic_failures = []
-                    if case == "nonzero":
-                        journey.diagnostic_failure("gateway_not_ready")
-                    for code, snapshot, metrics in failures:
-                        with self.assertRaises(diagnostic.DiagnosticFailure) as error:
-                            diagnostic.reconcile_metrics(registration, snapshot, metrics)
-                        self.assertEqual(error.exception.code, code)
-                        journey.diagnostic_failure(error.exception.code)
-                    if case == "zero":
-                        journey.diagnostic_failure("gateway_not_ready")
-                    journey.diagnostic_failure("synthetic_private_failure")
-
-                    primary = failures[0][0] if case == "zero" else "gateway_not_ready"
-                    self.assertEqual(journey.report["failure"]["code"], primary)
-                    true_flags = {"payers_stopped", "terminal_snapshot_present",
-                                  "primary_failure_unclassified" if case == "zero" else "gateway_not_ready_present",
-                                  *(code + "_present" for code, _, _ in failures)}
-                    expected = {key: key in true_flags for key in COLD_ADOPTION_KEYS - {"case"}}
-                    expected["case"] = case
-                    output, stderr = io.StringIO(), io.StringIO()
-                    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(stderr):
-                        LIFECYCLE.report_cold_adoption_status(journey, case == "zero", reports)
-                    encoded = output.getvalue()
-                    self.assertEqual(encoded, json.dumps(expected, sort_keys=True) + "\n")
-                    self.assertEqual(stderr.getvalue(), "")
-                    artifact = (reports / f"cold-adoption-{case}.json").read_bytes()
-                    self.assertEqual(artifact, (json.dumps({"version": 1, "kind": "adoption", "status": expected},
-                                                          sort_keys=True, separators=(",", ":")) + "\n").encode())
-            self.assertEqual({path.name for path in reports.iterdir()},
-                             {"cold-adoption-zero.json", "cold-adoption-nonzero.json"})
+                        self.assertEqual(journey.report["failure"], {"code": history[0], "stage": first_stage})
+                        self.assertEqual(journey.diagnostic_failures, expected_order)
+                        self.assertEqual(journey.private_report["diagnostic_failures"], expected_order)
+                        expected = {key: key in true_flags for key in COLD_ADOPTION_KEYS - {"case"}}
+                        expected["case"] = case
+                        artifact = reports / f"cold-adoption-{case}.json"
+                        self.assertFalse(artifact.exists())
+                        output, stderr = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(stderr):
+                            LIFECYCLE.report_cold_adoption_status(journey, case == "zero", reports)
+                        self.assertEqual(output.getvalue().encode(), (json.dumps(expected, sort_keys=True) + "\n").encode())
+                        self.assertEqual(stderr.getvalue(), "")
+                        payload = {"version": 1, "kind": "adoption", "status": expected}
+                        self.assertEqual(artifact.read_bytes(),
+                                         (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode())
+                        checked += 1
+                self.assertEqual({path.name for path in reports.iterdir()},
+                                 {"cold-adoption-zero.json", "cold-adoption-nonzero.json"})
+        self.assertEqual(checked, 336)
 
     def test_cold_release_status_is_allowlisted_and_bounded(self):
         phases = ("pull", "database_start", "migration", "application_deployment", "readiness")
