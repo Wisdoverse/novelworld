@@ -266,6 +266,11 @@ The architecture self-test checks SQL from both branches of a conditional,
 SQL inside a macro, and an environment key inside `format!`. The configuration
 fixture expects `LAYER008` for a standalone function in `main.rs`.
 
+Run `cargo test --locked -p novel-service --lib infrastructure::document::tests`
+after changing EPUB extraction or its renderer. The document tests cover
+English and Chinese chapter text in spine order, repeated spine resources,
+malformed EPUBs, and archive and expanded-text limits.
+
 Run `cargo test --locked -p novel-service --test canon_grounding_auth` to
 check authorization status and cache headers on Novel routes. Compare
 Content-Type and exact response bytes when changing an HTTP error.
