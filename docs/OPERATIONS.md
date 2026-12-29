@@ -496,7 +496,7 @@ a repeat. The screen rejected the candidate before a whole-turn trial.
 compared the observing proxy with direct Novel calls in eight alternating pairs
 of the synthetic first-turn fixture. Pooled provider-excluded p95 was
 163.759 ms through the proxy and 102.300 ms direct, with direct lower in all
-eight pairs (1,600 measured turns per arm). The preregistered trace, durable
+eight pairs (1,600 measured turns per path). The preregistered trace, durable
 completion, replay, conflict, and late-rewind controls passed. An offline
 verifier correction separated foreground returns from later observations and
 recognized the rewind PUT. The first pair retained its interruption and all
