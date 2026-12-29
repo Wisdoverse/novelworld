@@ -348,6 +348,10 @@ example : replayedNovels [1, 2] [.canonicalNovel 2, .account 1] = [1] := by deci
 example :
     let novels := [1]
     let retained : List Nat := []
-    novels.filter retained.contains ≠ replayedNovels novels [.account 1] := by decide
+    novels.filter retained.contains ≠ replayedNovels novels [] := by decide
+
+-- Erasing both accounts still supplies no canonical erasure for novel 3.
+example : replayedNovels [3] [.account 1, .account 2] = [3] ∧
+    replayedNovels [3] [.account 1, .account 2, .canonicalNovel 3] = [] := by decide
 
 end ErasureRestore

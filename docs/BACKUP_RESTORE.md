@@ -177,7 +177,7 @@ The scripted restore procedure, in order:
    the account owner, or acts on their own behalf for their own account.
    Retention covers the account and its shelf and private-world state subject
    to independent erasures. The other decision erases the account.
-   An account already covered by a collected account erasure record is
+   A restored account already covered by a collected account erasure record is
    a pre-decided fact: replay enforces it, and no decision may retain or
    designate it. The restore records an automatic attestation row for it
    with decision `replayed`, carrying the same window bounds, inventory,
@@ -189,10 +189,10 @@ The scripted restore procedure, in order:
    the script writes erasure records for every erase-decided account and replays all
    collected erasures, including independent canonical-novel records. Before
    starting services, the operator must establish sufficient independent
-   evidence of canonical-novel erasures in the residual window, such as a
-   verified newer erasure export supplied with `--newer-artifact`. Keep services
-   stopped if the evidence is incomplete. The script replays the collected
-   records. The account decision file supplies no canonical erasure evidence.
+   evidence covering canonical-novel erasures in the remaining window. To
+   supply a newer artifact, pass its verified manifest to `--newer-artifact`.
+   Keep services stopped if the evidence is incomplete. The account decision
+   file supplies no canonical erasure evidence.
    Missing, duplicate, or unknown account decisions block restore.
    **Erased subjects must never be served.** The restored database records each
    decision with
@@ -284,7 +284,7 @@ triggers. Canonical novels are shared, so account deletion removes that user's
 shelf and private world without deleting the canonical asset; canonical-novel
 deletion is a separate explicit operation. A record's
 identifying payload is limited to the subject type and UUIDs (for novels,
-the recorded source-owner UUID as well, so the deterministic retained-source object
+the uploader UUID as well, so the deterministic retained-source object
 key `source-files/{user_id}/{novel_id}` can be reconstructed); its
 operational bookkeeping fields — deletion time, retained-source marker,
 re-queue stamp — contain no content, no email, and no derived data.

@@ -2117,7 +2117,7 @@ The authoritative PostgreSQL database is recoverable under the versioned policy 
 
 1. Deleting a user or a novel MUST write a durable erasure record in the same database
    transaction as the authoritative delete. The record's identifying payload is limited to
-   subject type and UUIDs (including the user UUID in a novel's retained-source key); its operational
+   subject type and UUIDs (including the uploader UUID for a canonical novel); its operational
    bookkeeping fields — deletion time, retained-source marker, re-queue stamp — MUST NOT carry
    source text, message content, profile data, or credentials. Records MUST be written for
    every account and canonical-novel deletion path and MUST survive the deletion. Account
@@ -2148,10 +2148,11 @@ The authoritative PostgreSQL database is recoverable under the versioned policy 
    sanctioned continuation is attest-or-erase: every restored account not already covered by
    a collected account erasure record receives a decision to retain the account and its private
    state subject to independent erasures, or to erase the account. Missing, duplicate, or
-   unknown account decisions MUST prevent completion. No decision MAY name an account covered
-   by a collected account erasure record. Replay enforces that record and restore records an
-   automatic `replayed` attestation row for the account. Erasure records are written and replayed for every
-   erase-decided account before services start. Collected canonical-novel erasures apply
+   unknown account decisions MUST prevent completion. A decision MUST NOT name an account
+   covered by a collected account erasure record. Replay enforces that record. Restore records
+   an automatic `replayed` attestation row for each covered account in the restored data.
+   Erasure records are written and replayed for every erase-decided account before services
+   start. Collected canonical-novel erasures apply
    independently of account decisions. In a disaster restore, the operator MUST establish
    sufficient independent evidence of canonical-novel erasures in the residual window and
    MUST keep services stopped if that evidence is incomplete. Account decisions cannot

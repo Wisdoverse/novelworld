@@ -202,7 +202,7 @@ class RestorePreflight(unittest.TestCase):
                                 env=dict(self.env, POSTGRES_CONTAINER=target,
                                          RESTORE_TEST_SCENARIO=scenario, RESTORE_TEST_LOG=str(log),
                                          RESTORE_TEST_FAILURE=failure,
-                                 RESTORE_TEST_DISASTER=str(manifest is not None)),
+                                         RESTORE_TEST_DISASTER=str(manifest is not None)),
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         calls, stages = zip(*(json.loads(line) for line in log.read_text().splitlines()))
         return result, calls, tuple(stage for stage in stages if stage), env_file, original
@@ -259,11 +259,15 @@ class RestorePreflight(unittest.TestCase):
                      f" VALUES ('user', '{user}', '{user}')"
                      " ON CONFLICT (subject_type, subject_id) DO NOTHING;" for user in erased],
                 )
+                attestations = [line for line in sql.splitlines()
+                                if line.startswith("INSERT INTO public.restore_attestations")]
+                self.assertEqual(len(attestations), 3)
                 for account, decision in (
                     (covered, "replayed"), (keep, "erase" if keep in erased else "retain"),
                     (drop, "erase"),
                 ):
-                    self.assertIn(f"VALUES ('{account}', '{decision}',", sql)
+                    self.assertTrue(any(f"VALUES ('{account}', '{decision}'," in line
+                                        for line in attestations))
                 promotion = f"UPDATE public.users SET role = 'admin' WHERE id = '{keep}';"
                 self.assertEqual(promotion in sql, name == "promote")
 

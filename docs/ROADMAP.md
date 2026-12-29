@@ -322,8 +322,9 @@ Scope:
   refuses to complete by default and may continue only through
   attest-or-erase: every restored account receives a durably recorded
   decision to retain the account and its private state subject to independent
-  erasures or to erase the account. A collected account erasure gets an
-  automatic replayed record. Missing decisions block completion. Collected
+  erasures or to erase the account. An account in the restored data already
+  covered by an erasure record gets an automatic replayed record. Missing
+  decisions block completion. Collected
   canonical-novel erasures apply independently. The operator keeps services
   stopped if the canonical erasure evidence is incomplete. The declared backup
   retention ceiling bounds how stale a restorable backup and its embedded
