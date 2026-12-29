@@ -170,4 +170,50 @@ example : (run {} [.entered 1, .entered 2, .left 1 .unwound]).map Metrics.active
 example : methodLabel "get" = "OTHER" := by decide
 example : pathLabel none "/caller-controlled/1" = "unmatched" := by decide
 
+namespace Readiness
+
+structure Bits where
+  user : Bool
+  novel : Bool
+  agent : Bool
+  narrative : Bool
+
+def ready (bits : Bits) : Bool :=
+  bits.user && bits.novel && bits.agent && bits.narrative
+
+theorem ready_iff_all (bits : Bits) :
+    ready bits = true ↔
+      bits.user = true ∧ bits.novel = true ∧ bits.agent = true ∧ bits.narrative = true := by
+  simp [ready, and_assoc]
+
+structure Snapshot where
+  published : Nat
+  bits : Bits
+
+def select (ttl now : Nat) (old refreshed : Snapshot) : Snapshot :=
+  if now - old.published < ttl then old else refreshed
+
+theorem expired_uses_refresh (ttl now : Nat) (old refreshed : Snapshot)
+    (expired : ttl ≤ now - old.published) :
+    select ttl now old refreshed = refreshed := by
+  simp [select, Nat.not_lt.mpr expired]
+
+theorem fresh_keeps_sample (ttl now : Nat) (old refreshed : Snapshot)
+    (fresh : now - old.published < ttl) :
+    select ttl now old refreshed = old := by
+  simp [select, fresh]
+
+theorem earlier_sample_can_be_older (sample published now : Nat)
+    (earlier : sample < published) (publishedBeforeNow : published ≤ now) :
+    now - published < now - sample := by
+  omega
+
+example :
+    let cached := Snapshot.mk 2 ⟨true, true, true, true⟩
+    let current := Snapshot.mk 3 ⟨false, true, true, true⟩
+    ready (select 2 3 cached current).bits = true ∧ ready current.bits = false :=
+  by decide
+
+end Readiness
+
 end OpsGateway

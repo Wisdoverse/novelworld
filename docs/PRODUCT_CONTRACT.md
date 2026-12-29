@@ -232,6 +232,10 @@ or verify that its request is still unresolved. The reader then keeps the
 confirmation status and checks again through read-only polling. The visible
 world keeps control of the recovery key while it shows an active turn or
 pending projection.
+A late foreground world read cannot replace the cached turn or admitted
+source chapter with a lower value on the same owned player timeline.
+Equal turn and source values still allow new recovery state to appear.
+
 Confirmation never reserves a turn or calls a provider. A separate explicit
 same-key resume preserves recovery for crashed or unreserved actions and
 remains subject to mutation/progress locks.

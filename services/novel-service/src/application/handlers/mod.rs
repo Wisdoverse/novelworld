@@ -4857,6 +4857,7 @@ mod reading_progress_handler_tests {
     struct CallLog {
         entries: Arc<Mutex<Vec<String>>>,
         renewals: Arc<Mutex<VecDeque<Result<bool>>>>,
+        checkpoint_saved: Arc<tokio::sync::Notify>,
     }
 
     impl CallLog {
@@ -5195,6 +5196,7 @@ mod reading_progress_handler_tests {
                 .lock()
                 .unwrap()
                 .push(checkpoint.extraction_json.to_owned());
+            self.calls.checkpoint_saved.notify_one();
             Ok(true)
         }
         async fn insert_import(&self, model: &CanonStoryModel, attempt: i64) -> Result<bool> {
@@ -6495,6 +6497,155 @@ mod reading_progress_handler_tests {
                 calls.assert_eq(&["canon", "find-checkpoint"]);
             }
             result
+        }
+
+        const SCAN_ORDER_EVENTS: [&str; 3] = [
+            "Tessa opened the outer gate.",
+            "Tessa raised the bridge.",
+            "Tessa sealed the keep.",
+        ];
+
+        #[derive(Default)]
+        struct GatedCanonScan {
+            releases: [tokio::sync::Notify; 3],
+            grouping: Mutex<Option<serde_json::Value>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmPort for GatedCanonScan {
+            async fn chat_json(&self, _: Uuid, task: NovelLlmTask, prompt: &str) -> Result<String> {
+                assert!(matches!(task, NovelLlmTask::CanonExtraction));
+                if let Some((_, input)) = prompt.split_once("\nSELECTION_INPUT:\n") {
+                    let mut grouping = self.grouping.lock().unwrap();
+                    assert!(grouping.is_none());
+                    *grouping = Some(serde_json::from_str(input)?);
+                    return Ok(r#"{"groups":[[0],[1],[2]]}"#.into());
+                }
+                assert!(
+                    !prompt.contains("CORRECTION REQUIRED"),
+                    "invalid scripted chunk"
+                );
+                let index = SCAN_ORDER_EVENTS
+                    .iter()
+                    .position(|excerpt| prompt.contains(excerpt))
+                    .expect("chunk includes its original marker");
+                self.releases[index].notified().await;
+                let mut reply: serde_json::Value =
+                    serde_json::from_str(&canon_response(SCAN_ORDER_EVENTS[index])?)?;
+                reply["events"][0]["summary"] = SCAN_ORDER_EVENTS[index].into();
+                if index != 2 {
+                    reply["ending"] = serde_json::Value::Null;
+                }
+                Ok(reply.to_string())
+            }
+        }
+
+        #[tokio::test]
+        async fn canon_scan_restores_source_order_after_unordered_checkpoints() {
+            for order in [[0, 1, 2], [1, 0, 2]] {
+                let novel = pending_novel();
+                let mut source = String::new();
+                for excerpt in &SCAN_ORDER_EVENTS[..2] {
+                    source.push_str(excerpt);
+                    source.push_str(&"x".repeat(16_000 - excerpt.len()));
+                }
+                source.push_str(SCAN_ORDER_EVENTS[2]);
+                let chapters = [Chapter::new(novel.id, 1, None, source)];
+                let characters = [Character::new(
+                    novel.id,
+                    "Tessa".into(),
+                    CharacterRole::Protagonist,
+                )];
+                let claim = ImportClaim {
+                    novel_id: novel.id,
+                    user_id: novel.user_id,
+                    stage: ImportStage::Enriched,
+                    attempt: 2,
+                };
+                let (mut handler, calls) = command_handler(novel.clone(), Vec::new());
+                let llm = Arc::new(GatedCanonScan::default());
+                let canon = Arc::new(TestCanonStoryModelRepository {
+                    expect_latest: true,
+                    expected_import_attempt: Some(claim.attempt),
+                    saved_checkpoints: Mutex::default(),
+                    model: Mutex::new(None),
+                    calls: calls.clone(),
+                });
+                let handler = Arc::get_mut(&mut handler).unwrap();
+                handler.llm = llm.clone();
+                handler.canon_repo = canon.clone();
+                handler.novel_repo = Arc::new(TestNovelRepository {
+                    expected_completion_attempt: Some(claim.attempt),
+                    novel: novel.clone(),
+                    readers: HashSet::new(),
+                    calls,
+                });
+                let mut scan = Box::pin(handler.complete_canon_async(
+                    &novel,
+                    &chapters,
+                    &characters,
+                    &claim,
+                    Arc::new(ImportLlmDispatchBudget::new(4)),
+                ));
+                for (completed, &index) in order[..2].iter().enumerate() {
+                    llm.releases[index].notify_one();
+                    tokio::select! {
+                        result = &mut scan => panic!("scan ended before checkpoint {index}: {result:?}"),
+                        saved = tokio::time::timeout(
+                            std::time::Duration::from_secs(2), canon.calls.checkpoint_saved.notified(),
+                        ) => saved.expect("released chunk checkpoint"),
+                    }
+                    let checkpoints = canon.saved_checkpoints.lock().unwrap();
+                    assert_eq!(checkpoints.len(), completed + 1);
+                    let saved: canon_story_extractor::ChunkExtraction =
+                        serde_json::from_str(&checkpoints[completed]).unwrap();
+                    assert_eq!(saved.events[0].evidence.excerpt, SCAN_ORDER_EVENTS[index]);
+                    assert!(llm.grouping.lock().unwrap().is_none());
+                }
+                llm.releases[2].notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(2), scan)
+                    .await
+                    .expect("final chunk and grouping")
+                    .unwrap();
+                let checkpoints = canon.saved_checkpoints.lock().unwrap();
+                assert_eq!(
+                    checkpoints.len(),
+                    4,
+                    "three chunks and one grouping checkpoint"
+                );
+                let last: canon_story_extractor::ChunkExtraction =
+                    serde_json::from_str(&checkpoints[2]).unwrap();
+                assert_eq!(last.events[0].evidence.excerpt, SCAN_ORDER_EVENTS[2]);
+                let grouping = llm.grouping.lock().unwrap();
+                let groups = grouping.as_ref().unwrap()["source_chunks"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(groups.len(), 3);
+                let model = canon.model.lock().unwrap();
+                let events = &model.as_ref().unwrap().content.events;
+                assert_eq!(events.len(), 3);
+                for (index, excerpt) in SCAN_ORDER_EVENTS.into_iter().enumerate() {
+                    let chunk = &groups[index];
+                    assert_eq!(chunk["chapter_number"], 1);
+                    assert_eq!(
+                        chunk["chunk_index"], index,
+                        "grouping source order for {order:?}"
+                    );
+                    assert_eq!(chunk["candidates"][0]["index"], index);
+                    assert_eq!(chunk["candidates"][0]["summary"], excerpt);
+                    assert_eq!(chunk["candidates"][0]["evidence_excerpt"], excerpt);
+                    assert_eq!(events[index].id, format!("event-{}", index + 1));
+                    assert_eq!(events[index].sequence, i32::try_from(index).unwrap() + 1);
+                    assert_eq!(events[index].summary, excerpt);
+                    assert_eq!(
+                        events[index].evidence.provenance,
+                        [SourceCitation {
+                            chapter_number: 1,
+                            excerpt: excerpt.into(),
+                        }]
+                    );
+                }
+            }
         }
 
         #[tokio::test]
