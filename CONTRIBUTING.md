@@ -514,6 +514,10 @@ python3 tests/e2e/diagnostic_budget_lifecycle.py \
   --client-binary target/debug/examples/diagnostic_budget_driver
 ```
 
+Set the mode explicitly when a unit test needs a directory to be public.
+The cold-report test checks the rejection code before inventory or evidence
+writes.
+
 Images are fetched before isolation. The fixture packages the four normal
 service binaries (from the same directory as `--owner-binary`) without source
 or credentials, uses a temporary loopback-only registry for real repository
