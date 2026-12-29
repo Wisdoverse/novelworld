@@ -275,3 +275,20 @@ implementation boundaries.
 
 [Whole-event source authority](./WorldAuthority.md) covers the earlier Novel
 projection that supplies source definitions and events to this admission step.
+
+## Series source draft prefill
+
+[WorldDraftLocale.lean](./WorldDraftLocale.lean) also models
+[`fillSourceBackground`](../../frontend/src/features/novel-world-series/ui/WorldSeriesDialog.tsx)
+at `78e55dca3e674431849724c21dbc1979c17e6846`. The two laws describe a
+response in the same mounted dialog. The scope flag represents the current
+principal and create mode. The source must still match the request, and the
+current text must equal the text captured at dispatch. Editing and then
+restoring the original text satisfies that equality. The model tracks
+current text and selection values, with no edit history.
+
+From `frontend`, run
+`pnpm test src/features/novel-world-series/ui/WorldSeriesDialog.test.tsx`.
+The held-response test varies source and text independently and verifies
+that an eligible response fills the field without creating or confirming
+a series. The model does not cover navigation, authentication, or storage.
