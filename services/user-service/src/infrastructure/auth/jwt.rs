@@ -22,12 +22,12 @@ pub struct JwtService {
 }
 
 impl JwtService {
-    pub fn new(secret: &str, access_token_expiry: i64) -> Self {
-        Self {
-            encoding_key: EncodingKey::from_secret(secret.as_bytes()),
-            decoding_key: DecodingKey::from_secret(secret.as_bytes()),
+    pub fn new(secret: &str, access_token_expiry: i64) -> Result<Self> {
+        Ok(Self {
+            encoding_key: EncodingKey::from_secret(secret.as_bytes())?,
+            decoding_key: DecodingKey::from_secret(secret.as_bytes())?,
             access_token_expiry,
-        }
+        })
     }
 
     pub fn generate_token(&self, user_id: Uuid, email: &str, role: &str) -> Result<String> {

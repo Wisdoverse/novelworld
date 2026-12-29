@@ -1,5 +1,5 @@
 #![allow(dead_code, unused_imports)]
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{extract::Request, middleware, middleware::Next, response::Response};
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
@@ -161,7 +161,10 @@ async fn run_body(provision: bool) -> Result<()> {
             std::env::var("LLM_API_KEY").unwrap_or_default(),
         );
 
-        let jwt = Arc::new(JwtService::new(&jwt_secret, access_token_expiry));
+        let jwt = Arc::new(
+            JwtService::new(&jwt_secret, access_token_expiry)
+                .context("Failed to initialize JWT keys")?,
+        );
         let user_repo = Arc::new(PgUserRepository::new(pool.clone(), &runtime_config_key)?);
         // Prove the root key can decrypt retained configuration before this
         // process advertises readiness or accepts traffic.
