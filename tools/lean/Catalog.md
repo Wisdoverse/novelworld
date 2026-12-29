@@ -18,22 +18,26 @@ together. Revert the models and this guide together.
 ## Canon chunk recovery
 
 [Novel checks the exact checkpoint key and source](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/infrastructure/persistence/canon_story_model_pg_repo.rs#L96-L122).
-[Extraction uses one parse and character validation path for both inputs](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/application/handlers/mod.rs#L2806-L2940).
+[Extraction uses one parse and character validation path for both inputs](https://github.com/Wisdoverse/novelworld/blob/13c7160cb078b137ef1545698903d379930ae194/services/novel-service/src/application/handlers/mod.rs#L2877-L3001).
 `CatalogCheckpoint` models a single chunk after admission and a successful
 lookup. A candidate represents parsed evidence after repair. The parser's
 other shape and evidence checks are summarized in `shapeValid`. Canonical
 character keys must be distinct. Event reference tokens stand for resolved
 owners, with unknown or ambiguous references omitted and repeats removed.
-The same input and character set yield the same validation for both paths. A current, accepted
-checkpoint bypasses generation. Invalid evidence can be replaced only after
-a fresh accepted response. Save represents reaching the save request.
-Serialization, fenced persistence and errors from the repository have
-separate runtime checks.
+A current, accepted checkpoint bypasses generation. An invalid checkpoint
+starts the same three-call path as a miss. Save represents reaching the save
+request. Serialization, fencing, and repository errors have separate checks.
 
-A rejected response spends one of three application calls. The fourth reply
-remains unread after three rejections. A transport error terminates even
-when fuel and responses remain. The model tracks application calls. Physical
-transport retry and import-wide dispatch accounting occur in other layers.
+`first_accepted_iff` characterizes a save by a rejected-only prefix shorter
+than the call allowance, the accepted response, and the exact unread suffix.
+A transport error stops generation. Three rejections leave the fourth reply
+unread. The model captures application calls. The #1094 handler checks also
+compare exact prompts, remaining import budget, and wrapped errors on mixed
+syntax, shape, evidence, and transport histories. The matrix retains all
+three evidence payloads and their original combinations. It checks each
+correction against the original prompt and the immediately preceding reason.
+Physical transport retries and import-wide dispatch accounting occur in
+other layers.
 
 ```sh
 cargo test --locked -p novel-service --lib canon_chunk_
@@ -154,6 +158,7 @@ examples where the backfill emits different pieces.
 | Fault in a disposable model copy | Check that rejects it |
 | --- | --- |
 | Allow a fourth validation call | The rejected checkpoint with three failed replies and a good unread fourth reply |
+| Consume a reply after accepting or choose a later successful reply | The stale checkpoint with two distinct successful replies and the second still unread |
 | Allow a new alias claim to clear ambiguity | `conflict_survives_insertions` |
 | Accept a later-chapter or unattested name in chapter one | The mixed-evidence example |
 | Fall back to an older row when the latest is malformed | The three row-outcome example |
