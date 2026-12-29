@@ -2,7 +2,7 @@ import Init
 
 namespace NovelWorld.WorldActors
 
-def admit [DecidableEq α] (eligible : α → Prop) [DecidablePred eligible]
+def selectCandidate [DecidableEq α] (eligible : α → Prop) [DecidablePred eligible]
     (cap : Nat) (chosen : List α) (candidate : α) : List α :=
   if chosen.length < cap ∧ eligible candidate ∧ candidate ∉ chosen then
     chosen ++ [candidate]
@@ -11,12 +11,12 @@ def admit [DecidableEq α] (eligible : α → Prop) [DecidablePred eligible]
 def Valid (eligible : α → Prop) (cap : Nat) (chosen : List α) : Prop :=
   chosen.length ≤ cap ∧ chosen.Nodup ∧ ∀ id ∈ chosen, eligible id
 
-theorem admit_preserves [DecidableEq α] (eligible : α → Prop) [DecidablePred eligible]
+theorem selectCandidate_preserves [DecidableEq α] (eligible : α → Prop) [DecidablePred eligible]
     (cap : Nat) (chosen : List α) (candidate : α)
     (valid : Valid eligible cap chosen) :
-    Valid eligible cap (admit eligible cap chosen candidate) := by
+    Valid eligible cap (selectCandidate eligible cap chosen candidate) := by
   obtain ⟨bound, unique, living⟩ := valid
-  unfold admit
+  unfold selectCandidate
   split
   · rename_i h
     obtain ⟨space, allowed, fresh⟩ := h
@@ -33,12 +33,12 @@ theorem admit_preserves [DecidableEq α] (eligible : α → Prop) [DecidablePred
 
 theorem scan_preserves [DecidableEq α] (eligible : α → Prop) [DecidablePred eligible]
     (cap : Nat) (chosen candidates : List α) (valid : Valid eligible cap chosen) :
-    Valid eligible cap (candidates.foldl (admit eligible cap) chosen) := by
+    Valid eligible cap (candidates.foldl (selectCandidate eligible cap) chosen) := by
   induction candidates generalizing chosen with
   | nil => exact valid
-  | cons id ids ih => exact ih _ (admit_preserves eligible cap chosen id valid)
+  | cons id ids ih => exact ih _ (selectCandidate_preserves eligible cap chosen id valid)
 
-example : ([1, 2, 3, 4, 5].foldl (admit (fun (_ : Nat) => True) 4) []) = [1, 2, 3, 4] :=
+example : ([1, 2, 3, 4, 5].foldl (selectCandidate (fun (_ : Nat) => True) 4) []) = [1, 2, 3, 4] :=
   by decide
 
 end NovelWorld.WorldActors
