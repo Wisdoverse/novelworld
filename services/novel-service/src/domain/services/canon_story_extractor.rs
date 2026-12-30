@@ -396,6 +396,16 @@ pub fn build_event_selection_prompt(
     novel_title: &str,
     chunks: &[(CanonSourceChunk, ChunkExtraction)],
 ) -> Option<String> {
+    // The eight candidate keys, their quotes, and colons need at least 100 bytes.
+    const MIN_CANDIDATE_BYTES: usize = 100;
+    let event_count: usize = chunks
+        .iter()
+        .map(|(_, extraction)| extraction.events.len())
+        .sum();
+    if !(2..=MAX_EVENT_SELECTION_PROMPT_BYTES / MIN_CANDIDATE_BYTES).contains(&event_count) {
+        return None;
+    }
+
     let mut source_chunks = Vec::new();
     let mut offset = 0usize;
     for (chunk, extraction) in chunks {
@@ -421,9 +431,6 @@ pub fn build_event_selection_prompt(
                 "candidates": candidates,
             }));
         }
-    }
-    if offset <= 1 {
-        return None;
     }
     let input = serde_json::json!({
         "novel": novel_title.chars().take(500).collect::<String>(),
@@ -2910,6 +2917,28 @@ mod tests {
         assert_eq!(chunks[0].1.events[0].summary.chars().count(), 1_100);
         assert_eq!(chunks[0].1.events[1].summary.chars().count(), 1_100);
         assert_eq!(chunks[0].1.events[1].caused_by, vec![0]);
+    }
+
+    #[test]
+    fn event_selection_count_bound_uses_emitted_keys_and_counts_events() {
+        let mut chunks = event_selection_layout([1, 0, 1]);
+        let empty = chunks[1].clone();
+        chunks.resize(161, empty);
+        let prompt = build_event_selection_prompt("Novel", &chunks).unwrap();
+        let (_, json) = prompt.split_once("SELECTION_INPUT:\n").unwrap();
+        assert_event_selection_input(json, &chunks, &[(0, 0), (2, 0)]);
+        let input: serde_json::Value = serde_json::from_str(json).unwrap();
+        for source in input["source_chunks"].as_array().unwrap() {
+            for event in source["candidates"].as_array().unwrap() {
+                let fields = event.as_object().unwrap();
+                assert!(fields.keys().map(|key| key.len() + 3).sum::<usize>() >= 100);
+            }
+        }
+
+        for count in [160, 161, 256] {
+            let chunks = event_selection_layout([0, count, 0]);
+            assert!(build_event_selection_prompt("Novel", &chunks).is_none());
+        }
     }
 
     #[test]

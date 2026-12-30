@@ -510,6 +510,14 @@ original samples. The difference measures the observation path under shared
 local load. It cannot isolate a network hop or establish a product speedup,
 live-provider performance, or qualification.
 
+[Local measurement #1074](https://github.com/Wisdoverse/novelworld/issues/1074)
+could not attribute the direct path's latency to individual phases. In
+scored batch 3, lane 7, the mock provider's recorded duration exceeded the
+caller's generation span. The instrumented arm stopped after 144 checks,
+before saving the overrun size. A loopback test showed that the caller can
+finish before the mock records its response. The remaining 14 positions
+were descriptive controls only. They cannot restore the comparison.
+
 The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
 used release services from `9ef74fb` and an observing proxy between Narrative
 and Novel. Each batch opened eight fresh timelines. The run excluded one
@@ -667,6 +675,12 @@ identical prompts. All four full-question pairs at chapter 400 fell back
 on both sides. The fixed-delay first-content target of 0.826 s remains below
 the 1.000 s provider hold.
 [Single-word ranking trial #1051](https://github.com/Wisdoverse/novelworld/issues/1051).
+
+The [bounded score pilot #1053](https://github.com/Wisdoverse/novelworld/issues/1053)
+reduced content similarity calls from 4,001 to one for the full question.
+At chapter 400, seven of eight requests returned grounded context. The
+unscored replay passed all eight. The original fallback stopped the trial
+before scoring. Keep the #1045 SQL and two-second client deadline.
 
 ### Decision rule
 
