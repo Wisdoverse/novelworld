@@ -1137,6 +1137,12 @@ attachment is the current reuse path; replacing a failed shelf entry must
 preserve terminal import history and use a separately authorized successful
 import/attachment followed by supported shelf removal.
 
+The Agent Service PostgreSQL readiness probe uses one statement with a
+two-second deadline in either cache mode. The chat and summary reads allow
+empty tables. Readiness also requires exact matches for the revision and
+persona columns, validated check constraints, and unique indexes. After an
+upgrade or restore, compare schema mismatches with the shipped migrations.
+
 ### Advanced D20 entry reports unavailable
 
 The [Novel client test](../services/narrative-service/src/infrastructure/http/novel_client.rs)
