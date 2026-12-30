@@ -229,7 +229,7 @@ identity switch, world entry or concurrent winner can remove the opportunity
 to dispatch again after a contract rejection. Separate reads can still race,
 and this scope covers dispatch admission and count. Final publication,
 transport retries, and provider semantic quality are outside this model. See
-[`get_branch_node_within_deadline`](../../services/narrative-service/src/application/handlers/mod.rs#L2418-L2573),
+[`get_branch_node_within_deadline`](../../services/narrative-service/src/application/handlers/mod.rs#L2421-L2576),
 [the contract parser](../../services/narrative-service/src/domain/services/narrative_engine.rs#L42-L80),
 and [the LLM adapter](../../services/narrative-service/src/infrastructure/llm/mod.rs#L31-L44).
 
