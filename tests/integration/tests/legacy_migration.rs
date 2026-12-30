@@ -2,6 +2,7 @@ mod common;
 
 use agent_service::domain::ports::ReadinessProbe;
 use agent_service::infrastructure::persistence::PgReadinessProbe;
+use common::fixture_write;
 use common::{connect_test_pool, db_url};
 use narrative_service::{
     domain::ports::ReadinessProbe as NarrativeReadinessPort,
@@ -455,17 +456,13 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
 
     let user = uuid::Uuid::new_v4();
     let novel = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, 'lore-replay@test.invalid', 'test-hash')")
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Lore replay')")
-        .bind(novel)
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "INSERT INTO users (id, email, password_hash) VALUES ($1, 'lore-replay@test.invalid', 'test-hash')", user);
+    fixture_write!(
+        &pool,
+        "INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Lore replay')",
+        novel,
+        user
+    );
 
     // Each case is chapter content and its exact (chunk_index, character count) output.
     let cases: Vec<(String, Vec<(i32, usize)>)> = vec![
@@ -496,16 +493,14 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
     let mut chapters = Vec::new();
     for (number, (content, _)) in cases.iter().enumerate() {
         let chapter = uuid::Uuid::new_v4();
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "INSERT INTO chapters (id, novel_id, chapter_number, content) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(chapter)
-        .bind(novel)
-        .bind(number as i32 + 1)
-        .bind(content)
-        .execute(&pool)
-        .await
-        .unwrap();
+            chapter,
+            novel,
+            number as i32 + 1,
+            content
+        );
         chapters.push(chapter);
     }
 
@@ -549,27 +544,23 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
 
     // A chapter that keeps at least one chunk is outside the backfill.
     let partial = chapters[11];
-    sqlx::query("DELETE FROM chapter_chunks WHERE chapter_id = $1 AND chunk_index = 1")
-        .bind(partial)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE chapter_chunks SET content = 'stale chunk' WHERE chapter_id = $1 AND chunk_index = 0")
-        .bind(partial)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "DELETE FROM chapter_chunks WHERE chapter_id = $1 AND chunk_index = 1",
+        partial
+    );
+    fixture_write!(&pool, "UPDATE chapter_chunks SET content = 'stale chunk' WHERE chapter_id = $1 AND chunk_index = 0", partial);
     let reset = chapters[10];
     let reset_ids: Vec<uuid::Uuid> = chunk_rows(&pool, reset)
         .await
         .iter()
         .map(|row| row.0)
         .collect();
-    sqlx::query("DELETE FROM chapter_chunks WHERE chapter_id = $1")
-        .bind(reset)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "DELETE FROM chapter_chunks WHERE chapter_id = $1",
+        reset
+    );
     let mut survivor_cases = Vec::new();
     for mask in 0..8 {
         let chapter = uuid::Uuid::new_v4();
@@ -579,16 +570,14 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
             pieces.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
             [0, 1, 2]
         );
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "INSERT INTO chapters (id, novel_id, chapter_number, content) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(chapter)
-        .bind(novel)
-        .bind(13 + mask)
-        .bind(source)
-        .execute(&pool)
-        .await
-        .unwrap();
+            chapter,
+            novel,
+            13 + mask,
+            source
+        );
 
         let mut original_ids = Vec::new();
         let mut survivors = Vec::new();
@@ -596,20 +585,9 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
             let id = uuid::Uuid::new_v4();
             let stale = format!("stale mask {mask}, index {index}");
             original_ids.push(id);
-            sqlx::query("INSERT INTO chapter_chunks (id, chapter_id, chunk_index, content) VALUES ($1, $2, $3, $4)")
-                .bind(id)
-                .bind(chapter)
-                .bind(index)
-                .bind(&stale)
-                .execute(&pool)
-                .await
-                .unwrap();
+            fixture_write!(&pool, "INSERT INTO chapter_chunks (id, chapter_id, chunk_index, content) VALUES ($1, $2, $3, $4)", id, chapter, index, &stale);
             if mask & (1 << index) == 0 {
-                sqlx::query("DELETE FROM chapter_chunks WHERE id = $1")
-                    .bind(id)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+                fixture_write!(&pool, "DELETE FROM chapter_chunks WHERE id = $1", id);
             } else {
                 survivors.push((id, *index, stale));
             }
@@ -688,11 +666,7 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
         uuid::Uuid::from_u128(0x000000000000000000000000000000a4),
         uuid::Uuid::from_u128(0x000000000000000000000000000000a5),
     ];
-    sqlx::query("INSERT INTO public.users (id, email, password_hash) VALUES ($1, 'progress-replay@test.invalid', 'test-hash')")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "INSERT INTO public.users (id, email, password_hash) VALUES ($1, 'progress-replay@test.invalid', 'test-hash')", user_id);
 
     let novel_rows = [
         ("pending source", "pending", "creative", None),
@@ -744,57 +718,37 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
                 }),
         );
     for (novel_id, title, status, deviation_mode, parse_error, has_chapter, current) in cases {
-        sqlx::query(
-            "INSERT INTO public.novels \
+        fixture_write!(&pool, "INSERT INTO public.novels \
              (id, user_id, title, total_chapters, status, parse_error, deviation_mode, original_file_key) \
-             VALUES ($1, $2, $3, 0, $4::public.novel_status, $5, $6::public.deviation_mode, $7)",
-        )
-        .bind(novel_id)
-        .bind(user_id)
-        .bind(title)
-        .bind(status)
-        .bind(parse_error)
-        .bind(deviation_mode)
-        .bind(format!("source-files/progress-replay/{novel_id}.txt"))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO public.user_novels (user_id, novel_id) VALUES ($1, $2)")
-            .bind(user_id)
-            .bind(novel_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
+             VALUES ($1, $2, $3, 0, $4::public.novel_status, $5, $6::public.deviation_mode, $7)", novel_id, user_id, title, status, parse_error, deviation_mode, format!("source-files/progress-replay/{novel_id}.txt"));
+        fixture_write!(
+            &pool,
+            "INSERT INTO public.user_novels (user_id, novel_id) VALUES ($1, $2)",
+            user_id,
+            novel_id
+        );
+        fixture_write!(
+            &pool,
             "INSERT INTO public.characters (id, novel_id, name) \
              VALUES (uuid_generate_v4(), $1, $2)",
-        )
-        .bind(novel_id)
-        .bind(format!("\tLegacy reader {title}\t"))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
+            novel_id,
+            format!("\tLegacy reader {title}\t")
+        );
+        fixture_write!(
+            &pool,
             "INSERT INTO public.reading_progress \
              (id, user_id, novel_id, current_chapter, reader_identity, reader_identity_type, \
               reader_character_id, deviation_mode, last_read_at, created_at) \
              VALUES (uuid_generate_v4(), $1, $2, $5, $3, 'self', NULL, $4::public.deviation_mode, \
                      '2025-01-02 03:04:05+00', '2024-01-02 03:04:05+00')",
-        )
-        .bind(user_id)
-        .bind(novel_id)
-        .bind(format!("\tReader for {title}\t"))
-        .bind(deviation_mode)
-        .bind(current)
-        .execute(&pool)
-        .await
-        .unwrap();
+            user_id,
+            novel_id,
+            format!("\tReader for {title}\t"),
+            deviation_mode,
+            current
+        );
         if has_chapter {
-            sqlx::query("INSERT INTO public.chapters (novel_id, chapter_number, title, content) VALUES ($1, 1, 'Legacy chapter', 'Chapter body')")
-                .bind(novel_id)
-                .execute(&pool)
-                .await
-                .unwrap();
+            fixture_write!(&pool, "INSERT INTO public.chapters (novel_id, chapter_number, title, content) VALUES ($1, 1, 'Legacy chapter', 'Chapter body')", novel_id);
         }
         let (job_status, attempt, failure) = match status {
             "pending" => ("pending", 0_i64, None),
@@ -802,19 +756,17 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
             "error" => ("failed", 3, Some("budget_exhausted")),
             _ => unreachable!(),
         };
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "INSERT INTO public.novel_import_jobs \
              (novel_id, stage, status, attempt, lease_expires_at, failure_code) \
              VALUES ($1, 'source', $2, $3, CASE WHEN $2 = 'in_progress' \
                      THEN '2035-01-01 00:00:00+00'::timestamptz ELSE NULL END, $4)",
-        )
-        .bind(novel_id)
-        .bind(job_status)
-        .bind(attempt)
-        .bind(failure)
-        .execute(&pool)
-        .await
-        .unwrap();
+            novel_id,
+            job_status,
+            attempt,
+            failure
+        );
     }
 
     let covered_cases: i64 = sqlx::query_scalar(
@@ -830,16 +782,14 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
 
     // A restored legacy record can have 120 actual chapters while its advertised
     // total remains zero. It is not safe to infer or rewrite that user's progress.
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO public.chapters (novel_id, chapter_number, title, content) \
          SELECT $1, series.number, format('Legacy chapter %s', series.number), \
                 format('Chapter body %s', series.number) \
          FROM generate_series(1, 120) AS series(number)",
-    )
-    .bind(novel_ids[3])
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_ids[3]
+    );
     let anomalous_source: (i32, i64, String, i64, Option<String>) = sqlx::query_as(
         "SELECT novel.total_chapters, COUNT(chapter.id), novel.status::text, job.attempt, job.failure_code \
          FROM public.novels AS novel \
@@ -860,12 +810,12 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
     // Keep the uploader alive while detaching one novel from their shelf. A
     // later replay must not mistake an intentionally absent relation for a
     // first-time adoption and recreate it.
-    sqlx::query("DELETE FROM public.user_novels WHERE user_id = $1 AND novel_id = $2")
-        .bind(user_id)
-        .bind(novel_ids[3])
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "DELETE FROM public.user_novels WHERE user_id = $1 AND novel_id = $2",
+        user_id,
+        novel_ids[3]
+    );
     let uploader_exists: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.users WHERE id = $1)")
             .bind(user_id)
@@ -915,10 +865,7 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
 
     // An existing but intentionally empty shelf is still an established
     // state; replay must not infer that it needs first-adoption backfill.
-    sqlx::query("DELETE FROM public.user_novels")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM public.user_novels");
     let empty_shelves_before = user_novels_json_hash(&pool).await;
     let shelf_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.user_novels")
         .fetch_one(&pool)
@@ -987,13 +934,8 @@ async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
         .unwrap();
     for with_chapter in [false, true] {
         if with_chapter {
-            sqlx::query(
-                "INSERT INTO public.chapters (id, novel_id, chapter_number) VALUES \
-                 ('00000000-0000-0000-0000-0000000000b5', '00000000-0000-0000-0000-0000000000b2', 1)",
-            )
-            .execute(&pool)
-            .await
-            .unwrap();
+            fixture_write!(&pool, "INSERT INTO public.chapters (id, novel_id, chapter_number) VALUES \
+                 ('00000000-0000-0000-0000-0000000000b5', '00000000-0000-0000-0000-0000000000b2', 1)");
         }
         for status in [
             None,
@@ -1006,11 +948,7 @@ async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
             Some(" parsing"),
             Some("error\t"),
         ] {
-            sqlx::query("UPDATE public.novels SET status = $1")
-                .bind(status)
-                .execute(&pool)
-                .await
-                .unwrap();
+            fixture_write!(&pool, "UPDATE public.novels SET status = $1", status);
             let payload_before = progress_migration_payload(&pool).await;
             assert_progress_migration_fails_and_rolls_back(&pool, "novel has no readable chapter")
                 .await;
@@ -1038,90 +976,72 @@ async fn current_snapshot_replays_after_shared_uploader_deletion() {
     let reader_a = uuid::Uuid::new_v4();
     let reader_b = uuid::Uuid::new_v4();
     let novel = uuid::Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &restored,
         "INSERT INTO users (id, email, password_hash) VALUES \
              ($1, $2, 'test-hash'), ($3, $4, 'test-hash'), ($5, $6, 'test-hash')",
-    )
-    .bind(uploader)
-    .bind(format!("restore-uploader-{uploader}@test.invalid"))
-    .bind(reader_a)
-    .bind(format!("restore-reader-a-{reader_a}@test.invalid"))
-    .bind(reader_b)
-    .bind(format!("restore-reader-b-{reader_b}@test.invalid"))
-    .execute(&restored)
-    .await
-    .unwrap();
-    sqlx::query(
+        uploader,
+        format!("restore-uploader-{uploader}@test.invalid"),
+        reader_a,
+        format!("restore-reader-a-{reader_a}@test.invalid"),
+        reader_b,
+        format!("restore-reader-b-{reader_b}@test.invalid")
+    );
+    fixture_write!(
+        &restored,
         "INSERT INTO novels \
              (id, user_id, title, world_summary, genre, total_chapters, status) \
          VALUES ($1, $2, 'Shared restore fixture', 'world', 'fantasy', 1, 'ready')",
-    )
-    .bind(novel)
-    .bind(uploader)
-    .execute(&restored)
-    .await
-    .unwrap();
-    sqlx::query(
+        novel,
+        uploader
+    );
+    fixture_write!(
+        &restored,
         "INSERT INTO user_novels (user_id, novel_id) VALUES \
              ($1, $4), ($2, $4), ($3, $4)",
-    )
-    .bind(uploader)
-    .bind(reader_a)
-    .bind(reader_b)
-    .bind(novel)
-    .execute(&restored)
-    .await
-    .unwrap();
-    sqlx::query(
+        uploader,
+        reader_a,
+        reader_b,
+        novel
+    );
+    fixture_write!(
+        &restored,
         "INSERT INTO chapters (novel_id, chapter_number, content) \
          VALUES ($1, 1, 'A durable chapter')",
-    )
-    .bind(novel)
-    .execute(&restored)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO characters (novel_id, name) VALUES ($1, 'Restore character')")
-        .bind(novel)
-        .execute(&restored)
-        .await
-        .unwrap();
-    sqlx::query(
+        novel
+    );
+    fixture_write!(
+        &restored,
+        "INSERT INTO characters (novel_id, name) VALUES ($1, 'Restore character')",
+        novel
+    );
+    fixture_write!(
+        &restored,
         "INSERT INTO canon_story_models \
              (novel_id, model_version, schema_version, prompt_version, content) \
          VALUES ($1, 1, 1, 'restore-replay-v1', '{}'::jsonb)",
-    )
-    .bind(novel)
-    .execute(&restored)
-    .await
-    .unwrap();
-    sqlx::query(
+        novel
+    );
+    fixture_write!(
+        &restored,
         "INSERT INTO novel_import_jobs (novel_id, stage, status) \
          VALUES ($1, 'completed', 'completed')",
-    )
-    .bind(novel)
-    .execute(&restored)
-    .await
-    .unwrap();
-    sqlx::query(
+        novel
+    );
+    fixture_write!(
+        &restored,
         "INSERT INTO narrative_nodes \
              (id, user_id, novel_id, chapter_number, description) VALUES \
              ($1, $2, $3, 1, 'Reader A node'), \
              ($4, $5, $3, 1, 'Reader B node')",
-    )
-    .bind(uuid::Uuid::new_v4())
-    .bind(reader_a)
-    .bind(novel)
-    .bind(uuid::Uuid::new_v4())
-    .bind(reader_b)
-    .execute(&restored)
-    .await
-    .unwrap();
+        uuid::Uuid::new_v4(),
+        reader_a,
+        novel,
+        uuid::Uuid::new_v4(),
+        reader_b
+    );
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(uploader)
-        .execute(&restored)
-        .await
-        .unwrap();
+    fixture_write!(&restored, "DELETE FROM users WHERE id = $1", uploader);
     // Simulate a drifted historical ownership key in a restored current
     // snapshot. NOT VALID permits the already-orphaned attribution row.
     sqlx::query(
@@ -1200,141 +1120,116 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     let fresh = reset_database(&admin, "novelworld_fresh_contract", FRESH_SCHEMA, 1).await;
     let incomplete_user = uuid::Uuid::new_v4();
     let incomplete_novel = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
-        .bind(incomplete_user)
-        .bind(format!("incomplete-ready-{incomplete_user}@test.invalid"))
-        .execute(&fresh)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO novels (id, user_id, title, status) VALUES ($1, $2, 'Incomplete ready', 'ready')",
-    )
-    .bind(incomplete_novel)
-    .bind(incomplete_user)
-    .execute(&fresh)
-    .await
-    .unwrap();
+    fixture_write!(
+        &fresh,
+        "INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')",
+        incomplete_user,
+        format!("incomplete-ready-{incomplete_user}@test.invalid")
+    );
+    fixture_write!(&fresh, "INSERT INTO novels (id, user_id, title, status) VALUES ($1, $2, 'Incomplete ready', 'ready')", incomplete_novel, incomplete_user);
     let mismatched_novel = uuid::Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "INSERT INTO novels (id, user_id, title, world_summary, genre, total_chapters, status) \
          VALUES ($1, $2, 'Mismatched ready', 'world', 'fantasy', 2, 'ready')",
-    )
-    .bind(mismatched_novel)
-    .bind(incomplete_user)
-    .execute(&fresh)
-    .await
-    .unwrap();
-    sqlx::query(
+        mismatched_novel,
+        incomplete_user
+    );
+    fixture_write!(
+        &fresh,
         "INSERT INTO chapters (novel_id, chapter_number, content) \
          VALUES ($1, 1, 'Only one durable chapter')",
-    )
-    .bind(mismatched_novel)
-    .execute(&fresh)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO characters (novel_id, name) VALUES ($1, 'Legacy character')")
-        .bind(mismatched_novel)
-        .execute(&fresh)
-        .await
-        .unwrap();
+        mismatched_novel
+    );
+    fixture_write!(
+        &fresh,
+        "INSERT INTO characters (novel_id, name) VALUES ($1, 'Legacy character')",
+        mismatched_novel
+    );
     let failed_novel = uuid::Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "INSERT INTO novels (id, user_id, title, status, parse_error) \
          VALUES ($1, $2, 'Failed with internal detail', 'error', \
                  'provider secret from the old runtime')",
-    )
-    .bind(failed_novel)
-    .bind(incomplete_user)
-    .execute(&fresh)
-    .await
-    .unwrap();
+        failed_novel,
+        incomplete_user
+    );
     // total_chapters agrees with the row count, but chapter 2 is missing: the
     // novel must not be backfilled as a terminal completed import.
     let gapped_novel = uuid::Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "INSERT INTO novels (id, user_id, title, world_summary, genre, total_chapters, status) \
          VALUES ($1, $2, 'Gapped ready', 'world', 'fantasy', 2, 'ready')",
-    )
-    .bind(gapped_novel)
-    .bind(incomplete_user)
-    .execute(&fresh)
-    .await
-    .unwrap();
-    sqlx::query(
+        gapped_novel,
+        incomplete_user
+    );
+    fixture_write!(
+        &fresh,
         "INSERT INTO chapters (novel_id, chapter_number, content) \
          VALUES ($1, 1, 'First durable chapter'), ($1, 3, 'Third durable chapter')",
-    )
-    .bind(gapped_novel)
-    .execute(&fresh)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO characters (novel_id, name) VALUES ($1, 'Gapped character')")
-        .bind(gapped_novel)
-        .execute(&fresh)
-        .await
-        .unwrap();
-    sqlx::query(
+        gapped_novel
+    );
+    fixture_write!(
+        &fresh,
+        "INSERT INTO characters (novel_id, name) VALUES ($1, 'Gapped character')",
+        gapped_novel
+    );
+    fixture_write!(
+        &fresh,
         "INSERT INTO canon_story_models \
              (novel_id, model_version, schema_version, prompt_version, content) \
          VALUES ($1, 1, 1, 'legacy-backfill-test-v1', '{}'::jsonb)",
-    )
-    .bind(gapped_novel)
-    .execute(&fresh)
-    .await
-    .unwrap();
+        gapped_novel
+    );
     let blank_novel = uuid::Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "INSERT INTO novels (id, user_id, title, world_summary, genre, total_chapters, status) \
          VALUES ($1, $2, 'Blank ready', 'world', 'fantasy', 1, 'ready')",
-    )
-    .bind(blank_novel)
-    .bind(incomplete_user)
-    .execute(&fresh)
-    .await
-    .unwrap();
+        blank_novel,
+        incomplete_user
+    );
     // Tabs and newlines survive a default BTRIM(), which strips only spaces.
-    sqlx::query("INSERT INTO chapters (novel_id, chapter_number, content) VALUES ($1, 1, $2)")
-        .bind(blank_novel)
-        .bind("\t\n \t")
-        .execute(&fresh)
-        .await
-        .unwrap();
+    fixture_write!(
+        &fresh,
+        "INSERT INTO chapters (novel_id, chapter_number, content) VALUES ($1, 1, $2)",
+        blank_novel,
+        "\t\n \t"
+    );
     // Non-ASCII whitespace survives a POSIX [:space:] test under LC_CTYPE=C,
     // while Rust str::trim() strips it: the backfill must agree with Rust
     // regardless of the database locale.
     let non_ascii_blank_novel = uuid::Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "INSERT INTO novels (id, user_id, title, world_summary, genre, total_chapters, status) \
          VALUES ($1, $2, 'Non-ASCII blank ready', 'world', 'fantasy', 1, 'ready')",
-    )
-    .bind(non_ascii_blank_novel)
-    .bind(incomplete_user)
-    .execute(&fresh)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO chapters (novel_id, chapter_number, content) VALUES ($1, 1, $2)")
-        .bind(non_ascii_blank_novel)
-        .bind("\u{00a0}\u{3000}")
-        .execute(&fresh)
-        .await
-        .unwrap();
+        non_ascii_blank_novel,
+        incomplete_user
+    );
+    fixture_write!(
+        &fresh,
+        "INSERT INTO chapters (novel_id, chapter_number, content) VALUES ($1, 1, $2)",
+        non_ascii_blank_novel,
+        "\u{00a0}\u{3000}"
+    );
     // An import interrupted before enrichment still carries total_chapters = 0
     // with every chapter durably stored, and must stay resumable.
     let resumable_novel = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Interrupted import')")
-        .bind(resumable_novel)
-        .bind(incomplete_user)
-        .execute(&fresh)
-        .await
-        .unwrap();
-    sqlx::query(
+    fixture_write!(
+        &fresh,
+        "INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Interrupted import')",
+        resumable_novel,
+        incomplete_user
+    );
+    fixture_write!(
+        &fresh,
         "INSERT INTO chapters (novel_id, chapter_number, content) \
          VALUES ($1, 1, 'First durable chapter'), ($1, 2, 'Second durable chapter')",
-    )
-    .bind(resumable_novel)
-    .execute(&fresh)
-    .await
-    .unwrap();
+        resumable_novel
+    );
     for _ in 0..2 {
         apply_migrations(&fresh, FRESH_CHAT_REPLAY).await;
     }
@@ -1446,45 +1341,37 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     // chapters as completed imports. Replay must downgrade the misclassified
     // job instead of leaving the novel falsely ready forever.
     let misclassified_novel = uuid::Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "INSERT INTO novels (id, user_id, title, world_summary, genre, total_chapters, status) \
          VALUES ($1, $2, 'Misclassified completed', 'world', 'fantasy', 2, 'ready')",
-    )
-    .bind(misclassified_novel)
-    .bind(incomplete_user)
-    .execute(&fresh)
-    .await
-    .unwrap();
-    sqlx::query(
+        misclassified_novel,
+        incomplete_user
+    );
+    fixture_write!(
+        &fresh,
         "INSERT INTO chapters (novel_id, chapter_number, content) \
          VALUES ($1, 1, 'First durable chapter'), ($1, 3, 'Third durable chapter')",
-    )
-    .bind(misclassified_novel)
-    .execute(&fresh)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO characters (novel_id, name) VALUES ($1, 'Misclassified character')")
-        .bind(misclassified_novel)
-        .execute(&fresh)
-        .await
-        .unwrap();
-    sqlx::query(
+        misclassified_novel
+    );
+    fixture_write!(
+        &fresh,
+        "INSERT INTO characters (novel_id, name) VALUES ($1, 'Misclassified character')",
+        misclassified_novel
+    );
+    fixture_write!(
+        &fresh,
         "INSERT INTO canon_story_models \
              (novel_id, model_version, schema_version, prompt_version, content) \
          VALUES ($1, 1, 1, 'legacy-misclassified-test-v1', '{}'::jsonb)",
-    )
-    .bind(misclassified_novel)
-    .execute(&fresh)
-    .await
-    .unwrap();
-    sqlx::query(
+        misclassified_novel
+    );
+    fixture_write!(
+        &fresh,
         "INSERT INTO novel_import_jobs (novel_id, stage, status) \
          VALUES ($1, 'completed', 'completed')",
-    )
-    .bind(misclassified_novel)
-    .execute(&fresh)
-    .await
-    .unwrap();
+        misclassified_novel
+    );
     apply_migrations(&fresh, &[DURABLE_IMPORT_MIGRATION]).await;
     assert_eq!(
         sqlx::query_as::<_, (String, String, Option<String>, String, Option<String>)>(
@@ -1685,15 +1572,13 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     // catalog object that is not enforced. Neither migration replay nor
     // readiness may mistake those strings for an authoritative uniqueness
     // fence.
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "INSERT INTO public.world_states (user_id, novel_id) VALUES ($1, $2) \
          ON CONFLICT (user_id, novel_id) DO NOTHING",
-    )
-    .bind(incomplete_user)
-    .bind(incomplete_novel)
-    .execute(&fresh)
-    .await
-    .unwrap();
+        incomplete_user,
+        incomplete_novel
+    );
     sqlx::query("DROP INDEX public.idx_world_turns_one_in_progress")
         .execute(&fresh)
         .await
@@ -1704,21 +1589,19 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         (invalid_turn_a, vec![91_u8; 32], 0_i64),
         (invalid_turn_b, vec![92_u8; 32], 1_i64),
     ] {
-        sqlx::query(
+        fixture_write!(
+            &fresh,
             "INSERT INTO public.world_turns ( \
                  id, user_id, novel_id, request_fingerprint, action, \
                  expected_turn_number, status, lease_expires_at \
              ) VALUES ($1, $2, $3, $4, '{}'::jsonb, $5, 'in_progress', \
                        NOW() + INTERVAL '5 minutes')",
-        )
-        .bind(turn_id)
-        .bind(incomplete_user)
-        .bind(incomplete_novel)
-        .bind(fingerprint)
-        .bind(expected_turn_number)
-        .execute(&fresh)
-        .await
-        .unwrap();
+            turn_id,
+            incomplete_user,
+            incomplete_novel,
+            fingerprint,
+            expected_turn_number
+        );
     }
     let concurrent_build_error = sqlx::query(
         "CREATE UNIQUE INDEX CONCURRENTLY idx_world_turns_one_in_progress \
@@ -1751,11 +1634,11 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     assert!(!invalid_index_flags.1 || !invalid_index_flags.2 || !invalid_index_flags.3);
     assert!(!narrative_readiness.is_ready().await);
 
-    sqlx::query("DELETE FROM public.world_turns WHERE id = $1")
-        .bind(invalid_turn_b)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    fixture_write!(
+        &fresh,
+        "DELETE FROM public.world_turns WHERE id = $1",
+        invalid_turn_b
+    );
     apply_migrations(&fresh, &[WORLD_TURN_MEMORY_PROJECTION_MIGRATION]).await;
     let repaired_index_flags: (bool, bool, bool, bool) = sqlx::query_as(
         "SELECT indisunique, indisvalid, indisready, indislive \
@@ -1965,14 +1848,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
 
     let seed_id = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
     let seed_hash = "$2b$12$LQv3c1yqBWVHxkd0LHAkCOYz6TiGniMnCGkzBMqVbNxoQyJXkBxKi";
-    sqlx::query(
-        "INSERT INTO users (id, email, password_hash, role) VALUES ($1, 'admin@novelworld.dev', $2, 'admin')",
-    )
-    .bind(seed_id)
-    .bind(seed_hash)
-    .execute(&fresh)
-    .await
-    .unwrap();
+    fixture_write!(&fresh, "INSERT INTO users (id, email, password_hash, role) VALUES ($1, 'admin@novelworld.dev', $2, 'admin')", seed_id, seed_hash);
     apply_migrations(&fresh, &[SEED_REMOVAL_MIGRATION]).await;
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
@@ -1983,20 +1859,13 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     );
 
     let owned_novel = uuid::Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO users (id, email, password_hash, role) VALUES ($1, 'admin@novelworld.dev', $2, 'admin')",
-    )
-    .bind(seed_id)
-    .bind(seed_hash)
-    .execute(&fresh)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Seed data')")
-        .bind(owned_novel)
-        .bind(seed_id)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    fixture_write!(&fresh, "INSERT INTO users (id, email, password_hash, role) VALUES ($1, 'admin@novelworld.dev', $2, 'admin')", seed_id, seed_hash);
+    fixture_write!(
+        &fresh,
+        "INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Seed data')",
+        owned_novel,
+        seed_id
+    );
     let error = sqlx::raw_sql(SEED_REMOVAL_MIGRATION)
         .execute(&fresh)
         .await
@@ -2004,11 +1873,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     assert!(error
         .to_string()
         .contains("known default admin credential owns product data"));
-    sqlx::query("DELETE FROM novels WHERE id = $1")
-        .bind(owned_novel)
-        .execute(&fresh)
-        .await
-        .unwrap();
+    fixture_write!(&fresh, "DELETE FROM novels WHERE id = $1", owned_novel);
     apply_migrations(&fresh, &[SEED_REMOVAL_MIGRATION]).await;
 
     sqlx::query(
@@ -2156,70 +2021,64 @@ async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
     let user_id = uuid::Uuid::new_v4();
     let novel_id = uuid::Uuid::new_v4();
     let character_id = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'hash')")
-        .bind(user_id)
-        .bind(format!("chat-revision-{user_id}@test.invalid"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Causal chat')")
-        .bind(novel_id)
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, 'Witness')")
-        .bind(character_id)
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'hash')",
+        user_id,
+        format!("chat-revision-{user_id}@test.invalid")
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Causal chat')",
+        novel_id,
+        user_id
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO characters (id, novel_id, name) VALUES ($1, $2, 'Witness')",
+        character_id,
+        novel_id
+    );
 
     let in_progress_id = uuid::Uuid::new_v4();
     let completed_id = uuid::Uuid::new_v4();
     let failed_id = uuid::Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO chat_turns (\
              id, user_id, character_id, novel_id, request_fingerprint, chapter_context, \
              reader_identity_type, deviation_mode, status, lease_expires_at) \
          VALUES ($1, $2, $3, $4, $5, 1, 'self', 'canon', 'in_progress', NOW())",
-    )
-    .bind(in_progress_id)
-    .bind(user_id)
-    .bind(character_id)
-    .bind(novel_id)
-    .bind(vec![1_u8; 32])
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        in_progress_id,
+        user_id,
+        character_id,
+        novel_id,
+        vec![1_u8; 32]
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO chat_turns (\
              id, user_id, character_id, novel_id, request_fingerprint, chapter_context, \
              reader_identity_type, deviation_mode, status, completed_at) \
          VALUES ($1, $2, $3, $4, $5, 1, 'self', 'canon', 'completed', NOW())",
-    )
-    .bind(completed_id)
-    .bind(user_id)
-    .bind(character_id)
-    .bind(novel_id)
-    .bind(vec![2_u8; 32])
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        completed_id,
+        user_id,
+        character_id,
+        novel_id,
+        vec![2_u8; 32]
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO chat_turns (\
              id, user_id, character_id, novel_id, request_fingerprint, chapter_context, \
              reader_identity_type, deviation_mode, status, failure_code) \
          VALUES ($1, $2, $3, $4, $5, 1, 'self', 'canon', 'failed', 'legacy_failure')",
-    )
-    .bind(failed_id)
-    .bind(user_id)
-    .bind(character_id)
-    .bind(novel_id)
-    .bind(vec![3_u8; 32])
-    .execute(&pool)
-    .await
-    .unwrap();
+        failed_id,
+        user_id,
+        character_id,
+        novel_id,
+        vec![3_u8; 32]
+    );
 
     apply_migrations(&pool, &[CHAT_WORLD_REVISION_MIGRATION]).await;
 
@@ -2278,21 +2137,19 @@ async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
     assert!(PgReadinessProbe::new(pool.clone()).is_ready().await);
 
     let qualified_id = uuid::Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO chat_turns (\
              id, user_id, character_id, novel_id, request_fingerprint, world_revision, \
              chapter_context, reader_identity_type, deviation_mode, status, lease_expires_at) \
          VALUES ($1, $2, $3, $4, $5, $6, 1, 'self', 'canon', 'in_progress', NOW())",
-    )
-    .bind(qualified_id)
-    .bind(user_id)
-    .bind(character_id)
-    .bind(novel_id)
-    .bind(vec![9_u8; 32])
-    .bind(vec![10_u8; 32])
-    .execute(&pool)
-    .await
-    .unwrap();
+        qualified_id,
+        user_id,
+        character_id,
+        novel_id,
+        vec![9_u8; 32],
+        vec![10_u8; 32]
+    );
     let qualified_before: (String, Vec<u8>, chrono::DateTime<chrono::Utc>) =
         sqlx::query_as("SELECT status, world_revision, updated_at FROM chat_turns WHERE id = $1")
             .bind(qualified_id)
@@ -2396,36 +2253,34 @@ async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
     let collision_turn_id = uuid::Uuid::new_v4();
     let malformed_turn_id = uuid::Uuid::new_v4();
     let non_protagonist_turn_id = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'hash')")
-        .bind(user_id)
-        .bind(format!("projection-{user_id}@test.invalid"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Projection')")
-        .bind(novel_id)
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
+    fixture_write!(
+        &pool,
+        "INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'hash')",
+        user_id,
+        format!("projection-{user_id}@test.invalid")
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO novels (id, user_id, title) VALUES ($1, $2, 'Projection')",
+        novel_id,
+        user_id
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO characters \
              (id, novel_id, name, role, first_appearance_chapter) \
          VALUES ($1, $2, 'Witness', 'protagonist', 1), \
                 ($3, $2, 'Bystander', 'supporting', 1)",
-    )
-    .bind(character_id)
-    .bind(novel_id)
-    .bind(non_protagonist_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO world_states (user_id, novel_id) VALUES ($1, $2)")
-        .bind(user_id)
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+        character_id,
+        novel_id,
+        non_protagonist_id
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO world_states (user_id, novel_id) VALUES ($1, $2)",
+        user_id,
+        novel_id
+    );
 
     let result = serde_json::json!({
         "world_state": {
@@ -2456,41 +2311,38 @@ async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
             "canonical_checkpoint_chapter": 1,
             "rendered_narrative": rendered_narrative
         });
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "INSERT INTO world_turns ( \
                  id, user_id, novel_id, request_fingerprint, action, \
                  expected_turn_number, status, transition, result, completed_at \
              ) VALUES ($1, $2, $3, $4, '{}'::jsonb, $5, 'completed', $6, $7, NOW())",
-        )
-        .bind(turn_id)
-        .bind(user_id)
-        .bind(novel_id)
-        .bind(vec![index as u8 + 1; 32])
-        .bind(index)
-        .bind(transition)
-        .bind(result.clone())
-        .execute(&pool)
-        .await
-        .unwrap();
+            turn_id,
+            user_id,
+            novel_id,
+            vec![index as u8 + 1; 32],
+            index,
+            transition,
+            result.clone()
+        );
     }
     let malformed_transition = serde_json::json!({
         "rendered_narrative": "malformed legacy prose"
     });
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO world_turns ( \
              id, user_id, novel_id, request_fingerprint, action, \
              expected_turn_number, status, transition, result, completed_at \
          ) VALUES ($1, $2, $3, $4, '{}'::jsonb, 3, 'completed', $5, '{}'::jsonb, NOW())",
-    )
-    .bind(malformed_turn_id)
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(vec![4_u8; 32])
-    .bind(malformed_transition)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        malformed_turn_id,
+        user_id,
+        novel_id,
+        vec![4_u8; 32],
+        malformed_transition
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO character_memories ( \
              id, character_id, user_id, novel_id, layer, content, importance, chapter_number \
          ) VALUES \
@@ -2498,18 +2350,15 @@ async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
              ($5, $2, $3, $4, 'permanent', 'hostile collision', 7, 1), \
              ($6, $2, $3, $4, 'permanent', 'malformed legacy prose', 7, 1), \
              ($7, $8, $3, $4, 'permanent', 'non protagonist exact prose', 7, 1)",
-    )
-    .bind(legacy_turn_id)
-    .bind(character_id)
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(collision_turn_id)
-    .bind(malformed_turn_id)
-    .bind(non_protagonist_turn_id)
-    .bind(non_protagonist_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        legacy_turn_id,
+        character_id,
+        user_id,
+        novel_id,
+        collision_turn_id,
+        malformed_turn_id,
+        non_protagonist_turn_id,
+        non_protagonist_id
+    );
 
     apply_migrations(&pool, &[WORLD_TURN_MEMORY_PROJECTION_MIGRATION]).await;
 
@@ -2547,20 +2396,18 @@ async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
     assert_eq!(skipped_turns, 4);
 
     let new_pending_turn_id = uuid::Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO world_turns ( \
              id, user_id, novel_id, request_fingerprint, action, \
              expected_turn_number, status, transition, result, completed_at \
          ) VALUES ($1, $2, $3, $4, '{}'::jsonb, 4, 'completed', \
              '{}'::jsonb, '{}'::jsonb, NOW())",
-    )
-    .bind(new_pending_turn_id)
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(vec![5_u8; 32])
-    .execute(&pool)
-    .await
-    .unwrap();
+        new_pending_turn_id,
+        user_id,
+        novel_id,
+        vec![5_u8; 32]
+    );
     apply_migrations(&pool, &[WORLD_TURN_MEMORY_PROJECTION_MIGRATION]).await;
     let replay_preserved_pending: bool = sqlx::query_scalar(
         "SELECT memory_projection_status = 'pending' \
@@ -2694,7 +2541,8 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
             assert!(shelves_match_first_adoption);
         }
         if migration == "0003_chat_turn_contract.sql" {
-            sqlx::query(
+            fixture_write!(
+                &legacy,
                 "INSERT INTO public.chat_turns (\
                      id, user_id, character_id, novel_id, request_fingerprint, \
                      chapter_context, reader_identity_type, deviation_mode, status, failure_code) \
@@ -2703,11 +2551,8 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
                          '00000000-0000-0000-0000-000000000003', \
                          '00000000-0000-0000-0000-000000000002', $1, 7, \
                          'self', 'canon', 'failed', 'legacy_unproven')",
-            )
-            .bind(vec![24_u8; 32])
-            .execute(&legacy)
-            .await
-            .unwrap();
+                vec![24_u8; 32]
+            );
         }
     }
 
@@ -3222,16 +3067,14 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     assert!(duplicate_active_turn_error
         .to_string()
         .contains("cannot enforce one in-progress chat turn"));
-    sqlx::query(
+    fixture_write!(
+        &legacy,
         "DELETE FROM public.chat_turns \
          WHERE id IN ( \
              '00000000-0000-0000-0000-000000000020', \
              '00000000-0000-0000-0000-000000000021' \
-         )",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
+         )"
+    );
     apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
     sqlx::query(
@@ -3355,14 +3198,12 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .unwrap();
     assert_eq!(unchanged_name, "\tReady repair\t");
 
-    sqlx::query(
+    fixture_write!(
+        &legacy,
         "INSERT INTO public.chapters (id, novel_id, chapter_number, content) VALUES \
          ('00000000-0000-0000-0000-000000000020', \
-          '00000000-0000-0000-0000-000000000017', 1, 'Readable chapter')",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
+          '00000000-0000-0000-0000-000000000017', 1, 'Readable chapter')"
+    );
     for _ in 0..2 {
         apply_migrations(&legacy, &[PROGRESS_MIGRATION]).await;
     }
@@ -3411,14 +3252,12 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         .execute(&legacy)
         .await
         .unwrap();
-    sqlx::query(
+    fixture_write!(
+        &legacy,
         "INSERT INTO public.narrative_nodes (id, novel_id, chapter_number) \
          VALUES ('00000000-0000-0000-0000-000000000007', \
-                 '00000000-0000-0000-0000-000000000002', 7)",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
+                 '00000000-0000-0000-0000-000000000002', 7)"
+    );
     apply_migrations(&legacy, &[RUNTIME_MIGRATION]).await;
     let duplicate_error = sqlx::raw_sql(PLAYER_TIMELINE_MIGRATION)
         .execute(&legacy)
@@ -3431,13 +3270,11 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
             .map(|code| code.into_owned()),
         Some("23505".into())
     );
-    sqlx::query(
+    fixture_write!(
+        &legacy,
         "DELETE FROM public.narrative_nodes \
-         WHERE id = '00000000-0000-0000-0000-000000000007'",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
+         WHERE id = '00000000-0000-0000-0000-000000000007'"
+    );
     apply_migrations(&legacy, &[PLAYER_TIMELINE_MIGRATION]).await;
 
     // Account deletion removes private state and shelves, while canonical
@@ -3465,10 +3302,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .fetch_one(&legacy)
     .await
     .unwrap();
-    sqlx::query("DELETE FROM public.users")
-        .execute(&legacy)
-        .await
-        .unwrap();
+    fixture_write!(&legacy, "DELETE FROM public.users");
     let canonical_after: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM public.novels), \
                 (SELECT COUNT(*) FROM public.chapters), \
@@ -3549,33 +3383,30 @@ async fn world_source_progression_migration_replays_without_rewriting_origin_or_
     let user = uuid::Uuid::new_v4();
     let novel = uuid::Uuid::new_v4();
     let turn = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO users(id,email,password_hash) VALUES($1,$2,'synthetic')")
-        .bind(user)
-        .bind(format!("source-{user}@test.invalid"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
+    fixture_write!(
+        &pool,
+        "INSERT INTO users(id,email,password_hash) VALUES($1,$2,'synthetic')",
+        user,
+        format!("source-{user}@test.invalid")
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO novels(id,user_id,title,status) VALUES($1,$2,'Source migration','ready')",
-    )
-    .bind(novel)
-    .bind(user)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO world_states(id,user_id,novel_id,state) VALUES($1,$2,$3,$4)")
-        .bind(uuid::Uuid::new_v4())
-        .bind(user)
-        .bind(novel)
-        .bind(serde_json::json!({
+        novel,
+        user
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO world_states(id,user_id,novel_id,state) VALUES($1,$2,$3,$4)",
+        uuid::Uuid::new_v4(),
+        user,
+        novel,
+        serde_json::json!({
             "open_world":{"schema_version":1,"entry_context":{"checkpoint_chapter":1,
-                "unlocked_through_chapter":1},"turn_number":19},"fixture":"legacy-preserved"}))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO world_turns(id,user_id,novel_id,request_fingerprint,action,expected_turn_number,status,lease_expires_at) \
-                VALUES($1,$2,$3,$4,'{}',19,'in_progress',NOW()+INTERVAL '2 minutes')")
-        .bind(turn).bind(user).bind(novel).bind(vec![7u8;32]).execute(&pool).await.unwrap();
+                "unlocked_through_chapter":1},"turn_number":19},"fixture":"legacy-preserved"})
+    );
+    fixture_write!(&pool, "INSERT INTO world_turns(id,user_id,novel_id,request_fingerprint,action,expected_turn_number,status,lease_expires_at) \
+                VALUES($1,$2,$3,$4,'{}',19,'in_progress',NOW()+INTERVAL '2 minutes')", turn, user, novel, vec![7u8;32]);
     let state_before: String = sqlx::query_scalar(
         "SELECT md5(to_jsonb(w)::text) FROM world_states w WHERE user_id=$1 AND novel_id=$2",
     )
@@ -3621,15 +3452,14 @@ async fn world_source_progression_migration_replays_without_rewriting_origin_or_
             .await
             .unwrap();
     assert_eq!(coordinate, None);
-    sqlx::query("INSERT INTO world_source_operations(id,user_id,novel_id,request_fingerprint,expected_turn_number, \
-        previous_source_chapter,source_chapter,source_context) VALUES($1,$2,$3,$4,19,1,2,'{}')")
-        .bind(uuid::Uuid::new_v4()).bind(user).bind(novel).bind(vec![8u8;32]).execute(&pool).await.unwrap();
-    sqlx::query("DELETE FROM world_states WHERE user_id=$1 AND novel_id=$2")
-        .bind(user)
-        .bind(novel)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "INSERT INTO world_source_operations(id,user_id,novel_id,request_fingerprint,expected_turn_number, \
+        previous_source_chapter,source_chapter,source_context) VALUES($1,$2,$3,$4,19,1,2,'{}')", uuid::Uuid::new_v4(), user, novel, vec![8u8;32]);
+    fixture_write!(
+        &pool,
+        "DELETE FROM world_states WHERE user_id=$1 AND novel_id=$2",
+        user,
+        novel
+    );
     let remains: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM world_source_operations")
         .fetch_one(&pool)
         .await
@@ -4286,30 +4116,26 @@ mod world_turn_completion {
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
         );
-        sqlx::query(
+        fixture_write!(
+            pool,
             "INSERT INTO public.users (id, email, password_hash) VALUES ($1, $2, 'synthetic')",
-        )
-        .bind(user)
-        .bind(format!("turn-{user}@test.invalid"))
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(
+            user,
+            format!("turn-{user}@test.invalid")
+        );
+        fixture_write!(
+            pool,
             "INSERT INTO public.novels (id, user_id, title, status) \
              VALUES ($1, $2, 'World turn completion', 'ready')",
-        )
-        .bind(novel)
-        .bind(user)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO public.world_states (id, user_id, novel_id) VALUES ($1, $2, $3)")
-            .bind(uuid::Uuid::new_v4())
-            .bind(user)
-            .bind(novel)
-            .execute(pool)
-            .await
-            .unwrap();
+            novel,
+            user
+        );
+        fixture_write!(
+            pool,
+            "INSERT INTO public.world_states (id, user_id, novel_id) VALUES ($1, $2, $3)",
+            uuid::Uuid::new_v4(),
+            user,
+            novel
+        );
         sqlx::query(
             "INSERT INTO public.world_turns ( \
                  id, user_id, novel_id, request_fingerprint, action, expected_turn_number, \
@@ -5179,11 +5005,7 @@ mod required_choice_and_template_values {
             .await;
             assert_eq!(definitions(&pool).await, WEAK, "{case}");
             assert!(!ready(&pool).await);
-            sqlx::query("DELETE FROM public.user_choices WHERE id = $1")
-                .bind(id)
-                .execute(&pool)
-                .await
-                .unwrap();
+            fixture_write!(&pool, "DELETE FROM public.user_choices WHERE id = $1", id);
         }
         let mut malformed = Vec::new();
         for (case, value) in missing_keys() {
@@ -5213,11 +5035,11 @@ mod required_choice_and_template_values {
         assert!(!ready(&pool).await);
 
         // Without malformed choices, the template preflight stops 0039.
-        sqlx::query("DELETE FROM public.user_choices WHERE id = ANY($1)")
-            .bind(&malformed)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(
+            &pool,
+            "DELETE FROM public.user_choices WHERE id = ANY($1)",
+            &malformed
+        );
         assert_aborts(
             &pool,
             &[REQUIRED_VALUES_MIGRATION],

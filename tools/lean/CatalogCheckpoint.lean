@@ -92,37 +92,81 @@ theorem three_rejections_leave_suffix (accept : Candidate → Bool) {a b c : Can
       (.validationFailed, rest) := by
   simp [generate, ha, hb, hc]
 
+theorem first_accepted_iff (accept : Candidate → Bool) (remaining : Nat)
+    (responses : List Response) (candidate : Candidate) (suffix : List Response) :
+    generate accept remaining responses = (.save candidate, suffix) ↔
+      ∃ rejected : List Candidate,
+        responses = rejected.map Response.received ++ (.received candidate :: suffix) ∧
+        rejected.length < remaining ∧ (∀ r ∈ rejected, accept r = false) ∧
+        accept candidate = true := by
+  constructor
+  · intro saved
+    induction remaining generalizing responses with
+    | zero => simp [generate] at saved
+    | succ remaining ih =>
+      cases responses with
+      | nil => simp [generate] at saved
+      | cons response rest =>
+        cases response with
+        | transportError => simp [generate] at saved
+        | received first =>
+          by_cases valid : accept first = true
+          · simp [generate, valid] at saved
+            obtain ⟨rfl, rfl⟩ := saved
+            exact ⟨[], by simp, by simp, by simp, valid⟩
+          · have bad : accept first = false := Bool.eq_false_iff.mpr valid
+            have next : generate accept remaining rest = (.save candidate, suffix) := by
+              simpa [generate, bad] using saved
+            obtain ⟨rejected, rfl, allowed, allRejected, accepted⟩ := ih rest next
+            refine ⟨first :: rejected, rfl, Nat.succ_lt_succ allowed, ?_, accepted⟩
+            intro r member
+            rcases List.mem_cons.mp member with rfl | tail
+            · exact bad
+            · exact allRejected r tail
+  · rintro ⟨rejected, rfl, allowed, allRejected, accepted⟩
+    induction rejected generalizing remaining with
+    | nil =>
+      cases remaining with
+      | zero => simp at allowed
+      | succ remaining => simp [generate, accepted]
+    | cons first rejected ih =>
+      cases remaining with
+      | zero => simp at allowed
+      | succ remaining =>
+        have bad := allRejected first (by simp)
+        simp only [List.map_cons, List.cons_append, rejection_spends_one _ _ _ _ bad]
+        exact ih remaining (by simpa using allowed) (fun r hr => allRejected r (by simp [hr]))
+
 theorem save_requires_accepted_response (accept : Candidate → Bool) (remaining : Nat)
     (responses : List Response) (candidate : Candidate)
     (h : (generate accept remaining responses).1 = .save candidate) :
     .received candidate ∈ responses ∧ accept candidate = true := by
-  induction remaining generalizing responses with
-  | zero => simp [generate] at h
-  | succ remaining ih =>
-    cases responses with
-    | nil => simp [generate] at h
-    | cons response rest =>
-      cases response with
-      | transportError => simp [generate] at h
-      | received received =>
-        by_cases valid : accept received = true
-        · simp [generate, valid] at h
-          subst candidate
-          simp [valid]
-        · simp [generate, valid] at h
-          obtain ⟨present, accepted⟩ := ih rest h
-          exact ⟨List.mem_cons_of_mem _ present, accepted⟩
+  have saved : generate accept remaining responses =
+      (.save candidate, (generate accept remaining responses).2) := Prod.ext h rfl
+  obtain ⟨_, history, _, _, accepted⟩ :=
+    (first_accepted_iff accept remaining responses candidate _).mp saved
+  exact ⟨by rw [history]; simp, accepted⟩
+
+theorem invalid_checkpoint_starts_generation (chunk : Chunk) (characters : List Nat)
+    (stored : Checkpoint) (responses : List Response)
+    (invalid : eligible chunk characters stored = false) :
+    extract chunk characters (some stored) responses =
+      generate (validate chunk.source characters) 3 responses := by
+  simp [extract, invalid]
 
 theorem invalid_checkpoint_replacement (chunk : Chunk) (characters : List Nat)
     (stored : Checkpoint) (responses : List Response) (candidate : Candidate)
     (invalid : eligible chunk characters stored = false)
     (saved : (extract chunk characters (some stored) responses).1 = .save candidate) :
     .received candidate ∈ responses ∧ validate chunk.source characters candidate = true := by
-  exact save_requires_accepted_response _ 3 responses candidate (by simpa [extract, invalid] using saved)
+  exact save_requires_accepted_response _ 3 responses candidate
+    (by simpa only [invalid_checkpoint_starts_generation chunk characters stored responses invalid]
+      using saved)
 
 private def current : Chunk := ⟨1, 1, "v3", 1, 0, "Alice crossed the harbor"⟩
 private def good : Candidate := ⟨"Alice crossed", true, [1]⟩
 private def bad : Candidate := ⟨"Alice flew", true, [1]⟩
+private def later : Candidate := ⟨"the harbor", true, [1]⟩
 
 example : characterValidation [1] [1, 2, 1] = some [1] ∧
     characterValidation [1, 1] [1] = none := by decide
@@ -135,6 +179,6 @@ example : extract current [1] (some ⟨current, bad⟩)
       (.validationFailed, [.received good]) := by decide
 
 example : extract current [1] (some ⟨{current with promptVersion := "v2"}, good⟩)
-    [.received bad, .received good] = (.save good, []) := by decide
+    [.received bad, .received good, .received later] = (.save good, [.received later]) := by decide
 
 end NovelWorld.CatalogCheckpoint

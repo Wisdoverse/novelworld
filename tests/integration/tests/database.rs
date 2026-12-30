@@ -1,5 +1,6 @@
 mod common;
 
+use common::fixture_write;
 use common::{connect_test_pool, db_url};
 use novel_service::{
     domain::{
@@ -89,13 +90,13 @@ async fn chapter_lore_search_never_crosses_the_chapter_boundary() {
     let pool = connect_test_pool(2).await;
     let user_id = Uuid::new_v4();
 
-    sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')")
-        .bind(user_id)
-        .bind(format!("lore_test_{}@example.com", user_id))
-        .bind("$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')",
+        user_id,
+        format!("lore_test_{}@example.com", user_id),
+        "$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak"
+    );
     let novel = Novel::create(user_id, "Lore Test".into(), None);
     let novel_id = novel.id;
     let repository = ChapterPgRepository::new(pool.clone());
@@ -182,11 +183,7 @@ async fn chapter_lore_search_never_crosses_the_chapter_boundary() {
         }
     }
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
 }
 
 #[tokio::test]
@@ -197,13 +194,13 @@ async fn test_user_crud() {
     let email = format!("test_{}@example.com", user_id);
 
     // INSERT
-    sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')")
-        .bind(user_id)
-        .bind(&email)
-        .bind("$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')",
+        user_id,
+        &email,
+        "$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak"
+    );
 
     // SELECT
     let row: (Uuid, String) = sqlx::query_as("SELECT id, email FROM users WHERE id = $1")
@@ -216,11 +213,7 @@ async fn test_user_crud() {
     assert_eq!(row.1, email);
 
     // DELETE
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
 
     let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE id = $1")
         .bind(user_id)
@@ -239,35 +232,33 @@ async fn test_novel_with_chapters_cascade_delete() {
     let novel_id = Uuid::new_v4();
 
     // Create user
-    sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')")
-        .bind(user_id)
-        .bind(format!("cascade_test_{}@example.com", user_id))
-        .bind("$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')",
+        user_id,
+        format!("cascade_test_{}@example.com", user_id),
+        "$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak"
+    );
 
     // Create novel
-    sqlx::query("INSERT INTO novels (id, user_id, title, status) VALUES ($1, $2, $3, 'ready')")
-        .bind(novel_id)
-        .bind(user_id)
-        .bind("Test Novel")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO novels (id, user_id, title, status) VALUES ($1, $2, $3, 'ready')",
+        novel_id,
+        user_id,
+        "Test Novel"
+    );
 
     // Create chapters
     for i in 1..=3 {
-        sqlx::query(
+        fixture_write!(
+            &pool,
             "INSERT INTO chapters (id, novel_id, chapter_number, content) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(novel_id)
-        .bind(i)
-        .bind(format!("Chapter {} content", i))
-        .execute(&pool)
-        .await
-        .unwrap();
+            Uuid::new_v4(),
+            novel_id,
+            i,
+            format!("Chapter {} content", i)
+        );
     }
 
     // Verify chapters exist
@@ -279,11 +270,7 @@ async fn test_novel_with_chapters_cascade_delete() {
     assert_eq!(count.0, 3);
 
     // Delete novel → chapters should cascade
-    sqlx::query("DELETE FROM novels WHERE id = $1")
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM novels WHERE id = $1", novel_id);
 
     let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM chapters WHERE novel_id = $1")
         .bind(novel_id)
@@ -293,11 +280,7 @@ async fn test_novel_with_chapters_cascade_delete() {
     assert_eq!(count.0, 0, "Cascade delete failed — chapters remain");
 
     // Cleanup
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
 }
 
 #[tokio::test]
@@ -310,38 +293,32 @@ async fn test_character_memory_with_pgvector() {
     let memory_id = Uuid::new_v4();
 
     // Setup
-    sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')")
-        .bind(user_id)
-        .bind(format!("mem_test_{}@test.com", user_id))
-        .bind("$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')",
+        user_id,
+        format!("mem_test_{}@test.com", user_id),
+        "$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak"
+    );
 
-    sqlx::query("INSERT INTO novels (id, user_id, title, status) VALUES ($1, $2, $3, 'ready')")
-        .bind(novel_id)
-        .bind(user_id)
-        .bind("Memory Test Novel")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO novels (id, user_id, title, status) VALUES ($1, $2, $3, 'ready')",
+        novel_id,
+        user_id,
+        "Memory Test Novel"
+    );
 
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO characters (id, novel_id, name, role) VALUES ($1, $2, $3, 'protagonist')",
-    )
-    .bind(char_id)
-    .bind(novel_id)
-    .bind("Test Hero")
-    .execute(&pool)
-    .await
-    .unwrap();
+        char_id,
+        novel_id,
+        "Test Hero"
+    );
 
     // Insert memory without embedding
-    sqlx::query(
-        "INSERT INTO character_memories (id, character_id, user_id, novel_id, layer, content, importance) VALUES ($1, $2, $3, $4, 'permanent', $5, 10)"
-    )
-    .bind(memory_id).bind(char_id).bind(user_id).bind(novel_id).bind("The reader saved the village")
-    .execute(&pool).await.unwrap();
+    fixture_write!(&pool, "INSERT INTO character_memories (id, character_id, user_id, novel_id, layer, content, importance) VALUES ($1, $2, $3, $4, 'permanent', $5, 10)", memory_id, char_id, user_id, novel_id, "The reader saved the village");
 
     // Query memory
     let row: (String, i16) =
@@ -355,9 +332,5 @@ async fn test_character_memory_with_pgvector() {
     assert_eq!(row.1, 10);
 
     // Cleanup
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
 }
