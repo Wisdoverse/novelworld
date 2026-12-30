@@ -276,15 +276,11 @@ impl WorldState {
             let relationships = relationship_section(&mut next)?;
             for change in &transition.relationship_changes {
                 let key = change.character_id.to_string();
-                let current = relationships
-                    .get(&key)
-                    .and_then(|value| value.get("score"))
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(50) as i32;
+                let score = relationship_score(relationships.get(&key), change.delta);
                 relationships.insert(
                     key,
                     serde_json::json!({
-                        "score": (current + change.delta).clamp(0, 100),
+                        "score": score,
                         "last_change": change.reason,
                     }),
                 );
@@ -873,16 +869,11 @@ impl WorldState {
     ) -> Result<(), WorldStateError> {
         self.player_entity()?;
         let relationships = relationship_section(&mut self.state)?;
-        let current = relationships
-            .get(character_name)
-            .and_then(|v| v["score"].as_i64())
-            .unwrap_or(50) as i32;
-
-        let new_score = (current + delta).clamp(0, 100);
+        let score = relationship_score(relationships.get(character_name), delta);
         relationships.insert(
             character_name.into(),
             serde_json::json!({
-                "score": new_score,
+                "score": score,
                 "last_change": reason,
             }),
         );
@@ -892,13 +883,13 @@ impl WorldState {
 
     /// Get the relationship score for a character (0-100).
     pub fn get_relationship_score(&self, character_name: &str) -> i32 {
-        self.state
+        let relationship = self
+            .state
             .get("player_entity")
             .and_then(|player| player.get("relationships"))
             .or_else(|| self.state.get("relationships"))
-            .and_then(|relationships| relationships.get(character_name))
-            .and_then(|v| v["score"].as_i64())
-            .unwrap_or(50) as i32
+            .and_then(|relationships| relationships.get(character_name));
+        relationship_score(relationship, 0)
     }
 }
 
@@ -1043,6 +1034,15 @@ pub(crate) fn fit_character_world_context(
     context
 }
 
+fn relationship_score(relationship: Option<&serde_json::Value>, delta: i32) -> i32 {
+    relationship
+        .and_then(|value| value.get("score"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(50)
+        .saturating_add(i64::from(delta))
+        .clamp(0, 100) as i32
+}
+
 fn relationship_section(
     state: &mut serde_json::Value,
 ) -> Result<&mut serde_json::Map<String, serde_json::Value>, WorldStateError> {
@@ -1128,6 +1128,75 @@ mod causality_tests {
                 status: ThreadStatus::Open,
                 description: "新的事件线".into(),
             }],
+        }
+    }
+
+    #[test]
+    fn relationship_scores_match_the_wide_sum() {
+        use crate::domain::services::narrative_transition::RelationshipChange;
+        use serde_json::json;
+
+        let character = Uuid::new_v4();
+        let key = character.to_string();
+        let cases = [
+            (Some(json!({"score": 105})), 105),
+            (None, 50),
+            (Some(json!({})), 50),
+            (Some(json!([])), 50),
+            (Some(json!({"score": null})), 50),
+            (Some(json!({"score": "35"})), 50),
+            (Some(json!({"score": 35.0})), 50),
+            (Some(json!({"score": u64::MAX})), 50),
+            (Some(json!({"score": i64::MIN})), i64::MIN),
+            (Some(json!({"score": -5})), -5),
+            (Some(json!({"score": 0})), 0),
+            (Some(json!({"score": 50})), 50),
+            (Some(json!({"score": 100})), 100),
+            (Some(json!({"score": i32::MAX})), i64::from(i32::MAX)),
+            (Some(json!({"score": i64::MAX})), i64::MAX),
+        ];
+        for (relationship, score) in cases {
+            let mut initial = WorldState::new(Uuid::new_v4(), Uuid::new_v4());
+            if let Some(relationship) = relationship {
+                initial.state["relationships"][&key] = relationship;
+            }
+            let expected = |delta| (i128::from(score) + i128::from(delta)).clamp(0, 100) as i32;
+            assert_eq!(
+                initial.get_relationship_score(&key),
+                expected(0),
+                "getter at {score}"
+            );
+            for delta in [i32::MIN, -10, -20, -1, 0, 1, 10, 20, i32::MAX] {
+                let expected_entry = json!({"score": expected(delta), "last_change": "change"});
+                let mut direct = initial.clone();
+                direct.update_relationship(&key, delta, "change").unwrap();
+                assert_eq!(
+                    direct.state["relationships"][&key], expected_entry,
+                    "direct at {score} with delta {delta}"
+                );
+                if delta != 0 && (-20..=20).contains(&delta) {
+                    let mut choice = initial.clone();
+                    let mut proposal = transition("siege");
+                    proposal.relationship_changes.push(RelationshipChange {
+                        character_id: character,
+                        delta,
+                        reason: "change".into(),
+                    });
+                    let node = Uuid::new_v4();
+                    assert!(choice
+                        .apply_choice_transition(node, 1, 0, "选择", &proposal)
+                        .unwrap());
+                    assert_eq!(
+                        choice.state["relationships"][&key], expected_entry,
+                        "choice at {score} with delta {delta}"
+                    );
+                    let applied = choice.clone();
+                    assert!(!choice
+                        .apply_choice_transition(node, 1, 0, "选择", &proposal)
+                        .unwrap());
+                    assert_eq!(choice, applied);
+                }
+            }
         }
     }
 

@@ -125,7 +125,7 @@ cargo test --locked -p narrative-service --lib domain::entities::world_session::
 ## Reducer, journal and ordinary choices
 
 [WorldEvolutionReplay.lean](WorldEvolutionReplay.lean) follows the projected
-[world reducer](../../services/narrative-service/src/domain/entities/narrative_node.rs#L517-L748).
+[`apply_world_turn_with_check`](../../services/narrative-service/src/domain/entities/narrative_node.rs).
 An inventory removal may fail after removing an earlier item in its working
 copy. The rejected update preserves the entire recorded checkpoint and
 journal. Completing advances that reader's turn and world clock once.
@@ -179,6 +179,33 @@ cargo test --locked -p integration-tests --test repository_contracts world_turn_
 
 The repository contracts use the disposable PostgreSQL setup in
 [CONTRIBUTING](../../CONTRIBUTING.md#backend).
+
+### Relationship score bounds
+
+[RelationshipScore.lean](RelationshipScore.lean) models the two JSON
+writers and the direct getter in
+[Narrative's world state](../../services/narrative-service/src/domain/entities/narrative_node.rs)
+for [#1168](https://github.com/Wisdoverse/novelworld/issues/1168). The
+reviewed baseline is `3eb396e2da4957dab12fcc2e9d30c92e15155f4d`.
+The model takes the existing signed JSON decode result and defaults to
+50 when it is absent. Both writers widen their signed delta, saturate the
+sum to the signed 64-bit range, clamp to 0 through 100 and then narrow.
+The getter uses delta zero. The proof shows equality with the clamp of
+the mathematical integer sum for all inputs and establishes the range
+before narrowing.
+
+The model assumes Rust's signed representation, saturating addition and
+lossless narrowing on the proven range. It abstracts the existing JSON
+decode, player validation, relationship map selection and error order.
+The typed world-turn path stays separate. The early-clamp witness would
+turn 105 followed by −10 into 90 instead of 95. The premature narrowing
+witness would turn the largest signed 64-bit value into −1 before the
+getter clamps it.
+
+```sh
+lean -j1 -DwarningAsError=true tools/lean/RelationshipScore.lean
+cargo test --locked -p narrative-service --lib domain::entities::narrative_node::causality_tests::relationship_scores_match_the_wide_sum -- --exact
+```
 
 ## Reader confirmation and admitted scene
 
