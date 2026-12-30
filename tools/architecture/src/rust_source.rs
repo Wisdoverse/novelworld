@@ -1455,6 +1455,14 @@ struct Analyzer<'a> {
 }
 
 impl Analyzer<'_> {
+    fn enforces_unsafe_boundary(&self) -> bool {
+        self.facts_enabled
+            && matches!(
+                self.layer,
+                Some(Layer::Domain | Layer::Application | Layer::Interface)
+            )
+    }
+
     fn push(&mut self, code: &'static str, span: Span, message: impl Into<String>) {
         self.diagnostics.push(Diagnostic {
             code,
@@ -1970,12 +1978,7 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
     }
 
     fn visit_item_foreign_mod(&mut self, item: &'ast syn::ItemForeignMod) {
-        if self.facts_enabled
-            && matches!(
-                self.layer,
-                Some(Layer::Domain | Layer::Application | Layer::Interface)
-            )
-        {
+        if self.enforces_unsafe_boundary() {
             self.push(
                 "LAYER013",
                 item.span(),
@@ -1986,13 +1989,7 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-        if self.facts_enabled
-            && item.unsafety.is_some()
-            && matches!(
-                self.layer,
-                Some(Layer::Domain | Layer::Application | Layer::Interface)
-            )
-        {
+        if self.enforces_unsafe_boundary() && item.unsafety.is_some() {
             self.push(
                 "LAYER013",
                 item.span(),
@@ -2003,13 +2000,7 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
     }
 
     fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
-        if self.facts_enabled
-            && item.unsafety.is_some()
-            && matches!(
-                self.layer,
-                Some(Layer::Domain | Layer::Application | Layer::Interface)
-            )
-        {
+        if self.enforces_unsafe_boundary() && item.unsafety.is_some() {
             self.push(
                 "LAYER013",
                 item.span(),
@@ -2020,13 +2011,7 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
     }
 
     fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-        if self.facts_enabled
-            && signature_is_unsafe_or_foreign(&item.sig)
-            && matches!(
-                self.layer,
-                Some(Layer::Domain | Layer::Application | Layer::Interface)
-            )
-        {
+        if self.enforces_unsafe_boundary() && signature_is_unsafe_or_foreign(&item.sig) {
             self.push(
                 "LAYER013",
                 item.span(),
@@ -2037,12 +2022,7 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
     }
 
     fn visit_expr_unsafe(&mut self, expression: &'ast syn::ExprUnsafe) {
-        if self.facts_enabled
-            && matches!(
-                self.layer,
-                Some(Layer::Domain | Layer::Application | Layer::Interface)
-            )
-        {
+        if self.enforces_unsafe_boundary() {
             self.push(
                 "LAYER013",
                 expression.span(),
@@ -2108,14 +2088,10 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
 
     fn visit_macro(&mut self, mac: &'ast Macro) {
         self.record_path(&mac.path);
-        if self.facts_enabled
+        if self.enforces_unsafe_boundary()
             && mac.path.segments.last().is_some_and(|segment| {
                 matches!(segment.ident.to_string().as_str(), "asm" | "global_asm")
             })
-            && matches!(
-                self.layer,
-                Some(Layer::Domain | Layer::Application | Layer::Interface)
-            )
         {
             self.push(
                 "LAYER013",
@@ -2185,13 +2161,7 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
         if item_is_test(&item.attrs) {
             self.facts_enabled = false;
         }
-        if self.facts_enabled
-            && signature_is_unsafe_or_foreign(&item.sig)
-            && matches!(
-                self.layer,
-                Some(Layer::Domain | Layer::Application | Layer::Interface)
-            )
-        {
+        if self.enforces_unsafe_boundary() && signature_is_unsafe_or_foreign(&item.sig) {
             self.push(
                 "LAYER013",
                 item.span(),
@@ -2213,13 +2183,7 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
         if item_is_test(&item.attrs) {
             self.facts_enabled = false;
         }
-        if self.facts_enabled
-            && signature_is_unsafe_or_foreign(&item.sig)
-            && matches!(
-                self.layer,
-                Some(Layer::Domain | Layer::Application | Layer::Interface)
-            )
-        {
+        if self.enforces_unsafe_boundary() && signature_is_unsafe_or_foreign(&item.sig) {
             self.push(
                 "LAYER013",
                 item.span(),
