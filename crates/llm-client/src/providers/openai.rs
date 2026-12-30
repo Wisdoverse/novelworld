@@ -54,6 +54,11 @@ pub fn chat_completion_response_metadata(body: &[u8]) -> Result<(String, Option<
     Ok((response.model, usage))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_EMBED_ADAPTER_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl OpenAIProvider {
     pub(crate) fn validate_response_schema(&self, request: &ChatRequest) -> Result<()> {
         let Some(contract) = &request.response_schema else {
@@ -905,6 +910,8 @@ impl OpenAIProvider {
         body: Vec<u8>,
         require_usage_evidence: bool,
     ) -> Result<EmbeddingResponse> {
+        #[cfg(test)]
+        TEST_EMBED_ADAPTER_ENTRIES.with(|entries| entries.set(entries.get() + 1));
         let mut request = client
             .post(self.endpoint("/v1/embeddings"))
             .header(reqwest::header::CONTENT_TYPE, "application/json")

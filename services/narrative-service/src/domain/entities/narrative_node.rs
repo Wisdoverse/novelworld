@@ -345,7 +345,7 @@ impl WorldState {
                 "player entity must be an object".into(),
             ));
         }
-        let entity = serde_json::from_value::<PlayerEntity>(value.clone())
+        let entity = PlayerEntity::deserialize(value)
             .map_err(|error| WorldStateError::InvalidPlayerEntity(error.to_string()))?;
         entity
             .validate()
@@ -366,7 +366,7 @@ impl WorldState {
         let Some(value) = root.get("open_world") else {
             return Ok(None);
         };
-        let session = serde_json::from_value::<WorldSession>(value.clone())
+        let session = WorldSession::deserialize(value)
             .map_err(|error| WorldStateError::InvalidWorldSession(error.to_string()))?;
         session
             .validate()

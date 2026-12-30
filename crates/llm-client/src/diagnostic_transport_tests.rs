@@ -79,7 +79,7 @@ impl Drop for LocalHttp {
 }
 
 impl LocalHttp {
-    async fn start(
+    pub(super) async fn start(
         reply: impl Fn(&str, &Value) -> Option<(u16, &'static str, Vec<u8>)> + Send + Sync + 'static,
     ) -> Self {
         Self::start_with_delay(Duration::ZERO, reply).await
@@ -185,7 +185,7 @@ fn json_reply(value: Value) -> Option<(u16, &'static str, Vec<u8>)> {
     Some((200, "application/json", serde_json::to_vec(&value).unwrap()))
 }
 
-fn control_reply(path: &str, request: &Value) -> Option<(u16, &'static str, Vec<u8>)> {
+pub(super) fn control_reply(path: &str, request: &Value) -> Option<(u16, &'static str, Vec<u8>)> {
     if path.ends_with("/reserve") {
         let embedding = request["operation"] == "embedding";
         json_reply(
@@ -200,7 +200,7 @@ fn control_reply(path: &str, request: &Value) -> Option<(u16, &'static str, Vec<
     }
 }
 
-fn request() -> ChatRequest {
+pub(super) fn request() -> ChatRequest {
     ChatRequest::new(
         LlmOperation::SetupConnection,
         budget::profile().model.clone(),
@@ -210,7 +210,7 @@ fn request() -> ChatRequest {
     .thinking(false)
 }
 
-fn client(control: &LocalHttp, provider: &LocalHttp) -> LlmClient {
+pub(super) fn client(control: &LocalHttp, provider: &LocalHttp) -> LlmClient {
     let budget =
         BudgetClient::new(Binding::new(Uuid::new_v4()), &control.origin, TOKEN.into()).unwrap();
     LlmClient::diagnostic_test_client(Arc::new(budget), provider.origin.clone())
@@ -248,7 +248,7 @@ fn completion(content: &str, usage: bool) -> Value {
         "usage": if usage { json!({"prompt_tokens":10,"completion_tokens":2}) } else { Value::Null }})
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn concurrent_canon_calls_settle_before_the_next_reservation() {
     #[derive(Default)]
     struct Ledger {
@@ -294,22 +294,31 @@ async fn concurrent_canon_calls_settle_before_the_next_reservation() {
         }
     })
     .await;
-    let provider = LocalHttp::start_with_delay(Duration::from_millis(20), |_, _| {
-        json_reply(completion("ok", true))
-    })
-    .await;
+    let provider = LocalHttp::start(|_, _| json_reply(completion("ok", true))).await;
     let binding = Binding::new_for_profile(Uuid::new_v4(), &profile.profile);
     let owner = BudgetClient::new(binding, &control.origin, TOKEN.into()).unwrap();
     let client = LlmClient::diagnostic_test_client(Arc::new(owner), provider.origin.clone());
-    let results = join_all((0..4).map(|_| {
-        client.chat(
-            ChatRequest::new(LlmOperation::CanonExtraction, &profile.model)
-                .message("user", "synthetic Canon source")
-                .max_tokens(8192)
-                .thinking(false),
-        )
-    }))
-    .await;
+    let entered = std::cell::Cell::new(0);
+    let completed = std::cell::Cell::new(0);
+    let mut calls = std::pin::pin!(join_all((0..4).map(|_| async {
+        entered.set(entered.get() + 1);
+        let result = client
+            .chat(
+                ChatRequest::new(LlmOperation::CanonExtraction, &profile.model)
+                    .message("user", "synthetic Canon source")
+                    .max_tokens(8192)
+                    .thinking(false),
+            )
+            .await;
+        completed.set(completed.get() + 1);
+        result
+    })));
+    // No loopback task can run during this poll on the current thread.
+    assert!(futures::poll!(&mut calls).is_pending());
+    assert_eq!(entered.get(), 4, "initial Canon entrants");
+    assert_eq!(completed.get(), 0, "initial Canon completions");
+    assert_eq!((control.count(), provider.count()), (0, 0));
+    let results = calls.await;
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     assert_eq!(provider.count(), 4);
     assert_eq!(control.count(), 8);
