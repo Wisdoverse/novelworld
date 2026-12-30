@@ -115,6 +115,17 @@ consistent choice projection, and atomic decisions under the shared
 world-state lock. It starts at the initial clock with no legacy rows. Its
 journal stores the newest entry first.
 
+[#1151](https://github.com/Wisdoverse/novelworld/issues/1151) moves the result
+JSON out of the local row in `completed_result`. Exact replay checks the
+claim before taking the value. Recovery already has a selected row and
+retains its ID for error logging. `completed_result_is_single_use` gives
+the same first result or error as decoding the original payload, preserves
+all other row fields, and reports a missing result on a second use.
+`ineligible_keeps_completed_result` preserves the untouched row. These laws
+assume the same deterministic decoder and validators, with the payload and
+the untouched metadata as their only inputs. A fresh database read has its
+own payload. PostgreSQL replay and recovery tests check the implementation.
+
 The ordered writer proofs start with an idle chapter-two entry and a fresh
 turn key at an arbitrary clock. An absent source projects to chapter two in
 this fixture. It matches the original entry and becomes stale after extension
@@ -262,6 +273,16 @@ restored data. Actual process quiescence through replay is an assumption,
 along with verified non-conflicting sources, ordered window timestamps,
 and the required file identity and admin checks. Subject membership
 represents user rows only in the retry model.
+
+The exact erase-field model assumes Bash has consumed the optional
+line-ending LF and removed the literal `erase ` prefix while preserving
+all other characters. It assumes the shell's account check recognizes the
+same ASCII grammar. It checks the lowercase hexadecimal UUID shape
+without imposing version or variant bits. It proves that a valid field
+fits unchanged and that any nonempty suffix makes it invalid. The
+truncation witness shows how the current shell behavior can ignore an
+extra field or trailing space. The shell fixture separately checks the
+case with no final newline and the account and administrator gates.
 
 The separate subject projection proves that appending any number of account
 erasures leaves canonical-novel replay unchanged. A shared UUID alone cannot

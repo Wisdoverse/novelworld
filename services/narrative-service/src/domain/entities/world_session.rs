@@ -1405,7 +1405,13 @@ impl WorldSession {
         // The entry goal citation bound cannot exceed the unlocked chapter.
         if let Some(active) = &self.source_context {
             fn contains_all<T: PartialEq>(current: &[T], origin: &[T]) -> bool {
-                origin.iter().all(|item| current.contains(item))
+                let mut remaining = current.iter();
+                origin.iter().all(|item| {
+                    let earlier = current.len() - remaining.len();
+                    // A reordered origin item can still match in the visited prefix.
+                    remaining.any(|candidate| candidate == item)
+                        || current[..earlier].contains(item)
+                })
             }
 
             active.validate_source()?;
@@ -4001,5 +4007,70 @@ mod tests {
         sparse_session.turn_number = 2;
         sparse_session.world_time = 2;
         check(&sparse, &sparse_session, &pursue, &[target, a, next_goal]);
+    }
+
+    #[test]
+    fn sealed_origin_membership_matches_stock_for_tiny_rules() {
+        let mut lists = Vec::new();
+        for length in 0..=4 {
+            for mut word in 0..3_usize.pow(length) {
+                let mut occurrences = [0; 2];
+                let mut rules = Vec::new();
+                for _ in 0..length {
+                    let symbol = word % 3;
+                    word /= 3;
+                    // Symbols 0 and 1 share IDs but carry different descriptions.
+                    let family = usize::from(symbol == 2);
+                    rules.push(WorldRuleRef {
+                        id: format!("rule-{family}-{}", occurrences[family]),
+                        description: format!("Rule {symbol}"),
+                    });
+                    occurrences[family] += 1;
+                }
+                lists.push(rules);
+            }
+        }
+        assert_eq!(lists.len() * lists.len(), 14_641);
+        let context = context(Uuid::from_u128(1));
+        let mut session = WorldSession::from_context(&context).unwrap();
+        session.schema_version = 2;
+        session.source_context = Some(context);
+
+        let mut saw_reorder = false;
+        let mut saw_rewrite = false;
+        for origin in &lists {
+            session.entry_context.hard_rules.clone_from(origin);
+            for current in &lists {
+                session
+                    .source_context
+                    .as_mut()
+                    .unwrap()
+                    .hard_rules
+                    .clone_from(current);
+                let retained = origin.iter().all(|member| current.contains(member));
+                let expected = if retained {
+                    Ok(())
+                } else {
+                    Err("active source context rewrites its sealed origin")
+                };
+                let result = session.validate();
+                assert_eq!(
+                    result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|error| error.0.as_str()),
+                    expected,
+                    "active {current:?}, sealed {origin:?}"
+                );
+                if origin.len() == current.len() && origin != current {
+                    saw_reorder |= retained;
+                    saw_rewrite |= !retained
+                        && origin
+                            .iter()
+                            .all(|member| current.iter().any(|entry| entry.id == member.id));
+                }
+            }
+        }
+        assert!(saw_reorder && saw_rewrite);
     }
 }

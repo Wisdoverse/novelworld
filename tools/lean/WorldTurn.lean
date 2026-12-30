@@ -333,6 +333,37 @@ theorem scanner_reaches (beforeItems suffix : List α) (target : α) :
 
 example : (rotate 2 [3, 5, 7]).head? = some 7 := by decide
 
+structure LocalResultRow (Metadata : Type u) (Json : Type v) where
+  metadata : Metadata
+  result : Option Json
+
+def takeCompletedResult (decode : Metadata → Json → Except Error Result) (missing : Error)
+    (eligible : Bool) (row : LocalResultRow Metadata Json) :
+    Option (Except Error Result) × LocalResultRow Metadata Json :=
+  if eligible then
+    let taken := row.result
+    let remaining := { row with result := none }
+    let outcome := taken.elim (.error missing) (decode remaining.metadata)
+    (some outcome, remaining)
+  else (none, row)
+
+theorem completed_result_is_single_use
+    (decode : Metadata → Json → Except Error Result) (missing : Error)
+    (row : LocalResultRow Metadata Json) :
+    let (observed, remaining) := takeCompletedResult decode missing true row
+    observed = some (match row.result with
+      | none => .error missing
+      | some json => decode row.metadata json) ∧
+    remaining.metadata = row.metadata ∧ remaining.result = none ∧
+    takeCompletedResult decode missing true remaining = (some (.error missing), remaining) := by
+  cases row with
+  | mk metadata result => cases result <;> exact ⟨rfl, rfl, rfl, rfl⟩
+
+theorem ineligible_keeps_completed_result
+    (decode : Metadata → Json → Except Error Result) (missing : Error)
+    (row : LocalResultRow Metadata Json) :
+    takeCompletedResult decode missing false row = (none, row) := rfl
+
 -- Keys encode distinct reader/novel pairs. Each action is one atomic local step.
 abbrev ReaderNovel := Nat × Nat
 
