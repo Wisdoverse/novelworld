@@ -767,16 +767,16 @@ impl NarrativeCommandHandler {
     fn choices_only_world_state(mut world_state: WorldState) -> NarrativeResult<WorldState> {
         let choices = world_state
             .state
-            .get("choices")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
+            .as_object_mut()
+            .and_then(|root| root.remove("choices"))
+            .filter(serde_json::Value::is_array)
             .ok_or_else(|| {
                 NarrativeError::Internal(anyhow::anyhow!(WorldStateError::InvalidChoices))
             })?;
-        world_state.state = serde_json::json!({
-            "choices": choices,
-            "world_events": [],
-        });
+        let mut restricted = serde_json::Map::new();
+        restricted.insert("choices".into(), choices);
+        restricted.insert("world_events".into(), serde_json::Value::Array(Vec::new()));
+        world_state.state = serde_json::Value::Object(restricted);
         Ok(world_state)
     }
 
@@ -958,13 +958,16 @@ impl NarrativeCommandHandler {
                 "Create PlayerEntity before entering an original-player branch".into(),
             ));
         }
-        let visible_state = if self_identity {
-            world_state.clone()
-        } else {
-            Self::choices_only_world_state(world_state.clone())?
-        };
-        self.require_world_source_visible(user_id, novel_id, &visible_state)
-            .await?;
+        if self_identity {
+            self.require_world_source_visible(user_id, novel_id, &world_state)
+                .await?;
+        } else if let Some(chapter) = world_state
+            .latest_choice_chapter()
+            .map_err(|error| NarrativeError::Internal(anyhow::anyhow!(error)))?
+        {
+            self.require_source_chapter_visible(user_id, novel_id, chapter)
+                .await?;
+        }
         Ok((
             world_state,
             self_identity.then_some(player).flatten(),
@@ -3359,6 +3362,37 @@ fn validate_player_chapter(content: &str) -> NarrativeResult<()> {
 mod timeline_tests {
     use super::*;
 
+    #[test]
+    fn choices_only_world_state_reuses_the_owned_choice_array() {
+        use serde_json::json;
+
+        let mut world = WorldState::new(Uuid::new_v4(), Uuid::new_v4());
+        let identity = (world.user_id, world.novel_id, world.updated_at);
+        let choices = json!([{ "chapter": 2, "custom": { "values": ["抉择", null] } }]);
+        world.state = json!({
+            "choices": choices,
+            "world_events": ["previous event"],
+            "player_entity": { "secret": "player" },
+            "open_world": { "secret": "session" },
+            "extension": { "secret": "extension" },
+        });
+        let choices_storage = world.state["choices"].as_array().unwrap().as_ptr();
+
+        let projected = NarrativeCommandHandler::choices_only_world_state(world).unwrap();
+        assert_eq!(
+            projected.state,
+            json!({ "choices": choices, "world_events": [] })
+        );
+        assert_eq!(
+            (projected.user_id, projected.novel_id, projected.updated_at),
+            identity
+        );
+        assert_eq!(
+            projected.state["choices"].as_array().unwrap().as_ptr(),
+            choices_storage
+        );
+    }
+
     fn journal_entry(turn_number: i64, target_character_id: Uuid) -> WorldTurnJournalEntry {
         let now = Utc::now();
         WorldTurnJournalEntry {
@@ -3495,6 +3529,62 @@ mod timeline_tests {
 
         let mapped = map_world_state_write_error(anyhow::anyhow!("database unavailable"));
         assert!(matches!(mapped, NarrativeError::Internal(_)));
+    }
+
+    #[test]
+    fn branch_context_keeps_stable_cutoffs_for_guarded_ordering() {
+        use crate::domain::services::narrative_transition::TransitionEvent;
+
+        let [user, novel, viewer, other] = [1, 2, 3, 4].map(Uuid::from_u128);
+        let select = recent_character_branch_context;
+        let row = |chapter, id, label: i32, event_count: i32| {
+            let events = (0..event_count)
+                .map(|ordinal| TransitionEvent {
+                    summary: (10 * label + ordinal).to_string(),
+                    actor_character_ids: vec![if label == 0 { other } else { viewer }],
+                    location_id: None,
+                })
+                .collect();
+            let mut choice = branch_choice(user, novel, chapter, events);
+            choice.id = Uuid::from_u128(id);
+            choice
+        };
+        let check = |label: &str, choices: &[_], progress, high_water, expected: &[i32]| {
+            let context = select(choices, user, novel, viewer, progress).expect(label);
+            let summaries: Vec<_> = context
+                .events
+                .into_iter()
+                .map(|event| event.summary)
+                .collect();
+            let expected: Vec<_> = expected.iter().map(ToString::to_string).collect();
+            assert_eq!(summaries, expected, "{label}");
+            assert_eq!(context.source_chapter_high_water, high_water, "{label}");
+        };
+
+        let mut sparse = vec![row(1, 1, 1, 1), row(2, 2, 2, 1)];
+        sparse.extend((3..=10).map(|chapter| row(chapter, chapter as u128, 0, 1)));
+        check("ordered-sparse", &sparse, 10, 2, &[10, 20]);
+
+        let one_choice = [row(1, 10, 1, 1), row(2, 20, 2, 6), row(3, 30, 3, 1)];
+        check("same-choice", &one_choice, 2, 2, &[22, 23, 24, 25]);
+
+        let tied_chapter = [row(2, 30, 3, 2), row(2, 10, 1, 2), row(2, 20, 2, 2)];
+        check("descending-uuid", &tied_chapter, 2, 2, &[20, 21, 30, 31]);
+
+        let mut late = (1..=12)
+            .map(|chapter| row(chapter, chapter as u128, chapter, 1))
+            .collect::<Vec<_>>();
+        late.push(row(2, 70, 7, 1));
+        check("late-inversion", &late, 12, 12, &[90, 100, 110, 120]);
+
+        // The highest key appears 16 times. Its last four occurrences survive.
+        let mixed = (0..64)
+            .map(|label| {
+                let chapter = if label % 4 == 2 { 3 } else { 2 };
+                row(chapter, chapter as u128, label + 1, 1)
+            })
+            .collect::<Vec<_>>();
+        check("mixed-stable-ties", &mixed, 3, 3, &[510, 550, 590, 630]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { isAxiosError } from 'axios';
 import { apiClient } from '@/shared/api/client';
 import type { ReadingProgress } from '@/shared/types';
@@ -7,13 +7,13 @@ export const readingProgressKeys = {
   detail: (novelId: string) => ['reading-progress', novelId] as const,
 };
 
-export function useReadingProgress(novelId: string, savedOnly = false) {
+export function useReadingProgress(novelId: string, savedOnly = false, enabled = true) {
   return useQuery({
     queryKey: readingProgressKeys.detail(novelId),
     queryFn: ({ signal }) => savedOnly
       ? fetchSavedReadingProgress(novelId, signal)
       : apiClient.get<ReadingProgress>(`/progress/${novelId}`, { signal }).then((response) => response.data),
-    enabled: !!novelId,
+    enabled: !!novelId && enabled,
     ...(savedOnly && { retry: (count: number, failure: unknown) => {
       if (!isAxiosError(failure) || count >= 2) return false;
       const status = failure.response?.status;
@@ -24,14 +24,18 @@ export function useReadingProgress(novelId: string, savedOnly = false) {
 
 export function useUpdateReadingProgress(novelId: string) {
   const queryClient = useQueryClient();
-  return useMutation({
+  const mutationKey = ['update-reading-progress', novelId] as const;
+  const mutation = useMutation({
+    mutationKey,
     mutationFn: (currentChapter: number) =>
       apiClient.put(`/progress/${novelId}`, { current_chapter: currentChapter }),
-    onSuccess: () => queryClient.refetchQueries({
+    onSettled: () => queryClient.invalidateQueries({
       queryKey: readingProgressKeys.detail(novelId),
-      type: 'active',
+      exact: true,
     }),
   });
+  const pendingWrites = useIsMutating({ mutationKey, exact: true });
+  return { ...mutation, isPending: pendingWrites > 0 };
 }
 
 export function useResetReaderIdentity(novelId: string) {

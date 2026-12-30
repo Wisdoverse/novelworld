@@ -46,9 +46,10 @@ impl NovelParserService {
                 let Some(re) = pattern.as_ref() else {
                     continue;
                 };
-                let splits: Vec<_> = re.find_iter(raw_text).collect();
-                if splits.len() >= 2 {
-                    return Ok(Self::split_by_matches(novel_id, raw_text, &splits));
+                if let Some(chapters) =
+                    Self::split_by_matches(novel_id, raw_text, re.find_iter(raw_text))
+                {
+                    return Ok(chapters);
                 }
             }
         }
@@ -57,28 +58,34 @@ impl NovelParserService {
         Ok(Self::split_by_length(novel_id, raw_text, 3000))
     }
 
-    fn split_by_matches(novel_id: Uuid, text: &str, matches: &[regex::Match]) -> Vec<Chapter> {
+    fn split_by_matches<'t>(
+        novel_id: Uuid,
+        text: &'t str,
+        matches: impl Iterator<Item = regex::Match<'t>>,
+    ) -> Option<Vec<Chapter>> {
+        let mut matches = matches.peekable();
+        let mut current = matches.next()?;
+        matches.peek()?;
         let mut chapters = Vec::new();
-        for (i, m) in matches.iter().enumerate() {
-            let start = m.start();
-            let end = if i + 1 < matches.len() {
-                matches[i + 1].start()
-            } else {
-                text.len()
-            };
-            let title = m.as_str().trim().to_string();
-            let content = text[start..end].trim().to_string();
-            if !content.is_empty() {
-                // Number chapters in retained order. Skipped table-of-contents pages must not
-                // leave gaps, or the import will reject the novel as discontinuous.
-                let ch = Chapter::new(novel_id, (chapters.len() + 1) as i32, Some(title), content);
-                // Skip chapters shorter than 100 characters; they may be table-of-contents entries.
-                if ch.word_count() > 100 {
-                    chapters.push(ch);
-                }
+        loop {
+            let next = matches.next();
+            let end = next.map_or(text.len(), |heading| heading.start());
+            let content = text[current.start()..end].trim();
+            // A UTF-8 scalar occupies at most four bytes.
+            const MIN_SCALARS: usize = 100;
+            if content.len() > 4 * MIN_SCALARS || content.chars().nth(MIN_SCALARS).is_some() {
+                chapters.push(Chapter::new(
+                    novel_id,
+                    (chapters.len() + 1) as i32,
+                    Some(current.as_str().trim().to_owned()),
+                    content.to_owned(),
+                ));
             }
+            let Some(next) = next else {
+                return Some(chapters);
+            };
+            current = next;
         }
-        chapters
     }
 
     fn split_by_length(novel_id: Uuid, mut rest: &str, chunk_size: usize) -> Vec<Chapter> {

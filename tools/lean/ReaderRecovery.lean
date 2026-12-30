@@ -320,4 +320,104 @@ theorem receipt_does_not_report_regressed_source
     publish scope before current fresh = ⟨some snapshot, none⟩ := by
   simp [publish, cached, regresses, same, older]
 
+namespace NeutralReentry
+
+inductive Phase where
+  | idleSuccess | fetching | failed
+  deriving DecidableEq
+
+structure Cache where
+  confirmed : Nat
+  cached : Option Nat
+  invalidated : Bool
+  phase : Phase
+  pendingNovels : List Nat
+
+def Fresh (cache : Cache) : Prop :=
+  ∀ chapter, cache.invalidated = false → cache.cached = some chapter → chapter = cache.confirmed
+
+-- Acceptance invalidates even without a mounted observer. Settling the
+-- mutation removes one matching pending entry after this invalidation.
+def accept (cache : Cache) (chapter : Nat) : Cache :=
+  { cache with confirmed := chapter, invalidated := true }
+
+def settle (cache : Cache) (novel : Nat) : Cache :=
+  { cache with pendingNovels := cache.pendingNovels.erase novel }
+
+-- An accepted canonical refresh observes confirmed progress in this scope.
+def refresh (cache : Cache) : Cache :=
+  { cache with cached := some cache.confirmed, invalidated := false, phase := .idleSuccess }
+
+theorem accept_preserves_freshness (cache : Cache) (chapter : Nat) :
+    Fresh (accept cache chapter) := by
+  intro chapter valid
+  cases valid
+
+theorem settle_preserves_freshness (cache : Cache) (novel : Nat) (fresh : Fresh cache) :
+    Fresh (settle cache novel) := fresh
+
+theorem refresh_establishes_freshness (cache : Cache) : Fresh (refresh cache) :=
+  fun _ _ cached => (Option.some.inj cached).symm
+
+def neutral (scope : Scope) (cache : Cache) : Option Nat :=
+  if cache.pendingNovels.contains scope.novel || cache.invalidated then none
+  else if cache.phase == .idleSuccess then cache.cached else none
+
+def explicitSave (confirmed target : Nat) : Option Nat :=
+  if target = confirmed then none else some target
+
+theorem neutral_routes_to_confirmed (scope : Scope) (cache : Cache) (target : Nat)
+    (fresh : Fresh cache) (routed : neutral scope cache = some target) :
+    target = cache.confirmed := by
+  unfold neutral at routed
+  split at routed
+  · contradiction
+  · rename_i unblocked
+    have clean : cache.invalidated = false := by
+      cases h : cache.invalidated with
+      | false => rfl
+      | true =>
+        have blocked : (cache.pendingNovels.contains scope.novel || cache.invalidated) = true := by
+          rw [h, Bool.or_true]
+        exact (unblocked blocked).elim
+    split at routed
+    · exact fresh target clean routed
+    · contradiction
+
+theorem neutral_cannot_create_a_save (scope : Scope) (cache : Cache) (target : Nat)
+    (fresh : Fresh cache) (routed : neutral scope cache = some target) :
+    explicitSave cache.confirmed target = none := by
+  rw [neutral_routes_to_confirmed scope cache target fresh routed]
+  unfold explicitSave
+  rw [ite_eq_left rfl]
+
+theorem unsuccessful_refresh_blocks_neutral (scope : Scope) (cache : Cache)
+    (failed : cache.phase = .failed) : neutral scope cache = none := by
+  unfold neutral
+  split
+  · rfl
+  · rw [failed]
+    rfl
+
+def book : Scope := ⟨7, 9⟩
+def pending : Cache := ⟨1, some 1, false, .idleSuccess, [9]⟩
+def inactive : Cache := settle (accept pending 2) 9
+def refreshed : Cache := refresh inactive
+
+-- Without inactive invalidation the old cached chapter can become a route.
+example : neutral book inactive = none := by rfl
+example : neutral book { inactive with invalidated := false } = some 1 := by rfl
+
+-- Without the matching pending gate, the old route can trigger save(1)
+-- after acceptance of 2 and a fresh canonical read of 2.
+example : neutral book pending = none := by rfl
+example : (neutral book { pending with pendingNovels := [] }).bind
+    (explicitSave refreshed.confirmed) = some 1 := by rfl
+example : neutral book refreshed = some 2 := by rfl
+example : neutral book { refreshed with pendingNovels := [99] } = some 2 := by rfl
+example : neutral book { refreshed with phase := .failed } = none := by rfl
+example : explicitSave refreshed.confirmed 1 = some 1 := by rfl
+
+end NeutralReentry
+
 end ReaderRecovery

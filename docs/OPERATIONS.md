@@ -518,6 +518,14 @@ before saving the overrun size. A loopback test showed that the caller can
 finish before the mock records its response. The remaining 14 positions
 were descriptive controls only. They cannot restore the comparison.
 
+[Local measurement #1084](https://github.com/Wisdoverse/novelworld/issues/1084)
+moved the mock endpoint before the response body. All 11,424 service checks
+passed. The pooled residual p95 ratio of 0.78765 and the reverse-order median
+of 0.77027 failed the distortion limits. Holding nine outer spans and three
+nested progress aggregates fixed in each recorded lane gives a conditional
+p95 floor of 141 ms. Neither the stock latency nor a production speedup
+follows from this instrumented run.
+
 The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
 used release services from `9ef74fb` and an observing proxy between Narrative
 and Novel. Each batch opened eight fresh timelines. The run excluded one
@@ -681,6 +689,12 @@ reduced content similarity calls from 4,001 to one for the full question.
 At chapter 400, seven of eight requests returned grounded context. The
 unscored replay passed all eight. The original fallback stopped the trial
 before scoring. Keep the #1045 SQL and two-second client deadline.
+
+The [single-term comparison #1071](https://github.com/Wisdoverse/novelworld/issues/1071)
+reduced primary-query SQL p95 by 96.18% and 96.48% across two clusters,
+with all 24 paired primary blocks improving. Four controls crossed both
+regression limits in the first cluster and three in the second, so the change
+was rejected.
 
 ### Decision rule
 
@@ -1142,6 +1156,12 @@ automatic content deduplication, or qualify model quality. Ready shared-catalog
 attachment is the current reuse path; replacing a failed shelf entry must
 preserve terminal import history and use a separately authorized successful
 import/attachment followed by supported shelf removal.
+
+The Agent Service PostgreSQL readiness probe uses one statement with a
+two-second deadline in either cache mode. The chat and summary reads allow
+empty tables. Readiness also requires exact matches for the revision and
+persona columns, validated check constraints, and unique indexes. After an
+upgrade or restore, compare schema mismatches with the shipped migrations.
 
 ### Advanced D20 entry reports unavailable
 
