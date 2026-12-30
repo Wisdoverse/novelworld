@@ -266,6 +266,8 @@ cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -
 The architecture self-test checks SQL from both branches of a conditional,
 SQL inside a macro, and an environment key inside `format!`. The configuration
 fixture expects `LAYER008` for a standalone function in `main.rs`.
+Rust snippet fixtures enable fact collection and state expected diagnostic
+counts at their assertions.
 
 Run `cargo test --locked -p novel-service --lib infrastructure::document::tests`
 after changing EPUB extraction or its renderer. The document tests cover
