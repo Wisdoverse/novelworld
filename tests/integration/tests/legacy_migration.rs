@@ -150,74 +150,15 @@ const ALL_MIGRATIONS: &[&str] = &[
     WORLD_TURN_JOURNAL_ORDER_MIGRATION,
 ];
 
-const FRESH_CHAT_REPLAY: &[&str] = &[
-    CHAT_TURN_MIGRATION,
-    NARRATIVE_CHOICE_MIGRATION,
-    SEED_REMOVAL_MIGRATION,
-    RUNTIME_LLM_CONFIG_MIGRATION,
-    CHAPTER_LORE_MIGRATION,
-    LLM_THINKING_MIGRATION,
-    NARRATIVE_ANCHOR_MIGRATION,
-    PLAYER_TIMELINE_MIGRATION,
-    CANON_STORY_MODEL_MIGRATION,
-    NARRATIVE_TRANSITION_MIGRATION,
-    LIVING_WORLD_MIGRATION,
-    SOURCE_FILE_STORAGE_MIGRATION,
-    DURABLE_IMPORT_MIGRATION,
-    ERASURE_MIGRATION,
-    CANON_CHECKPOINT_MIGRATION,
-    CANON_CHECKPOINT_EXPANSION_MIGRATION,
-    SHARED_NOVEL_SHELVES_MIGRATION,
-    ADVANCED_GAME_RULES_MIGRATION,
-    WORLD_TURN_MEMORY_PROJECTION_MIGRATION,
-    CHAPTER_TRANSLATIONS_MIGRATION,
-    USER_LLM_CONFIG_MIGRATION,
-    PERSONA_PROVENANCE_MIGRATION,
-    DIAGNOSTIC_LLM_BUDGET_MIGRATION,
-    DEEPSEEK_V41_DIAGNOSTIC_COST_MIGRATION,
-    BUDGETED_EMBEDDING_MIGRATION,
-    DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION,
-    WORLD_TURN_COMPLETION_MIGRATION,
-];
+fn migration_range(first: usize, last: usize) -> &'static [&'static str] {
+    &ALL_MIGRATIONS[first - 1..last]
+}
 
 const FRESH_BUDGET_REPLAY: &[&str] = &[
     DIAGNOSTIC_LLM_BUDGET_MIGRATION,
     DEEPSEEK_V41_DIAGNOSTIC_COST_MIGRATION,
     BUDGETED_EMBEDDING_MIGRATION,
     DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION,
-];
-
-const LEGACY_CHAT_REPLAY: &[&str] = &[
-    PROGRESS_MIGRATION,
-    CHAT_TURN_MIGRATION,
-    NARRATIVE_CHOICE_MIGRATION,
-    SEED_REMOVAL_MIGRATION,
-    RUNTIME_LLM_CONFIG_MIGRATION,
-    CHAPTER_LORE_MIGRATION,
-    LLM_THINKING_MIGRATION,
-    NARRATIVE_ANCHOR_MIGRATION,
-    PLAYER_TIMELINE_MIGRATION,
-    CANON_STORY_MODEL_MIGRATION,
-    NARRATIVE_TRANSITION_MIGRATION,
-    LIVING_WORLD_MIGRATION,
-    SOURCE_FILE_STORAGE_MIGRATION,
-    DURABLE_IMPORT_MIGRATION,
-    ERASURE_MIGRATION,
-    CANON_CHECKPOINT_MIGRATION,
-    CANON_CHECKPOINT_EXPANSION_MIGRATION,
-    SHARED_NOVEL_SHELVES_MIGRATION,
-    ADVANCED_GAME_RULES_MIGRATION,
-    WORLD_TURN_MEMORY_PROJECTION_MIGRATION,
-    CHAPTER_TRANSLATIONS_MIGRATION,
-    USER_LLM_CONFIG_MIGRATION,
-    PERSONA_PROVENANCE_MIGRATION,
-    CHAT_WORLD_REVISION_MIGRATION,
-    DIAGNOSTIC_LLM_BUDGET_MIGRATION,
-    CHAT_SUMMARY_WINDOWS_MIGRATION,
-    DEEPSEEK_V41_DIAGNOSTIC_COST_MIGRATION,
-    BUDGETED_EMBEDDING_MIGRATION,
-    DIAGNOSTIC_ZERO_COST_RESERVATION_MIGRATION,
-    WORLD_TURN_COMPLETION_MIGRATION,
 ];
 
 async fn reset_database(
@@ -647,10 +588,7 @@ async fn lore_migration_backfills_only_chapters_without_chunks() {
     }
     assert_eq!(all_chunk_rows(&pool).await, repaired);
     pool.close().await;
-    sqlx::query("DROP DATABASE novelworld_lore_replay")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(&admin, "DROP DATABASE novelworld_lore_replay");
 }
 
 #[tokio::test]
@@ -885,10 +823,10 @@ async fn full_migration_replay_preserves_incomplete_progress_and_terminal_import
     assert_eq!(shelf_count, 0);
 
     pool.close().await;
-    sqlx::query("DROP DATABASE novelworld_progress_replay WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin,
+        "DROP DATABASE novelworld_progress_replay WITH (FORCE)"
+    );
 }
 
 #[tokio::test]
@@ -928,10 +866,7 @@ async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
     // Historical schemas may expose status as text rather than the current
     // enum. Unknown and NULL values must remain conservative, just like a
     // missing status column.
-    sqlx::query("ALTER TABLE public.novels ADD COLUMN status TEXT")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "ALTER TABLE public.novels ADD COLUMN status TEXT");
     for with_chapter in [false, true] {
         if with_chapter {
             fixture_write!(&pool, "INSERT INTO public.chapters (id, novel_id, chapter_number) VALUES \
@@ -961,10 +896,10 @@ async fn progress_migration_fails_closed_for_legacy_novels_without_status() {
     }
 
     pool.close().await;
-    sqlx::query("DROP DATABASE novelworld_legacy_progress_missing_status WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin,
+        "DROP DATABASE novelworld_legacy_progress_missing_status WITH (FORCE)"
+    );
 }
 
 #[tokio::test]
@@ -1044,13 +979,11 @@ async fn current_snapshot_replays_after_shared_uploader_deletion() {
     fixture_write!(&restored, "DELETE FROM users WHERE id = $1", uploader);
     // Simulate a drifted historical ownership key in a restored current
     // snapshot. NOT VALID permits the already-orphaned attribution row.
-    sqlx::query(
+    fixture_write!(
+        &restored,
         "ALTER TABLE novels ADD CONSTRAINT restore_legacy_novels_user_id_fkey \
-         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE NOT VALID",
-    )
-    .execute(&restored)
-    .await
-    .unwrap();
+         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE NOT VALID"
+    );
 
     for _ in 0..2 {
         apply_migrations(&restored, ALL_MIGRATIONS).await;
@@ -1108,10 +1041,10 @@ async fn current_snapshot_replays_after_shared_uploader_deletion() {
     assert_eq!(retired_contracts, (0, 0));
 
     restored.close().await;
-    sqlx::query("DROP DATABASE novelworld_restore_replay WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin,
+        "DROP DATABASE novelworld_restore_replay WITH (FORCE)"
+    );
 }
 
 #[tokio::test]
@@ -1231,18 +1164,14 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         resumable_novel
     );
     for _ in 0..2 {
-        apply_migrations(&fresh, FRESH_CHAT_REPLAY).await;
+        apply_migrations(&fresh, migration_range(3, 24)).await;
+        apply_migrations(&fresh, FRESH_BUDGET_REPLAY).await;
+        apply_migrations(&fresh, &[WORLD_TURN_COMPLETION_MIGRATION]).await;
     }
 
     let fresh_diagnostic_schema = diagnostic_budget_schema_signature(&fresh).await;
-    sqlx::query("DROP TABLE public.diagnostic_llm_attempts")
-        .execute(&fresh)
-        .await
-        .unwrap();
-    sqlx::query("DROP TABLE public.diagnostic_llm_budgets")
-        .execute(&fresh)
-        .await
-        .unwrap();
+    fixture_write!(&fresh, "DROP TABLE public.diagnostic_llm_attempts");
+    fixture_write!(&fresh, "DROP TABLE public.diagnostic_llm_budgets");
     for _ in 0..2 {
         apply_migrations(&fresh, FRESH_BUDGET_REPLAY).await;
     }
@@ -1467,10 +1396,10 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
             .await
             .unwrap();
     }
-    sqlx::query("DROP INDEX public.idx_world_turns_journal_turn_number")
-        .execute(&fresh)
-        .await
-        .unwrap();
+    fixture_write!(
+        &fresh,
+        "DROP INDEX public.idx_world_turns_journal_turn_number"
+    );
     assert!(!narrative_readiness.is_ready().await);
     for _ in 0..2 {
         apply_migrations(&fresh, &[WORLD_TURN_JOURNAL_ORDER_MIGRATION]).await;
@@ -1531,22 +1460,18 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     // This test deliberately keeps one pooled connection, so clear the failed
     // transaction before repairing the injected drift.
     sqlx::query("ROLLBACK").execute(&fresh).await.unwrap();
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.world_turns \
-         DROP CONSTRAINT world_turns_memory_projection_state_check",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+         DROP CONSTRAINT world_turns_memory_projection_state_check"
+    );
     apply_migrations(&fresh, &[WORLD_TURN_MEMORY_PROJECTION_MIGRATION]).await;
     assert!(narrative_readiness.is_ready().await);
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.world_turns \
-         ALTER COLUMN memory_projection_status SET DEFAULT 'saved'::character varying",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+         ALTER COLUMN memory_projection_status SET DEFAULT 'saved'::character varying"
+    );
     let column_drift = sqlx::raw_sql(WORLD_TURN_MEMORY_PROJECTION_MIGRATION)
         .execute(&fresh)
         .await
@@ -1558,13 +1483,11 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         "unexpected migration error: {column_drift:#}"
     );
     sqlx::query("ROLLBACK").execute(&fresh).await.unwrap();
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.world_turns \
-         ALTER COLUMN memory_projection_status SET DEFAULT 'pending'::character varying",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+         ALTER COLUMN memory_projection_status SET DEFAULT 'pending'::character varying"
+    );
     apply_migrations(&fresh, &[WORLD_TURN_MEMORY_PROJECTION_MIGRATION]).await;
     assert!(narrative_readiness.is_ready().await);
 
@@ -1579,10 +1502,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         incomplete_user,
         incomplete_novel
     );
-    sqlx::query("DROP INDEX public.idx_world_turns_one_in_progress")
-        .execute(&fresh)
-        .await
-        .unwrap();
+    fixture_write!(&fresh, "DROP INDEX public.idx_world_turns_one_in_progress");
     let invalid_turn_a = uuid::Uuid::new_v4();
     let invalid_turn_b = uuid::Uuid::new_v4();
     for (turn_id, fingerprint, expected_turn_number) in [
@@ -1774,10 +1694,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .unwrap();
     assert!(shadowed_readiness.is_ready().await);
     shadowed.close().await;
-    sqlx::query("DROP SCHEMA decoy CASCADE")
-        .execute(&fresh)
-        .await
-        .unwrap();
+    fixture_write!(&fresh, "DROP SCHEMA decoy CASCADE");
     assert!(narrative_readiness.is_ready().await);
 
     sqlx::raw_sql(
@@ -1822,10 +1739,7 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .await
     .unwrap();
     assert!(!readiness.is_ready().await);
-    sqlx::query("DROP INDEX public.idx_chat_turns_one_in_progress")
-        .execute(&fresh)
-        .await
-        .unwrap();
+    fixture_write!(&fresh, "DROP INDEX public.idx_chat_turns_one_in_progress");
     apply_migrations(&fresh, &[CHAT_TURN_MIGRATION]).await;
     assert!(readiness.is_ready().await);
 
@@ -1839,10 +1753,10 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .await
     .unwrap();
     assert!(!readiness.is_ready().await);
-    sqlx::query("DROP INDEX public.idx_chat_messages_turn_role_unique")
-        .execute(&fresh)
-        .await
-        .unwrap();
+    fixture_write!(
+        &fresh,
+        "DROP INDEX public.idx_chat_messages_turn_role_unique"
+    );
     apply_migrations(&fresh, &[CHAT_TURN_MIGRATION]).await;
     assert!(readiness.is_ready().await);
 
@@ -1876,16 +1790,14 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     fixture_write!(&fresh, "DELETE FROM novels WHERE id = $1", owned_novel);
     apply_migrations(&fresh, &[SEED_REMOVAL_MIGRATION]).await;
 
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.chapter_translations \
          DROP CONSTRAINT chapter_translations_pkey, \
          ADD CONSTRAINT chapter_translations_pkey \
              PRIMARY KEY (chapter_id, source_sha256, profile) \
-             DEFERRABLE INITIALLY IMMEDIATE",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+             DEFERRABLE INITIALLY IMMEDIATE"
+    );
     assert!(!novel_readiness.is_ready().await);
     let translation_contract_error = sqlx::raw_sql(CHAPTER_TRANSLATIONS_MIGRATION)
         .execute(&fresh)
@@ -1895,70 +1807,58 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
         .to_string()
         .contains("chapter translations primary key has an unexpected definition"));
     sqlx::query("ROLLBACK").execute(&fresh).await.unwrap();
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.chapter_translations \
          DROP CONSTRAINT chapter_translations_pkey, \
          ADD CONSTRAINT chapter_translations_pkey \
-         PRIMARY KEY (chapter_id, source_sha256, profile)",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+         PRIMARY KEY (chapter_id, source_sha256, profile)"
+    );
     assert!(novel_readiness.is_ready().await);
 
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.novel_import_jobs \
          DROP CONSTRAINT novel_import_jobs_stage_check, \
-         ADD CONSTRAINT novel_import_jobs_stage_check CHECK (TRUE)",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+         ADD CONSTRAINT novel_import_jobs_stage_check CHECK (TRUE)"
+    );
     assert!(!novel_readiness.is_ready().await);
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.novel_import_jobs \
          DROP CONSTRAINT novel_import_jobs_stage_check, \
          ADD CONSTRAINT novel_import_jobs_stage_check \
-             CHECK (stage IN ('source', 'chapters', 'enriched', 'completed'))",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+             CHECK (stage IN ('source', 'chapters', 'enriched', 'completed'))"
+    );
     assert!(novel_readiness.is_ready().await);
 
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.novel_import_jobs \
          DROP CONSTRAINT novel_import_jobs_novel_id_fkey, \
          ADD CONSTRAINT novel_import_jobs_novel_id_fkey \
-             FOREIGN KEY (novel_id) REFERENCES public.novels(id)",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+             FOREIGN KEY (novel_id) REFERENCES public.novels(id)"
+    );
     assert!(!novel_readiness.is_ready().await);
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.novel_import_jobs \
-         DROP CONSTRAINT novel_import_jobs_novel_id_fkey",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+         DROP CONSTRAINT novel_import_jobs_novel_id_fkey"
+    );
     assert!(!novel_readiness.is_ready().await);
     // A cascading foreign key on any other column must not stand in for the
     // one that protects novel_id.
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.novel_import_jobs \
          ADD COLUMN decoy_novel_id UUID \
-             REFERENCES public.novels(id) ON DELETE CASCADE",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+             REFERENCES public.novels(id) ON DELETE CASCADE"
+    );
     assert!(!novel_readiness.is_ready().await);
-    sqlx::query("ALTER TABLE public.novel_import_jobs DROP COLUMN decoy_novel_id")
-        .execute(&fresh)
-        .await
-        .unwrap();
+    fixture_write!(
+        &fresh,
+        "ALTER TABLE public.novel_import_jobs DROP COLUMN decoy_novel_id"
+    );
     // A validated cascading key onto a clone of novels deparses identically to
     // the real one, so readiness has to compare catalog identity instead.
     sqlx::raw_sql(
@@ -1982,41 +1882,37 @@ async fn fresh_schema_matches_replayable_chat_turn_contract() {
     .execute(&fresh)
     .await
     .unwrap();
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.novel_import_jobs \
          ADD CONSTRAINT novel_import_jobs_novel_id_fkey \
-             FOREIGN KEY (novel_id) REFERENCES public.novels(id) ON DELETE CASCADE",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+             FOREIGN KEY (novel_id) REFERENCES public.novels(id) ON DELETE CASCADE"
+    );
     assert!(novel_readiness.is_ready().await);
 
-    sqlx::query(
+    fixture_write!(
+        &fresh,
         "ALTER TABLE public.novel_import_jobs \
          DROP CONSTRAINT novel_import_jobs_state_check, \
-         ADD CONSTRAINT novel_import_jobs_state_check CHECK (TRUE)",
-    )
-    .execute(&fresh)
-    .await
-    .unwrap();
+         ADD CONSTRAINT novel_import_jobs_state_check CHECK (TRUE)"
+    );
     assert!(!novel_readiness.is_ready().await);
 
     fresh.close().await;
-    sqlx::query("DROP DATABASE novelworld_fresh_contract WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin,
+        "DROP DATABASE novelworld_fresh_contract WITH (FORCE)"
+    );
 }
 
 #[tokio::test]
 async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
     let admin = connect_test_pool(1).await;
     let pool = reset_database(&admin, "novelworld_chat_revision_contract", FRESH_SCHEMA, 1).await;
-    sqlx::query("ALTER TABLE public.chat_turns DROP COLUMN world_revision")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "ALTER TABLE public.chat_turns DROP COLUMN world_revision"
+    );
 
     let user_id = uuid::Uuid::new_v4();
     let novel_id = uuid::Uuid::new_v4();
@@ -2223,10 +2119,10 @@ async fn chat_world_revision_upgrade_is_exact_and_replay_safe() {
         .contains("chat_turns_world_revision_check"));
 
     pool.close().await;
-    sqlx::query("DROP DATABASE novelworld_chat_revision_contract WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin,
+        "DROP DATABASE novelworld_chat_revision_contract WITH (FORCE)"
+    );
 }
 
 #[tokio::test]
@@ -2421,10 +2317,10 @@ async fn legacy_world_turn_prose_is_retained_while_old_turns_become_terminal() {
     assert!(replay_preserved_pending);
 
     pool.close().await;
-    sqlx::query("DROP DATABASE novelworld_projection_contract WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin,
+        "DROP DATABASE novelworld_projection_contract WITH (FORCE)"
+    );
 }
 
 #[tokio::test]
@@ -2562,7 +2458,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         .await
         .unwrap();
     for _ in 0..2 {
-        for &migration in LEGACY_CHAT_REPLAY {
+        for &migration in migration_range(2, 29).iter().chain(migration_range(37, 38)) {
             sqlx::raw_sql(migration)
                 .execute(&mut *non_default_path)
                 .await
@@ -2919,10 +2815,10 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     assert!(turn_primary_key_error
         .to_string()
         .contains("chat turns primary key has an unexpected definition"));
-    sqlx::query("ALTER TABLE public.chat_turns DROP CONSTRAINT chat_turns_pkey")
-        .execute(&legacy)
-        .await
-        .unwrap();
+    fixture_write!(
+        &legacy,
+        "ALTER TABLE public.chat_turns DROP CONSTRAINT chat_turns_pkey"
+    );
     apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
     repair_chat_drift(
@@ -2959,10 +2855,10 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     )
     .await;
 
-    sqlx::query("DROP INDEX public.idx_chat_messages_turn_role_unique")
-        .execute(&legacy)
-        .await
-        .unwrap();
+    fixture_write!(
+        &legacy,
+        "DROP INDEX public.idx_chat_messages_turn_role_unique"
+    );
     repair_chat_drift(
         &legacy,
         "CREATE UNIQUE INDEX idx_chat_messages_turn_role_unique \
@@ -2972,10 +2868,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     )
     .await;
 
-    sqlx::query("DROP INDEX public.idx_chat_turns_one_in_progress")
-        .execute(&legacy)
-        .await
-        .unwrap();
+    fixture_write!(&legacy, "DROP INDEX public.idx_chat_turns_one_in_progress");
     repair_chat_drift(
         &legacy,
         "CREATE UNIQUE INDEX idx_chat_turns_one_in_progress \
@@ -2986,10 +2879,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     )
     .await;
 
-    sqlx::query("DROP INDEX public.idx_chat_turns_one_in_progress")
-        .execute(&legacy)
-        .await
-        .unwrap();
+    fixture_write!(&legacy, "DROP INDEX public.idx_chat_turns_one_in_progress");
     sqlx::raw_sql(
         "INSERT INTO public.chat_turns ( \
              id, user_id, character_id, novel_id, request_fingerprint, \
@@ -3040,33 +2930,27 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         assert_eq!(character_json_hash(pool).await, characters_before);
     }
 
-    sqlx::query(
+    fixture_write!(
+        &legacy,
         "ALTER TABLE public.reading_progress \
          DROP CONSTRAINT reading_progress_current_chapter_check, \
-         ADD CONSTRAINT reading_progress_current_chapter_check CHECK (current_chapter >= 0)",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
+         ADD CONSTRAINT reading_progress_current_chapter_check CHECK (current_chapter >= 0)"
+    );
     check_progress_rollback(&legacy, "chapter constraint has an unexpected definition").await;
-    sqlx::query(
+    fixture_write!(
+        &legacy,
         "ALTER TABLE public.reading_progress \
-         DROP CONSTRAINT reading_progress_current_chapter_check",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
+         DROP CONSTRAINT reading_progress_current_chapter_check"
+    );
     apply_migrations(&legacy, &[PROGRESS_MIGRATION]).await;
 
-    sqlx::query(
+    fixture_write!(
+        &legacy,
         "ALTER TABLE public.reading_progress \
          DROP CONSTRAINT reading_progress_current_chapter_check, \
          ADD CONSTRAINT reading_progress_current_chapter_check \
-             CHECK (current_chapter >= 1) NOT VALID",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
+             CHECK (current_chapter >= 1) NOT VALID"
+    );
     sqlx::raw_sql(
         "INSERT INTO public.characters (id, novel_id, name, first_appearance_chapter) VALUES \
          ('00000000-0000-0000-0000-000000000022', \
@@ -3089,13 +2973,11 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .await
     .unwrap();
     assert!(!constraint_validated);
-    sqlx::query(
+    fixture_write!(
+        &legacy,
         "ALTER TABLE public.reading_progress \
-         DROP CONSTRAINT reading_progress_current_chapter_check",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
+         DROP CONSTRAINT reading_progress_current_chapter_check"
+    );
     apply_migrations(&legacy, &[PROGRESS_MIGRATION]).await;
 
     sqlx::raw_sql(
@@ -3145,28 +3027,24 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .unwrap();
     assert_eq!(repaired_name, "Ready repair");
 
-    sqlx::query(
+    fixture_write!(
+        &legacy,
         "ALTER TABLE public.reading_progress \
          DROP CONSTRAINT reading_progress_identity_fields_check, \
-         ADD CONSTRAINT reading_progress_identity_fields_check CHECK (TRUE)",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
+         ADD CONSTRAINT reading_progress_identity_fields_check CHECK (TRUE)"
+    );
     check_progress_rollback(&legacy, "identity constraint has an unexpected definition").await;
-    sqlx::query(
+    fixture_write!(
+        &legacy,
         "ALTER TABLE public.reading_progress \
-         DROP CONSTRAINT reading_progress_identity_fields_check",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
+         DROP CONSTRAINT reading_progress_identity_fields_check"
+    );
     apply_migrations(&legacy, &[PROGRESS_MIGRATION]).await;
 
-    sqlx::query("DROP INDEX public.idx_narrative_nodes_canonical_chapter")
-        .execute(&legacy)
-        .await
-        .unwrap();
+    fixture_write!(
+        &legacy,
+        "DROP INDEX public.idx_narrative_nodes_canonical_chapter"
+    );
     fixture_write!(
         &legacy,
         "INSERT INTO public.narrative_nodes (id, novel_id, chapter_number) \
@@ -3269,20 +3147,20 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     );
 
     legacy.close().await;
-    sqlx::query("DROP DATABASE novelworld_legacy_contract WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin,
+        "DROP DATABASE novelworld_legacy_contract WITH (FORCE)"
+    );
 }
 
 #[tokio::test]
 async fn world_source_progression_migration_replays_without_rewriting_origin_or_legacy_turns() {
     let admin = connect_test_pool(1).await;
     let database = "novelworld_source_progression_migration";
-    sqlx::query("CREATE DATABASE novelworld_source_progression_migration")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin,
+        "CREATE DATABASE novelworld_source_progression_migration"
+    );
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -3381,10 +3259,10 @@ async fn world_source_progression_migration_replays_without_rewriting_origin_or_
         .unwrap();
     assert_eq!(remains, 0);
     pool.close().await;
-    sqlx::query("DROP DATABASE novelworld_source_progression_migration")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin,
+        "DROP DATABASE novelworld_source_progression_migration"
+    );
 }
 
 mod zero_cost_diagnostic {

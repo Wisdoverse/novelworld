@@ -401,6 +401,31 @@ fn validate_identity_context(
     Ok(())
 }
 
+fn validate_acquired_claim(
+    persisted: &ChatTurnClaim,
+    character: &CharacterInfo,
+    character_context: &CharacterContextEnvelope,
+    current_chapter: i32,
+) -> std::result::Result<(), (&'static str, AgentRequestError)> {
+    if persisted.world_revision != character_context.world_revision {
+        return Err(("claim_revision_mismatch", AgentRequestError::TurnConflict));
+    }
+    validate_identity_context(&persisted.reader_identity_type, character_context)
+        .map_err(|error| ("identity_context_mismatch", error))?;
+    if persisted.chapter_context > current_chapter {
+        return Err(("superseded", AgentRequestError::NotFound));
+    }
+    if !turn_has_safe_persona_provenance(persisted) {
+        return Err(("superseded", AgentRequestError::TurnConflict));
+    }
+    let marker = validate_prompt_context(character, persisted.chapter_context)
+        .map_err(|error| ("superseded", error))?;
+    if persisted.persona_source_chapter_high_water != Some(marker) {
+        return Err(("superseded", AgentRequestError::TurnConflict));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod availability_tests {
     use super::character_is_available;
@@ -924,81 +949,23 @@ impl AgentCommandHandler {
                 claim: persisted,
                 attempt,
             } => {
-                if persisted.world_revision != character_context.world_revision {
-                    self.memory_manager
-                        .chat_repo
-                        .fail_turn(persisted.id, attempt, "claim_revision_mismatch")
-                        .await
-                        .map_err(AgentRequestError::Unavailable)?;
-                    return Err(AgentRequestError::TurnConflict);
-                }
-                if let Err(error) =
-                    validate_identity_context(&persisted.reader_identity_type, &character_context)
-                {
+                if let Err((reason, error)) = validate_acquired_claim(
+                    &persisted,
+                    &character,
+                    &character_context,
+                    reading.current_chapter,
+                ) {
                     let released = self
                         .memory_manager
                         .chat_repo
-                        .fail_turn(persisted.id, attempt, "identity_context_mismatch")
+                        .fail_turn(persisted.id, attempt, reason)
                         .await
                         .map_err(AgentRequestError::Unavailable)?;
-                    if !released {
-                        return Err(AgentRequestError::TurnConflict);
-                    }
-                    return Err(error);
-                }
-                if persisted.chapter_context > reading.current_chapter {
-                    let released = self
-                        .memory_manager
-                        .chat_repo
-                        .fail_turn(persisted.id, attempt, "superseded")
-                        .await
-                        .map_err(AgentRequestError::Unavailable)?;
-                    if !released {
-                        return Err(AgentRequestError::TurnConflict);
-                    }
-                    return Err(AgentRequestError::NotFound);
-                }
-                if !turn_has_safe_persona_provenance(&persisted) {
-                    let released = self
-                        .memory_manager
-                        .chat_repo
-                        .fail_turn(persisted.id, attempt, "superseded")
-                        .await
-                        .map_err(AgentRequestError::Unavailable)?;
-                    if !released {
-                        return Err(AgentRequestError::TurnConflict);
-                    }
-                    return Err(AgentRequestError::TurnConflict);
-                }
-                let current_persona_source_chapter_high_water =
-                    match validate_prompt_context(&character, persisted.chapter_context) {
-                        Ok(chapter) => chapter,
-                        Err(error) => {
-                            let released = self
-                                .memory_manager
-                                .chat_repo
-                                .fail_turn(persisted.id, attempt, "superseded")
-                                .await
-                                .map_err(AgentRequestError::Unavailable)?;
-                            if !released {
-                                return Err(AgentRequestError::TurnConflict);
-                            }
-                            return Err(error);
-                        }
-                    };
-                if persisted.persona_source_chapter_high_water
-                    != Some(current_persona_source_chapter_high_water)
-                {
-                    let released = self
-                        .memory_manager
-                        .chat_repo
-                        .fail_turn(persisted.id, attempt, "superseded")
-                        .await
-                        .map_err(AgentRequestError::Unavailable)?;
-                    if !released {
-                        return Err(AgentRequestError::TurnConflict);
-                    }
-                    return Err(AgentRequestError::TurnConflict);
+                    return Err(if released {
+                        error
+                    } else {
+                        AgentRequestError::TurnConflict
+                    });
                 }
                 let reading = ReadingContext {
                     user_id: persisted.user_id,

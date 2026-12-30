@@ -125,6 +125,8 @@ rebuilds that inventory and reviews the 379 records outside the earlier lists.
 Of the 184 lowercase fix subjects in [#1010](https://github.com/Wisdoverse/novelworld/issues/1010),
 137 overlap those questions. [#1018](https://github.com/Wisdoverse/novelworld/issues/1018)
 adds 29 distinct corrective records. Counts refer to revisions.
+[#1193](https://github.com/Wisdoverse/novelworld/issues/1193) extends four
+examples from #1018 with bounded generated checks and controlled browser schedules.
 
 Record new evidence in the owning issue. Preserve the original commit and its
 parent. Name the predicate and its witness. Record the evidence class, bounds,
@@ -178,6 +180,10 @@ view/routine/trigger dependencies, undeclared cross-owner foreign keys, and
 missing static runtime hooks. Existing shared-schema debt is exact and visible,
 not a general allowlist; adding declared debt is a versioned policy change that
 must be justified in review.
+
+The Rust checker applies its unsafe and foreign ABI rule when collecting
+facts for Domain, Application, and Interface. The self-test exercises
+syntax and diagnostics. It does not execute the checked code.
 
 Nine existing migrations contain executable `DO` bodies that the conservative
 parser intentionally does not interpret. Each is an exact normalized full-file
@@ -477,9 +483,16 @@ Use `fixture_write!` for standalone successful fixture INSERT, UPDATE, and
 DELETE statements on a named pool. Pass the pool, SQL literal, and bind
 values in order. Keep reads, transaction writes, and statements whose results
 or errors are checked as explicit SQLx calls.
+Use the same macro for standalone literal DDL without binds in the auth and
+legacy migration fixtures on disposable PostgreSQL.
 
 Use `raw_world_state` to inspect persisted JSON, including malformed fixtures.
 `world_state_row` uses `get_or_create` and returns a domain object.
+
+Run `cargo test --locked -p integration-tests --test repository_contracts
+production_repositories_match_fresh_schema -- --exact` against freshly migrated
+PostgreSQL. The chat cases check stale claims, rewind visibility, lease reclaim,
+and rollback on a duplicate message ID.
 
 Run retained-source replay checks with a loopback S3 fixture and the disposable
 PostgreSQL database below.
@@ -502,6 +515,10 @@ concurrent migration safety need separate evidence.
 The legacy chat drift cases keep damage SQL, expected error, and repair SQL
 together. Progress rollback compares both relations before and after the
 failed migration.
+
+The chat replay ranges assume append-only numbering in `ALL_MIGRATIONS`.
+Check both ordered sequences if the full list changes.
+[#1199](https://github.com/Wisdoverse/novelworld/issues/1199)
 
 Run `cargo test --locked -p novel-service --lib lore_search_keeps_the_first_32_distinct_candidates`
 to compare lore terms with the ordered candidate stream. The generated inputs
@@ -810,8 +827,10 @@ docker compose -f docker-compose.test.yml down -v
 ```
 
 Run both ignored `world_source_http` tests against freshly migrated PostgreSQL
-when changing next-source progress. The scenario covers saved reads through a
-separate read-only router and joins concurrent advances before checking progress.
+when changing source routes or next-source progress. Keep the public GET
+principals explicit and the missing-token internal GET separate. The tests
+cover saved reads through a separate read-only router and join concurrent
+advances before checking progress.
 
 Use [the shared PostgreSQL test setup](tests/integration/tests/common/mod.rs)
 for direct connections to the integration test database. Set the connection cap
@@ -828,6 +847,11 @@ against freshly migrated PostgreSQL. The fixture checks the exact prompt and
 paged history sequences against committed message pairs, including a rewind,
 reader identity, equal timestamps, and chapter-chat visibility for legacy
 and guarded clients. This verifies repository behavior.
+
+Run `cargo test --locked -p integration-tests --test repository_contracts
+narrative_node_first_writer_is_immutable_under_concurrent_and_repeated_save -- --exact`
+against freshly migrated PostgreSQL to check the single-choice node fixture.
+The same suite covers choice ordering, entry races, and the chat revision fence.
 
 The production-shaped development base uses PostgreSQL-backed cache mode and
 does not start Redis. To exercise the optional production Redis projection,

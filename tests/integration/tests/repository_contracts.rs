@@ -444,6 +444,26 @@ fn transition(chapter: i32, rendered_narrative: impl Into<String>) -> NarrativeT
     }
 }
 
+fn single_choice_node(
+    novel_id: Uuid,
+    chapter: i32,
+    description: impl Into<String>,
+    text: impl Into<String>,
+    hint: &str,
+) -> NarrativeNode {
+    NarrativeNode::new(
+        novel_id,
+        chapter,
+        description.into(),
+        vec![NarrativeChoice {
+            index: 0,
+            text: text.into(),
+            hint: hint.into(),
+            generated_consequence: None,
+        }],
+    )
+}
+
 #[tokio::test]
 async fn accepted_import_already_has_durable_chapters_and_claim() {
     let pool = connect_test_pool(4).await;
@@ -2005,30 +2025,17 @@ async fn narrative_node_first_writer_is_immutable_under_concurrent_and_repeated_
         user_id
     );
 
-    let mut first = NarrativeNode::new(
-        novel_id,
-        1,
-        "first candidate".into(),
-        vec![NarrativeChoice {
-            index: 0,
-            text: "first option".into(),
-            hint: "first hint".into(),
-            generated_consequence: None,
-        }],
-    )
-    .with_anchor_quote("first anchor".into())
-    .for_user(user_id);
+    let mut first =
+        single_choice_node(novel_id, 1, "first candidate", "first option", "first hint")
+            .with_anchor_quote("first anchor".into())
+            .for_user(user_id);
     first.created_at = chrono::DateTime::from_timestamp_micros(1_700_000_000_000_000).unwrap();
-    let mut second = NarrativeNode::new(
+    let mut second = single_choice_node(
         novel_id,
         1,
-        "second candidate".into(),
-        vec![NarrativeChoice {
-            index: 0,
-            text: "second option".into(),
-            hint: "second hint".into(),
-            generated_consequence: None,
-        }],
+        "second candidate",
+        "second option",
+        "second hint",
     )
     .with_anchor_quote("second anchor".into())
     .for_user(user_id);
@@ -4950,26 +4957,21 @@ async fn production_repositories_match_fresh_schema() {
             .await
             .unwrap();
     assert_eq!(stored_world_revision, claim.world_revision);
-    let user_message = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "user".into(),
-        "Hello".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(claim.id);
-    let character_message = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "character".into(),
-        "Welcome".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(claim.id);
+    let chat_message_pair = |turn_id, chapter, user_text: &str, reply: &str| {
+        [("user", user_text), ("character", reply)].map(|(role, text)| {
+            ChatMessage::new(
+                user_id,
+                character_id,
+                novel_id,
+                role.into(),
+                text.into(),
+                Some("Reader".into()),
+                Some(chapter),
+            )
+            .with_turn_id(turn_id)
+        })
+    };
+    let [user_message, character_message] = chat_message_pair(claim.id, 1, "Hello", "Welcome");
     let before_fence = acknowledged("chat");
     let stale_revision_claim = ChatTurnClaim {
         world_revision: [2; 32],
@@ -4984,13 +4986,16 @@ async fn production_repositories_match_fresh_schema() {
         )
         .await
         .is_err());
-    let (pre_commit_status, pre_commit_messages): (String, i64) = sqlx::query_as(
-        "SELECT status, (SELECT COUNT(*) FROM chat_messages WHERE turn_id = $1) FROM chat_turns WHERE id = $1",
-    )
-    .bind(claim.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let chat_status_and_count = async |turn_id| -> (String, i64) {
+        sqlx::query_as(
+            "SELECT status, (SELECT COUNT(*) FROM chat_messages WHERE turn_id = $1) FROM chat_turns WHERE id = $1",
+        )
+        .bind(turn_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let (pre_commit_status, pre_commit_messages) = chat_status_and_count(claim.id).await;
     assert_eq!(pre_commit_status, "in_progress");
     assert_eq!(pre_commit_messages, 0);
     assert_eq!(acknowledged("chat"), before_fence);
@@ -5000,13 +5005,7 @@ async fn production_repositories_match_fresh_schema() {
         .await
         .unwrap();
 
-    let (completed_chat, message_count): (String, i64) = sqlx::query_as(
-        "SELECT status, (SELECT COUNT(*) FROM chat_messages WHERE turn_id = $1) FROM chat_turns WHERE id = $1",
-    )
-    .bind(claim.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (completed_chat, message_count) = chat_status_and_count(claim.id).await;
     assert_eq!((completed_chat.as_str(), message_count), ("completed", 2));
     assert_eq!(acknowledged("chat") - before_commit, 1);
 
@@ -5083,26 +5082,12 @@ async fn production_repositories_match_fresh_schema() {
         BeginChatTurn::Acquired { attempt, .. } => attempt,
         result => panic!("unexpected future turn reservation: {result:?}"),
     };
-    let future_user_message = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "user".into(),
-        "Ask about the future".into(),
-        Some("Reader".into()),
-        Some(3),
-    )
-    .with_turn_id(future_claim.id);
-    let future_character_message = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "character".into(),
-        "A future spoiler".into(),
-        Some("Reader".into()),
-        Some(3),
-    )
-    .with_turn_id(future_claim.id);
+    let [future_user_message, future_character_message] = chat_message_pair(
+        future_claim.id,
+        3,
+        "Ask about the future",
+        "A future spoiler",
+    );
     let before_future = acknowledged("chat");
     chat_repo
         .complete_turn(
@@ -5113,13 +5098,7 @@ async fn production_repositories_match_fresh_schema() {
         )
         .await
         .unwrap();
-    let (future_status, future_messages): (String, i64) = sqlx::query_as(
-        "SELECT status, (SELECT COUNT(*) FROM chat_messages WHERE turn_id = $1) FROM chat_turns WHERE id = $1",
-    )
-    .bind(future_claim.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (future_status, future_messages) = chat_status_and_count(future_claim.id).await;
     assert_eq!((future_status.as_str(), future_messages), ("completed", 2));
     assert_eq!(acknowledged("chat") - before_future, 1);
     let messages = chat_repo
@@ -5204,26 +5183,8 @@ async fn production_repositories_match_fresh_schema() {
         result => panic!("unexpected reclaimed turn: {result:?}"),
     };
     assert_eq!(reclaimed_attempt, 2);
-    let reclaimed_user = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "user".into(),
-        "Retry me".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(reclaim_claim.id);
-    let reclaimed_character = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "character".into(),
-        "Recovered once".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(reclaim_claim.id);
+    let [reclaimed_user, reclaimed_character] =
+        chat_message_pair(reclaim_claim.id, 1, "Retry me", "Recovered once");
     let before_reclaim = acknowledged("chat");
     assert!(chat_repo
         .complete_turn(&reclaim_claim, 1, &reclaimed_user, &reclaimed_character,)
@@ -5351,26 +5312,8 @@ async fn production_repositories_match_fresh_schema() {
         BeginChatTurn::Acquired { attempt, .. } => attempt,
         result => panic!("unexpected rollback turn reservation: {result:?}"),
     };
-    let rollback_user = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "user".into(),
-        "Atomic?".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(rollback_claim.id);
-    let mut rollback_character = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "character".into(),
-        "Yes".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(rollback_claim.id);
+    let [rollback_user, mut rollback_character] =
+        chat_message_pair(rollback_claim.id, 1, "Atomic?", "Yes");
     rollback_character.id = rollback_user.id;
     assert!(chat_repo
         .complete_turn(
@@ -5381,13 +5324,7 @@ async fn production_repositories_match_fresh_schema() {
         )
         .await
         .is_err());
-    let (rollback_status, rollback_messages): (String, i64) = sqlx::query_as(
-        "SELECT status, (SELECT COUNT(*) FROM chat_messages WHERE turn_id = $1) FROM chat_turns WHERE id = $1",
-    )
-    .bind(rollback_claim.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (rollback_status, rollback_messages) = chat_status_and_count(rollback_claim.id).await;
     assert_eq!(rollback_status, "in_progress");
     assert_eq!(rollback_messages, 0);
     assert_eq!(acknowledged("chat"), before_chat_rollback);
@@ -5477,16 +5414,12 @@ async fn production_repositories_match_fresh_schema() {
     ));
 
     let node_repo = PgNarrativeNodeRepository::new(pool.clone());
-    let node = NarrativeNode::new(
+    let node = single_choice_node(
         novel_id,
         1,
-        "A decisive moment".into(),
-        vec![NarrativeChoice {
-            index: 0,
-            text: "Stay".into(),
-            hint: "Stand your ground".into(),
-            generated_consequence: None,
-        }],
+        "A decisive moment",
+        "Stay",
+        "Stand your ground",
     );
     node_repo.save(&node).await.unwrap();
     node_repo.save(&node).await.unwrap();
@@ -5613,16 +5546,12 @@ async fn production_repositories_match_fresh_schema() {
         .fingerprint();
     let mut more_drafts = Vec::new();
     for chapter_number in 2..=4 {
-        let next = NarrativeNode::new(
+        let next = single_choice_node(
             novel_id,
             chapter_number,
             format!("Decision {chapter_number}"),
-            vec![NarrativeChoice {
-                index: 0,
-                text: format!("Choice {chapter_number}"),
-                hint: "Continue".into(),
-                generated_consequence: None,
-            }],
+            format!("Choice {chapter_number}"),
+            "Continue",
         );
         node_repo.save(&next).await.unwrap();
         more_drafts.push(ChoiceCommit {
@@ -5741,17 +5670,7 @@ async fn production_repositories_match_fresh_schema() {
     let valid_state = raw_world_state(&pool, user_id, novel_id).await;
     assert_eq!(valid_state["choices"].as_array().unwrap().len(), 3);
 
-    let too_late = NarrativeNode::new(
-        novel_id,
-        6,
-        "Decision 6".into(),
-        vec![NarrativeChoice {
-            index: 0,
-            text: "Choice 6".into(),
-            hint: "Too late".into(),
-            generated_consequence: None,
-        }],
-    );
+    let too_late = single_choice_node(novel_id, 6, "Decision 6", "Choice 6", "Too late");
     node_repo.save(&too_late).await.unwrap();
     let too_late_draft = ChoiceCommit {
         user_id,
@@ -5858,16 +5777,12 @@ async fn production_repositories_match_fresh_schema() {
         .fingerprint();
     choice_repo.commit_choice(&more_drafts[2]).await.unwrap();
 
-    let non_monotonic_node = NarrativeNode::new(
+    let non_monotonic_node = single_choice_node(
         novel_id,
         4,
-        "A second decision at an already committed chapter".into(),
-        vec![NarrativeChoice {
-            index: 0,
-            text: "Rewrite the past".into(),
-            hint: "Rejected".into(),
-            generated_consequence: None,
-        }],
+        "A second decision at an already committed chapter",
+        "Rewrite the past",
+        "Rejected",
     )
     .for_user(user_id);
     node_repo.save(&non_monotonic_node).await.unwrap();
@@ -6440,16 +6355,12 @@ async fn open_world_and_choice_race_linearizes_without_partial_commit() {
     };
     let node_repo = PgNarrativeNodeRepository::new(pool.clone());
     let choice_repo = PgUserChoiceRepository::new(pool.clone());
-    let node = NarrativeNode::new(
+    let node = single_choice_node(
         novel_id,
         1,
-        "The last branch before entry".into(),
-        vec![NarrativeChoice {
-            index: 0,
-            text: "Enter".into(),
-            hint: "Continue".into(),
-            generated_consequence: None,
-        }],
+        "The last branch before entry",
+        "Enter",
+        "Continue",
     );
     node_repo.save(&node).await.unwrap();
     let draft = ChoiceCommit {
@@ -6505,16 +6416,12 @@ async fn open_world_and_choice_race_linearizes_without_partial_commit() {
         }
     }
 
-    let frozen_node = NarrativeNode::new(
+    let frozen_node = single_choice_node(
         novel_id,
         2,
-        "A branch submitted after entry".into(),
-        vec![NarrativeChoice {
-            index: 0,
-            text: "Too late".into(),
-            hint: "Rejected".into(),
-            generated_consequence: None,
-        }],
+        "A branch submitted after entry",
+        "Too late",
+        "Rejected",
     );
     node_repo.save(&frozen_node).await.unwrap();
     let frozen_draft = ChoiceCommit {
@@ -6564,16 +6471,12 @@ async fn legacy_orphan_choice_blocks_sealed_world_boundaries_and_exact_replay() 
     let choice_repo = PgUserChoiceRepository::new(pool.clone());
     let turn_repo = PgWorldTurnRepository::new(pool.clone());
     let initial = world_repo.get_or_create(user_id, novel_id).await.unwrap();
-    let node = NarrativeNode::new(
+    let node = single_choice_node(
         novel_id,
         7,
-        "A durable late choice".into(),
-        vec![NarrativeChoice {
-            index: 0,
-            text: "Take the hidden road".into(),
-            hint: "Commit the branch".into(),
-            generated_consequence: None,
-        }],
+        "A durable late choice",
+        "Take the hidden road",
+        "Commit the branch",
     );
     node_repo.save(&node).await.unwrap();
     let draft = ChoiceCommit {
@@ -6768,16 +6671,12 @@ async fn world_turn_complete_rechecks_durable_choice_projection() {
     let attempt = world_turn_acquire(&turn_repo, &claim).await;
     let state_before = raw_world_state(&pool, user_id, novel_id).await;
 
-    let node = NarrativeNode::new(
+    let node = single_choice_node(
         novel_id,
         7,
-        "A choice lost from the projection".into(),
-        vec![NarrativeChoice {
-            index: 0,
-            text: "Late branch".into(),
-            hint: "Must not cross the turn commit".into(),
-            generated_consequence: None,
-        }],
+        "A choice lost from the projection",
+        "Late branch",
+        "Must not cross the turn commit",
     );
     PgNarrativeNodeRepository::new(pool.clone())
         .save(&node)
@@ -7700,16 +7599,12 @@ async fn chat_branch_commit_during_provider_generation_is_revision_fenced() {
     )
     .await;
 
-    let node = NarrativeNode::new(
+    let node = single_choice_node(
         novel_id,
         1,
-        "A branch chosen while the provider is running".into(),
-        vec![NarrativeChoice {
-            index: 0,
-            text: "Take the hidden road".into(),
-            hint: "Commit the branch".into(),
-            generated_consequence: None,
-        }],
+        "A branch chosen while the provider is running",
+        "Take the hidden road",
+        "Commit the branch",
     );
     PgNarrativeNodeRepository::new(pool.clone())
         .save(&node)

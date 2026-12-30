@@ -138,10 +138,10 @@ impl PgWorldTurnRepository {
         Self { pool }
     }
 
-    fn completed_result(row: &WorldTurnRow) -> Result<WorldTurnResult> {
+    fn completed_result(row: &mut WorldTurnRow) -> Result<WorldTurnResult> {
         let result = serde_json::from_value::<WorldTurnResult>(
             row.result
-                .clone()
+                .take()
                 .context("completed world turn is missing its result")?,
         )
         .context("completed world turn result is invalid")?;
@@ -239,13 +239,13 @@ impl WorldTurnRepository for PgWorldTurnRepository {
             return Ok(BeginWorldTurn::Stale);
         };
         ensure_choice_projection_consistent(&mut *tx, claim.user_id, claim.novel_id).await?;
-        let row = sqlx::query_as::<_, WorldTurnRow>(
+        let mut row = sqlx::query_as::<_, WorldTurnRow>(
             "SELECT id,user_id,novel_id,request_fingerprint,action,resolution, \
              expected_turn_number,expected_source_chapter,status,attempt,failure_code, \
              memory_projection_status,COALESCE(lease_expires_at <= NOW(),FALSE) AS lease_expired,result \
              FROM world_turns WHERE id=$1 FOR UPDATE",
         ).bind(claim.id).fetch_optional(&mut *tx).await?;
-        if let Some(row) = &row {
+        if let Some(row) = &mut row {
             if !row.matches(claim)? {
                 return Ok(BeginWorldTurn::Conflict);
             }
@@ -445,8 +445,8 @@ impl WorldTurnRepository for PgWorldTurnRepository {
         .fetch_all(&self.pool)
         .await?;
         let mut results = Vec::with_capacity(rows.len());
-        for row in rows {
-            match Self::completed_result(&row) {
+        for mut row in rows {
+            match Self::completed_result(&mut row) {
                 Ok(result) => results.push(result),
                 Err(error) => tracing::error!(
                     turn_id = %row.id,

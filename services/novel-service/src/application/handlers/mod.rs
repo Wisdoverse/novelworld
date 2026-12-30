@@ -132,18 +132,18 @@ async fn validated_json<T>(
 where
     T: DeserializeOwned,
 {
-    let mut last_error = None;
-    let mut current_prompt = prompt.to_string();
-    for attempt in 1..=3 {
+    let mut current_prompt = Cow::Borrowed(prompt);
+    let mut attempt = 1;
+    loop {
         // Transport retries already live in the shared client. This loop is
         // only for a fresh model response after JSON/schema validation fails.
         let raw = if let Some((name, schema)) = schema {
             budget
-                .chat_json_with_schema(llm, user_id, task, &current_prompt, name, schema)
+                .chat_json_with_schema(llm, user_id, task, current_prompt.as_ref(), name, schema)
                 .await?
         } else {
             budget
-                .chat_json(llm, user_id, task, &current_prompt)
+                .chat_json(llm, user_id, task, current_prompt.as_ref())
                 .await?
         };
         let result = serde_json::from_str::<T>(json_object_payload(&raw))
@@ -156,14 +156,16 @@ where
             Ok(value) => return Ok(value),
             Err(error) => {
                 tracing::warn!(attempt, task = ?task, "LLM JSON output failed validation");
-                current_prompt = format!(
+                if attempt == 3 {
+                    return Err(error);
+                }
+                current_prompt = Cow::Owned(format!(
                     "{prompt}\n\nCORRECTION REQUIRED: the previous response failed validation: {error}. Return a new JSON object that fixes this error. Do not repeat the rejected value."
-                );
-                last_error = Some(error);
+                ));
+                attempt += 1;
             }
         }
     }
-    Err(last_error.expect("three validation attempts produce an error"))
 }
 
 async fn extract_character_summary(
@@ -574,6 +576,46 @@ mod validated_json_tests {
         assert_eq!(error.to_string(), "synthetic transport failure");
         llm.assert_prompts(&[ordinary]);
         assert_eq!(budget.remaining.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn validation_stops_after_three_rejections_with_the_original_error() {
+        #[derive(Debug, PartialEq, Eq, thiserror::Error)]
+        #[error("rejected row {0}")]
+        struct Rejected(u64);
+
+        let prompt = "原稿\nCafé";
+        let malformed = "{";
+        let llm = SummaryScript::new([
+            Ok(malformed.into()),
+            Ok(r#"{"row":2}"#.into()),
+            Ok(r#"{"row":3}"#.into()),
+        ]);
+        let budget = ImportLlmDispatchBudget::new(4);
+        let schema = summary_response_schema();
+        let error = validated_json(
+            &llm,
+            &budget,
+            Uuid::nil(),
+            NovelLlmTask::CharacterExtraction,
+            prompt,
+            Some((CHARACTER_SUMMARY_SCHEMA_VERSION, &schema)),
+            |value: &serde_json::Value| Err(Rejected(value["row"].as_u64().unwrap()).into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.downcast_ref::<Rejected>(), Some(&Rejected(3)));
+
+        let correction = |error: &dyn std::fmt::Display| {
+            format!("{prompt}\n\nCORRECTION REQUIRED: the previous response failed validation: {error}. Return a new JSON object that fixes this error. Do not repeat the rejected value.")
+        };
+        let malformed_error = serde_json::from_str::<serde_json::Value>(malformed).unwrap_err();
+        llm.assert_prompts(&[
+            prompt.into(),
+            correction(&malformed_error),
+            correction(&Rejected(2)),
+        ]);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 1);
     }
 
     struct InvalidThenValid {
@@ -2619,10 +2661,10 @@ impl NovelCommandHandler {
                 .map(|(index, expected_boundaries)| {
                     let llm = self.llm.clone();
                     let llm_budget = llm_budget.clone();
-                    let chapter = chapters[index].clone();
+                    let chapter = &chapters[index];
                     async move {
                         let prompt =
-                            chapter_boundary_detector::build_prompt(&chapter, expected_boundaries)?;
+                            chapter_boundary_detector::build_prompt(chapter, expected_boundaries)?;
                         let detection: chapter_boundary_detector::ChapterBoundaryDetection =
                             validated_json(
                                 llm.as_ref(),
@@ -2642,7 +2684,7 @@ impl NovelCommandHandler {
                             )
                             .await?;
                         let parts = chapter_boundary_detector::split_chapter(
-                            &chapter,
+                            chapter,
                             &detection,
                             expected_boundaries,
                         )?;
@@ -2654,11 +2696,11 @@ impl NovelCommandHandler {
                 .await
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
-            let repairs = results.into_iter().collect::<HashMap<_, _>>();
+            let mut repairs = results.into_iter().collect::<HashMap<_, _>>();
             let mut repaired = Vec::new();
             for (index, chapter) in chapters.into_iter().enumerate() {
-                match repairs.get(&index) {
-                    Some(parts) => repaired.extend(parts.iter().cloned()),
+                match repairs.remove(&index) {
+                    Some(parts) => repaired.extend(parts),
                     None => repaired.push(chapter),
                 }
             }

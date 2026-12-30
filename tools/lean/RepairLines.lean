@@ -155,3 +155,54 @@ example :
   by decide
 
 end RepairLines
+
+namespace RepairLines
+
+abbrev Repairs (α : Type) := Nat → Option (List α)
+
+def chunk (repairs : Repairs α) (row : α × Nat) : List α :=
+  (repairs row.2).getD [row.1]
+
+def eraseRepair (repairs : Repairs α) (index : Nat) : Repairs α :=
+  fun i => if i = index then none else repairs i
+
+def consumeRepairs (repairs : Repairs α) : List (α × Nat) → List α
+  | [] => []
+  | row :: rest => chunk repairs row ++ consumeRepairs (eraseRepair repairs row.2) rest
+
+theorem consume_matches_lookup (rows : List (α × Nat)) (repairs : Repairs α)
+    (distinct : (rows.map Prod.snd).Nodup) :
+    consumeRepairs repairs rows = rows.flatMap (chunk repairs) := by
+  induction rows generalizing repairs with
+  | nil => rfl
+  | cons row rest ih =>
+    obtain ⟨unused, tail⟩ := List.nodup_cons.mp distinct
+    simp only [consumeRepairs, List.flatMap_cons, ih _ tail]
+    congr 1
+    simp only [List.flatMap_def]
+    congr 1
+    apply List.map_congr_left
+    intro next member
+    have ne : next.2 ≠ row.2 := fun same =>
+      unused (same ▸ List.mem_map_of_mem member)
+    simp [chunk, eraseRepair, ne]
+
+theorem enumerated_reads_unique (rows : List α) : (rows.zipIdx.map Prod.snd).Nodup := by
+  rw [List.zipIdx_map_snd]
+  exact List.nodup_range'
+
+theorem plan_indices_unique (sizes : List Nat) (threshold : Nat) :
+    (((sizes.zipIdx).filter (fun entry => threshold < entry.1)).map Prod.snd).Nodup :=
+  (enumerated_reads_unique sizes).sublist ((List.filter_sublist ..).map Prod.snd)
+
+private def completed : Repairs Nat
+  | 0 => some [10, 11]
+  | 2 => some [30, 31]
+  | _ => none
+
+example : consumeRepairs completed ([1, 2, 3].zipIdx) = [10, 11, 2, 30, 31] := by decide
+
+example : consumeRepairs completed [(1, 0), (1, 0)] ≠
+    [(1, 0), (1, 0)].flatMap (chunk completed) := by decide
+
+end RepairLines
