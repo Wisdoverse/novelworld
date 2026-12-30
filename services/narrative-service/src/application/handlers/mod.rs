@@ -767,16 +767,16 @@ impl NarrativeCommandHandler {
     fn choices_only_world_state(mut world_state: WorldState) -> NarrativeResult<WorldState> {
         let choices = world_state
             .state
-            .get("choices")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
+            .as_object_mut()
+            .and_then(|root| root.remove("choices"))
+            .filter(serde_json::Value::is_array)
             .ok_or_else(|| {
                 NarrativeError::Internal(anyhow::anyhow!(WorldStateError::InvalidChoices))
             })?;
-        world_state.state = serde_json::json!({
-            "choices": choices,
-            "world_events": [],
-        });
+        let mut restricted = serde_json::Map::new();
+        restricted.insert("choices".into(), choices);
+        restricted.insert("world_events".into(), serde_json::Value::Array(Vec::new()));
+        world_state.state = serde_json::Value::Object(restricted);
         Ok(world_state)
     }
 
@@ -958,13 +958,16 @@ impl NarrativeCommandHandler {
                 "Create PlayerEntity before entering an original-player branch".into(),
             ));
         }
-        let visible_state = if self_identity {
-            world_state.clone()
-        } else {
-            Self::choices_only_world_state(world_state.clone())?
-        };
-        self.require_world_source_visible(user_id, novel_id, &visible_state)
-            .await?;
+        if self_identity {
+            self.require_world_source_visible(user_id, novel_id, &world_state)
+                .await?;
+        } else if let Some(chapter) = world_state
+            .latest_choice_chapter()
+            .map_err(|error| NarrativeError::Internal(anyhow::anyhow!(error)))?
+        {
+            self.require_source_chapter_visible(user_id, novel_id, chapter)
+                .await?;
+        }
         Ok((
             world_state,
             self_identity.then_some(player).flatten(),
@@ -3358,6 +3361,37 @@ fn validate_player_chapter(content: &str) -> NarrativeResult<()> {
 #[cfg(test)]
 mod timeline_tests {
     use super::*;
+
+    #[test]
+    fn choices_only_world_state_reuses_the_owned_choice_array() {
+        use serde_json::json;
+
+        let mut world = WorldState::new(Uuid::new_v4(), Uuid::new_v4());
+        let identity = (world.user_id, world.novel_id, world.updated_at);
+        let choices = json!([{ "chapter": 2, "custom": { "values": ["抉择", null] } }]);
+        world.state = json!({
+            "choices": choices,
+            "world_events": ["previous event"],
+            "player_entity": { "secret": "player" },
+            "open_world": { "secret": "session" },
+            "extension": { "secret": "extension" },
+        });
+        let choices_storage = world.state["choices"].as_array().unwrap().as_ptr();
+
+        let projected = NarrativeCommandHandler::choices_only_world_state(world).unwrap();
+        assert_eq!(
+            projected.state,
+            json!({ "choices": choices, "world_events": [] })
+        );
+        assert_eq!(
+            (projected.user_id, projected.novel_id, projected.updated_at),
+            identity
+        );
+        assert_eq!(
+            projected.state["choices"].as_array().unwrap().as_ptr(),
+            choices_storage
+        );
+    }
 
     fn journal_entry(turn_number: i64, target_character_id: Uuid) -> WorldTurnJournalEntry {
         let now = Utc::now();

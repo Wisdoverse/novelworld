@@ -219,6 +219,176 @@ theorem status_does_not_expose_foreign_row (store : Repository) (scope : Scope) 
       rcases head with different | different <;> simp [different]
     simpa only [readStatus, List.find?_cons, misses, Bool.false_eq_true, ite_false] using tail
 
+namespace RestrictedChoiceView
+
+inductive Key where
+  | choices | events | player | session | extension (name : Nat)
+  deriving DecidableEq
+
+inductive Field where
+  | array (payload : List Nat) | chapter (value : Int) | invalid
+  deriving DecidableEq
+
+structure Snapshot where
+  scope : Scope
+  updatedAt : Nat
+  fields : List (Key × Field)
+  deriving DecidableEq
+
+inductive Error where
+  | invalidChoices | invalidPlayer | invalidSession | identityUnavailable | needsPlayer
+  | chapterUnavailable | behind
+  deriving DecidableEq
+
+def field (world : Snapshot) (key : Key) : Option Field :=
+  (world.fields.find? (fun entry => entry.1 == key)).map Prod.snd
+
+def rows (world : Snapshot) : Except Error (List Nat) :=
+  match field world .choices with
+  | none => .error .invalidChoices
+  | some value =>
+    match value with
+    | .array values => .ok values
+    | .chapter _ | .invalid => .error .invalidChoices
+
+def project (world : Snapshot) : Except Error Snapshot := do
+  let values ← rows world
+  pure { world with fields := [(.choices, .array values), (.events, .array [])] }
+
+theorem restricted_exact_fields (world : Snapshot) (values : List Nat)
+    (array : rows world = .ok values) :
+    project world = .ok ⟨world.scope, world.updatedAt,
+      [(.choices, .array values), (.events, .array [])]⟩ := by
+  unfold project
+  rw [array]
+  rfl
+
+def recheck (identity : Except Error Bool) (world : Snapshot) : Except Error Snapshot := do
+  if ← identity then pure world else project world
+
+theorem recheck_cannot_unredact (world : Snapshot) (values : List Nat)
+    (array : rows world = .ok values) (selfReader : Bool) :
+    (project world).bind (recheck (.ok selfReader)) = project world := by
+  rw [restricted_exact_fields world values array]
+  cases selfReader <;> rfl
+
+-- Treat the validator as a function of the exact payload, including failure.
+abbrev ChoiceCeiling := List Nat → Except Error (Option Int)
+
+def choiceScalar (decode : ChoiceCeiling) (world : Snapshot) : Except Error (Option Int) :=
+  (rows world).bind decode
+
+def component (key : Key) (error : Error) (world : Snapshot) : Except Error (Option Int) :=
+  match field world key with
+  | none => .ok none
+  | some value =>
+    match value with
+    | .chapter chapter => .ok (some chapter)
+    | .array _ | .invalid => .error error
+
+def highWater (decode : ChoiceCeiling) (world : Snapshot) : Except Error (Option Int) := do
+  let choice ← choiceScalar decode world
+  let player ← component .player .invalidPlayer world
+  let session ← component .session .invalidSession world
+  pure ((choice.toList ++ player.toList ++ session.toList).max?)
+
+theorem projected_high_water (decode : ChoiceCeiling) (world : Snapshot) :
+    (project world).bind (highWater decode) = choiceScalar decode world := by
+  unfold project choiceScalar
+  generalize rows world = selected
+  cases selected with
+  | error => rfl
+  | ok values =>
+    simp only [Except.bind, pure, Except.pure]
+    unfold highWater choiceScalar
+    change (decode values).bind _ = decode values
+    cases decode values with
+    | error => rfl
+    | ok ceiling => cases ceiling <;> rfl
+
+inductive Read where
+  | identity | currentChapter
+  deriving DecidableEq
+
+def checkSource (ceiling : Except Error (Option Int)) (chapter : Option Int) :
+    List Read × Except Error Unit :=
+  match ceiling with
+  | .error error => ([], .error error)
+  | .ok none => ([], .ok ())
+  | .ok (some source) =>
+    ([.currentChapter], match chapter with
+      | none => .error .chapterUnavailable
+      | some observed => if observed < source then .error .behind else .ok ())
+
+-- Only the restricted ceiling expression changes. The full self path and
+-- the two earlier gates are shared. Successful admission retains the input.
+def observe (decode : ChoiceCeiling) (restricted : Snapshot → Except Error (Option Int))
+    (world : Snapshot) (identity : Except Error Bool) (chapter : Option Int) :
+    List Read × Except Error Snapshot :=
+  match component .player .invalidPlayer world with
+  | .error error => ([], .error error)
+  | .ok player =>
+    match identity with
+    | .error error => ([.identity], .error error)
+    | .ok selfReader =>
+      if selfReader && player.isNone then ([.identity], .error .needsPlayer)
+      else
+        let checked := checkSource (if selfReader then highWater decode world else restricted world) chapter
+        (.identity :: checked.1, checked.2.map (fun _ => world))
+
+theorem restricted_observations_preserved (decode : ChoiceCeiling)
+    (world : Snapshot) (identity : Except Error Bool) (chapter : Option Int) :
+    observe decode (fun snapshot => (project snapshot).bind (highWater decode)) world identity chapter =
+      observe decode (choiceScalar decode) world identity chapter := by
+  unfold observe
+  cases component .player .invalidPlayer world with
+  | error => rfl
+  | ok player =>
+    cases identity with
+    | error => rfl
+    | ok selfReader =>
+      cases selfReader with
+      | true => rfl
+      | false =>
+        exact congrArg (fun ceiling =>
+          let checked := checkSource ceiling chapter
+          (Read.identity :: checked.1, checked.2.map (fun _ => world)))
+          (projected_high_water decode world)
+
+def sample : Snapshot := ⟨⟨1, 2⟩, 3,
+  [(.choices, .array [9]), (.events, .array [8]), (.player, .chapter 1),
+    (.session, .invalid), (.extension 5, .invalid)]⟩
+
+def sampleDecoder : ChoiceCeiling := fun rows =>
+  if rows.contains 0 then .error .invalidChoices else .ok ((rows.map Int.ofNat).max?)
+
+example : (project sample).bind (recheck (.ok true)) =
+    .ok ⟨sample.scope, sample.updatedAt, [(.choices, .array [9]), (.events, .array [])]⟩ := by rfl
+
+example : observe sampleDecoder (choiceScalar sampleDecoder) sample (.ok false) (some 8) =
+    ([.identity, .currentChapter], .error .behind) := by rfl
+
+example : observe sampleDecoder (choiceScalar sampleDecoder)
+    { sample with fields := [(.choices, .array [])] } (.ok false) none =
+    ([.identity], .ok ⟨sample.scope, sample.updatedAt, [(.choices, .array [])]⟩) := by rfl
+
+example : observe sampleDecoder (choiceScalar sampleDecoder)
+    { sample with fields := [(.choices, .array [9, 0])] } (.ok false) none =
+    ([.identity], .error .invalidChoices) := by rfl
+
+example : project { sample with fields := [] } = .error .invalidChoices := by rfl
+example : project { sample with fields := [(.choices, .invalid)] } =
+    .error .invalidChoices := by rfl
+
+example : observe sampleDecoder (choiceScalar sampleDecoder)
+    { sample with fields := [(.player, .invalid)] } (.error .identityUnavailable) none =
+    ([], .error .invalidPlayer) := by rfl
+
+example : observe sampleDecoder (choiceScalar sampleDecoder)
+    { sample with fields := [] } (.ok true) none = ([.identity], .error .needsPlayer) := by rfl
+
+end RestrictedChoiceView
+
 inductive Reply where
   | rejectedTransition
   | acceptedTransition (validConsequence : Bool)
@@ -281,5 +451,122 @@ example : choiceCall 3 [.rejectedTransition, .oversized, .acceptedTransition tru
     (2, .oversized) := by decide
 example : choiceCall 3 [.acceptedTransition false, .acceptedTransition true] =
     (1, .invalidConsequence) := by decide
+
+namespace CommitSections
+
+inductive Section (α : Type) where
+  | missing | malformed (raw : Nat) | present (value : α)
+  deriving DecidableEq
+
+inductive Error where
+  | earlier (reason : Nat) | root | player (reason : Nat) | session (reason : Nat)
+  | events | locations | threads
+  deriving DecidableEq
+
+abbrev Rows := List (Nat × Nat)
+
+structure Snapshot where
+  objectRoot : Bool
+  player : Nat
+  session : Nat
+  events : Section (List Nat)
+  locations : Section Rows
+  threads : Section Rows
+  untouched : Nat
+  updatedAt : Nat
+  deriving DecidableEq
+
+structure Edits where
+  player : Except Error Nat
+  session : Except Error Nat
+  events : List Nat
+  locations : Rows
+  threads : Rows
+
+def readSection {α : Type} (error : Error) (value : Section (List α)) : Except Error (List α) :=
+  match value with
+  | .missing => .ok []
+  | .malformed _ => .error error
+  | .present contents => .ok contents
+
+-- Rows denote valid objects with stable key equality. Both reducers use the
+-- same ordered overwrites; the list is a representation of the known keys.
+def upsert (before changes : Rows) : Rows :=
+  changes.foldl (fun rows change => (rows.filter (fun row => row.1 != change.1)) ++ [change]) before
+
+def staged (before : Snapshot) (edits : Edits) : Except Error Snapshot := do
+  if !before.objectRoot then throw .root
+  let player ← edits.player
+  let next := { before with player }
+  let session ← edits.session
+  let next := { next with session }
+  let events ← readSection .events next.events
+  let next := { next with events := .present (events ++ edits.events) }
+  let locations ← readSection .locations next.locations
+  let next := { next with locations := .present (upsert locations edits.locations) }
+  let threads ← readSection .threads next.threads
+  return { next with threads := .present (upsert threads edits.threads) }
+
+def preflight (before : Snapshot) (edits : Edits) : Except Error Snapshot := do
+  if !before.objectRoot then throw .root
+  let player ← edits.player
+  let session ← edits.session
+  let events ← readSection .events before.events
+  let locations ← readSection .locations before.locations
+  let threads ← readSection .threads before.threads
+  return { before with
+    player := player, session := session, events := .present (events ++ edits.events),
+    locations := .present (upsert locations edits.locations),
+    threads := .present (upsert threads edits.threads) }
+
+theorem staged_equals_preflight (before : Snapshot) (edits : Edits) :
+    staged before edits = preflight before edits := by
+  rfl
+
+def publish (before : Snapshot) (now : Nat) (next : Except Error Snapshot) :
+    Snapshot × Except Error Unit :=
+  match next with
+  | .error error => (before, .error error)
+  | .ok committed => ({ committed with updatedAt := now }, .ok ())
+
+def checkedCommit (before : Snapshot) (edits : Except Error Edits) (now : Nat) :
+    Snapshot × Except Error Unit :=
+  publish before now (edits.bind (preflight before))
+
+-- Earlier validator results and the successful clock sample are shared inputs.
+theorem same_world_and_result (before : Snapshot) (edits : Except Error Edits) (now : Nat) :
+    publish before now (edits.bind (staged before)) =
+      checkedCommit before edits now := by
+  cases edits with
+  | error => rfl
+  | ok edits =>
+    change publish before now (staged before edits) = publish before now (preflight before edits)
+    rw [staged_equals_preflight]
+
+theorem failure_preserves_world (before : Snapshot) (edits : Except Error Edits)
+    (now : Nat) (error : Error)
+    (failed : (checkedCommit before edits now).2 = .error error) :
+    checkedCommit before edits now = (before, .error error) := by
+  unfold checkedCommit at failed ⊢
+  generalize edits.bind (preflight before) = result at failed ⊢
+  cases result with
+  | ok after => cases failed
+  | error reason =>
+    cases failed
+    rfl
+
+def emptyEdits : Edits := ⟨.ok 5, .ok 6, [], [], []⟩
+def absent : Snapshot := ⟨true, 1, 2, .missing, .missing, .missing, 3, 4⟩
+
+example : checkedCommit { absent with threads := .malformed 9 } (.ok emptyEdits) 10 =
+    ({ absent with threads := .malformed 9 }, .error .threads) := by rfl
+
+example : (preflight { absent with locations := .malformed 9, threads := .malformed 8 }
+    emptyEdits) = .error .locations := by rfl
+
+example : checkedCommit absent (.ok emptyEdits) 10 =
+    (⟨true, 5, 6, .present [], .present [], .present [], 3, 10⟩, .ok ()) := by rfl
+
+end CommitSections
 
 end WorldEvolutionReplay

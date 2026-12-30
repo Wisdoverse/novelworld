@@ -2888,7 +2888,6 @@ fn analyze_snippet(
     module: Vec<String>,
     layer: Option<Layer>,
     dependency_packages: HashMap<String, String>,
-    facts_enabled: bool,
 ) -> Result<(Vec<Diagnostic>, Vec<SqlCall>, RuntimeFacts)> {
     let file = syn::parse_file(source)?;
     let mut diagnostics = Vec::new();
@@ -2926,7 +2925,7 @@ fn analyze_snippet(
             scopes: Vec::new(),
             query_scopes: Vec::new(),
             current_function: "<module>".into(),
-            facts_enabled,
+            facts_enabled: true,
             in_use: false,
             composition_root,
             saw_reqwest: false,
@@ -2945,6 +2944,10 @@ fn analyze_snippet(
 }
 
 pub fn self_test() -> Result<()> {
+    fn diagnostic_count(diagnostics: &[Diagnostic], code: &str) -> usize {
+        diagnostics.iter().filter(|item| item.code == code).count()
+    }
+
     assert_eq!(
         resolve_internal_layer(
             &[
@@ -2976,7 +2979,6 @@ pub fn self_test() -> Result<()> {
         vec!["infrastructure".into(), "persistence".into(), "test".into()],
         Some(Layer::Infrastructure),
         HashMap::new(),
-        true,
     )?;
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(sql_calls.len(), 2);
@@ -2988,7 +2990,6 @@ pub fn self_test() -> Result<()> {
         Vec::new(),
         None,
         HashMap::new(),
-        true,
     )?;
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert_eq!(diagnostics[0].code, "LAYER008");
@@ -3009,7 +3010,6 @@ pub fn self_test() -> Result<()> {
         vec!["infrastructure".into(), "persistence".into()],
         Some(Layer::Infrastructure),
         HashMap::new(),
-        true,
     )?;
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(sql_calls.len(), 1);
@@ -3036,22 +3036,15 @@ pub fn self_test() -> Result<()> {
         vec!["infrastructure".into(), "persistence".into()],
         Some(Layer::Infrastructure),
         HashMap::new(),
-        true,
     )?;
     assert_eq!(sql_calls.len(), 3, "{sql_calls:?}");
     assert_eq!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "SQL001")
-            .count(),
+        diagnostic_count(&diagnostics, "SQL001"),
         1,
         "{diagnostics:?}"
     );
     assert_eq!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "SQL005")
-            .count(),
+        diagnostic_count(&diagnostics, "SQL005"),
         2,
         "{diagnostics:?}"
     );
@@ -3081,13 +3074,9 @@ pub fn self_test() -> Result<()> {
         vec!["infrastructure".into(), "executor".into()],
         Some(Layer::Infrastructure),
         HashMap::new(),
-        true,
     )?;
     assert_eq!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "SQL001")
-            .count(),
+        diagnostic_count(&diagnostics, "SQL001"),
         4,
         "{diagnostics:?}"
     );
@@ -3100,7 +3089,6 @@ pub fn self_test() -> Result<()> {
         vec!["infrastructure".into(), "persistence".into()],
         Some(Layer::Infrastructure),
         HashMap::new(),
-        true,
     )?;
     assert!(diagnostics.iter().any(|item| item.code == "SQL006"));
 
@@ -3270,11 +3258,7 @@ pub fn self_test() -> Result<()> {
         &helper_dependencies,
     );
     assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "PKG009")
-            .count()
-            >= 7,
+        diagnostic_count(&diagnostics, "PKG009") >= 7,
         "{diagnostics:?}"
     );
     let helper_allowed = syn::parse_file(
@@ -3330,7 +3314,6 @@ pub fn self_test() -> Result<()> {
         ],
         Some(Layer::Infrastructure),
         dependency_maps["novel-service"].clone(),
-        true,
     )?;
     assert!(sql_calls.is_empty());
     assert!(diagnostics.iter().any(|item| item.code == "SQL001"));
@@ -3343,7 +3326,6 @@ pub fn self_test() -> Result<()> {
         vec!["infrastructure".into(), "persistence".into(), "glob".into()],
         Some(Layer::Infrastructure),
         dependency_maps["novel-service"].clone(),
-        true,
     )?;
     assert!(diagnostics.iter().any(|item| item.code == "SQL006"));
     let (diagnostics, _, _) = analyze_snippet(
@@ -3353,7 +3335,6 @@ pub fn self_test() -> Result<()> {
         vec!["domain".into(), "ports".into()],
         Some(Layer::Domain),
         dependency_maps["novel-service"].clone(),
-        true,
     )?;
     assert!(diagnostics
         .iter()
@@ -3384,15 +3365,8 @@ pub fn self_test() -> Result<()> {
         vec!["domain".into(), "entities".into()],
         Some(Layer::Domain),
         dependencies,
-        true,
     )?;
-    assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "LAYER002")
-            .count()
-            >= 5
-    );
+    assert!(diagnostic_count(&diagnostics, "LAYER002") >= 5);
     assert!(diagnostics.iter().any(|item| item.code == "LAYER001"));
 
     let application_source = r#"
@@ -3411,14 +3385,9 @@ pub fn self_test() -> Result<()> {
         vec!["application".into(), "handlers".into(), "io_escape".into()],
         Some(Layer::Application),
         HashMap::from([("tokio".into(), "tokio".into())]),
-        true,
     )?;
     assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "LAYER002")
-            .count()
-            >= 6,
+        diagnostic_count(&diagnostics, "LAYER002") >= 6,
         "{diagnostics:?}"
     );
 
@@ -3444,14 +3413,9 @@ pub fn self_test() -> Result<()> {
         vec!["interface".into(), "http".into(), "escape".into()],
         Some(Layer::Interface),
         interface_dependencies,
-        true,
     )?;
     assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "LAYER002")
-            .count()
-            >= 4,
+        diagnostic_count(&diagnostics, "LAYER002") >= 4,
         "{diagnostics:?}"
     );
 
@@ -3468,13 +3432,9 @@ pub fn self_test() -> Result<()> {
             ("reqwest".into(), "reqwest".into()),
             ("sqlx".into(), "sqlx".into()),
         ]),
-        true,
     )?;
     assert_eq!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "LAYER012")
-            .count(),
+        diagnostic_count(&diagnostics, "LAYER012"),
         2,
         "{diagnostics:?}"
     );
@@ -3493,14 +3453,9 @@ pub fn self_test() -> Result<()> {
         vec!["interface".into(), "http".into(), "unsafe_escape".into()],
         Some(Layer::Interface),
         HashMap::new(),
-        true,
     )?;
     assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "LAYER013")
-            .count()
-            >= 6,
+        diagnostic_count(&diagnostics, "LAYER013") >= 6,
         "{diagnostics:?}"
     );
 
@@ -3550,7 +3505,6 @@ pub fn self_test() -> Result<()> {
         vec!["infrastructure".into(), "persistence".into()],
         Some(Layer::Infrastructure),
         HashMap::new(),
-        true,
     )?;
     assert!(diagnostics.iter().any(|item| item.code == "HTTP001"));
     let (diagnostics, _, _) = analyze_snippet(
@@ -3560,7 +3514,6 @@ pub fn self_test() -> Result<()> {
         vec!["infrastructure".into(), "http".into()],
         Some(Layer::Infrastructure),
         HashMap::new(),
-        true,
     )?;
     assert!(!diagnostics.iter().any(|item| item.code == "HTTP001"));
     let (diagnostics, _, _) = analyze_snippet(
@@ -3570,7 +3523,6 @@ pub fn self_test() -> Result<()> {
         vec!["infrastructure".into(), "persistence".into()],
         Some(Layer::Infrastructure),
         HashMap::new(),
-        true,
     )?;
     assert!(diagnostics.iter().any(|item| item.code == "HTTP003"));
 
@@ -3593,7 +3545,6 @@ pub fn self_test() -> Result<()> {
             module,
             Some(layer),
             HashMap::from([("sqlx".into(), "sqlx".into())]),
-            true,
         )?;
         assert_eq!(sql_calls.len(), 1, "{diagnostics:?}");
         assert!(
@@ -3621,14 +3572,9 @@ pub fn self_test() -> Result<()> {
             ("hyper".into(), "hyper".into()),
             ("ureq".into(), "ureq".into()),
         ]),
-        true,
     )?;
     assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "HTTP004")
-            .count()
-            >= 3,
+        diagnostic_count(&diagnostics, "HTTP004") >= 3,
         "{diagnostics:?}"
     );
     let (diagnostics, _, _) = analyze_snippet(
@@ -3643,7 +3589,6 @@ pub fn self_test() -> Result<()> {
         vec!["domain".into(), "entities".into(), "nested".into()],
         Some(Layer::Domain),
         HashMap::new(),
-        true,
     )?;
     assert!(diagnostics.iter().any(|item| item.code == "LAYER010"));
     assert!(diagnostics.iter().any(|item| item.code == "LAYER001"));
@@ -3657,7 +3602,6 @@ pub fn self_test() -> Result<()> {
         vec!["domain".into(), "entities".into(), "deep".into()],
         Some(Layer::Domain),
         HashMap::new(),
-        true,
     )?;
     assert!(diagnostics.iter().any(|item| item.code == "LAYER010"));
     assert!(diagnostics.iter().any(|item| item.code == "LAYER001"));
@@ -3684,21 +3628,13 @@ pub fn self_test() -> Result<()> {
         ],
         Some(Layer::Infrastructure),
         HashMap::from([("tokio".into(), "tokio".into())]),
-        true,
     )?;
     assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "HTTP004")
-            .count()
-            >= 4,
+        diagnostic_count(&diagnostics, "HTTP004") >= 4,
         "{diagnostics:?}"
     );
     assert_eq!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "LAYER012")
-            .count(),
+        diagnostic_count(&diagnostics, "LAYER012"),
         2,
         "{diagnostics:?}"
     );
@@ -3717,14 +3653,9 @@ pub fn self_test() -> Result<()> {
         vec!["application".into(), "handlers".into(), "alias_io".into()],
         Some(Layer::Application),
         HashMap::from([("tokio".into(), "tokio".into())]),
-        true,
     )?;
     assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "LAYER002")
-            .count()
-            >= 2,
+        diagnostic_count(&diagnostics, "LAYER002") >= 2,
         "{diagnostics:?}"
     );
     let (diagnostics, _, _) = analyze_snippet(
@@ -3734,7 +3665,6 @@ pub fn self_test() -> Result<()> {
         Vec::new(),
         None,
         HashMap::from([("tokio".into(), "tokio".into())]),
-        true,
     )?;
     assert!(!diagnostics.iter().any(|item| item.code == "HTTP004"));
 
@@ -3752,7 +3682,6 @@ pub fn self_test() -> Result<()> {
         Vec::new(),
         None,
         HashMap::new(),
-        true,
     )?;
     assert!(diagnostics.iter().any(|item| item.code == "LAYER008"));
     assert!(diagnostics.iter().any(|item| item.code == "LAYER009"));
@@ -3771,14 +3700,9 @@ pub fn self_test() -> Result<()> {
         Vec::new(),
         None,
         HashMap::new(),
-        true,
     )?;
     assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "LAYER008")
-            .count()
-            >= 2,
+        diagnostic_count(&diagnostics, "LAYER008") >= 2,
         "{diagnostics:?}"
     );
     let (diagnostics, _, _) = analyze_snippet(
@@ -3788,7 +3712,6 @@ pub fn self_test() -> Result<()> {
         Vec::new(),
         None,
         HashMap::new(),
-        true,
     )?;
     assert!(diagnostics.iter().any(|item| item.code == "LAYER008"));
     let (diagnostics, _, _) = analyze_snippet(
@@ -3804,7 +3727,6 @@ pub fn self_test() -> Result<()> {
         Vec::new(),
         None,
         HashMap::new(),
-        true,
     )?;
     assert!(!diagnostics.iter().any(|item| item.code == "LAYER008"));
 
@@ -3821,22 +3743,13 @@ pub fn self_test() -> Result<()> {
         vec!["domain".into(), "entities".into()],
         Some(Layer::Domain),
         alias_dependencies,
-        true,
     )?;
     assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "LAYER010")
-            .count()
-            >= 2,
+        diagnostic_count(&diagnostics, "LAYER010") >= 2,
         "{diagnostics:?}"
     );
     assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "LAYER001")
-            .count()
-            >= 2,
+        diagnostic_count(&diagnostics, "LAYER001") >= 2,
         "{diagnostics:?}"
     );
 
@@ -3853,14 +3766,9 @@ pub fn self_test() -> Result<()> {
         vec!["domain".into(), "entities".into()],
         Some(Layer::Domain),
         HashMap::from([("sqlx".into(), "sqlx".into())]),
-        true,
     )?;
     assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == "LAYER002")
-            .count()
-            >= 2,
+        diagnostic_count(&diagnostics, "LAYER002") >= 2,
         "{diagnostics:?}"
     );
     assert!(diagnostics.iter().any(|item| item.code == "LAYER003"));
@@ -3873,7 +3781,6 @@ pub fn self_test() -> Result<()> {
         Vec::new(),
         None,
         HashMap::new(),
-        true,
     )?;
     assert!(diagnostics.iter().any(|item| item.code == "LAYER003"));
 
