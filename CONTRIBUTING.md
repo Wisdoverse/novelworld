@@ -806,6 +806,11 @@ Use [the shared PostgreSQL test setup](tests/integration/tests/common/mod.rs)
 for direct connections to the integration test database. Set the connection cap
 explicitly for each fresh pool. Use local setup for specialized connections.
 
+Run `cargo test --locked -p integration-tests --test repository_contracts
+community_series_consensus_preserves_consent_privacy_and_erasure -- --exact`
+against freshly migrated PostgreSQL. The fixture checks fresh suggestions
+after consent and membership changes, plus export and account erasure.
+
 For committed chat history, run `cargo test --locked -p integration-tests --test
 repository_contracts chat_history_is_scoped_by_the_committed_reader_identity`
 against freshly migrated PostgreSQL. The fixture checks the exact prompt and
