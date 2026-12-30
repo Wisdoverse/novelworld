@@ -265,15 +265,11 @@ impl WorldState {
             let relationships = relationship_section(&mut next)?;
             for change in &transition.relationship_changes {
                 let key = change.character_id.to_string();
-                let current = relationships
-                    .get(&key)
-                    .and_then(|value| value.get("score"))
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(50) as i32;
+                let score = relationship_score(relationships.get(&key), change.delta);
                 relationships.insert(
                     key,
                     serde_json::json!({
-                        "score": (current + change.delta).clamp(0, 100),
+                        "score": score,
                         "last_change": change.reason,
                     }),
                 );
@@ -666,22 +662,32 @@ impl WorldState {
             .validate()
             .map_err(|error| WorldStateError::InvalidWorldSession(error.to_string()))?;
 
-        let mut next = self.state.clone();
-        let root = next
+        let root = self
+            .state
             .as_object_mut()
             .ok_or(WorldStateError::InvalidObject("root"))?;
-        root.insert(
-            "player_entity".into(),
-            serde_json::to_value(&player)
-                .map_err(|error| WorldStateError::InvalidPlayerEntity(error.to_string()))?,
-        );
-        root.insert(
-            "open_world".into(),
-            serde_json::to_value(&session)
-                .map_err(|error| WorldStateError::InvalidWorldSession(error.to_string()))?,
-        );
+        let player_value = serde_json::to_value(&player)
+            .map_err(|error| WorldStateError::InvalidPlayerEntity(error.to_string()))?;
+        let session_value = serde_json::to_value(&session)
+            .map_err(|error| WorldStateError::InvalidWorldSession(error.to_string()))?;
+
+        // Check every section before writing. The helpers only initialize missing keys.
+        if root
+            .get("world_events")
+            .is_some_and(|events| !events.is_array())
         {
-            let events = array_section(&mut next, "world_events")?;
+            return Err(WorldStateError::InvalidArray("world_events"));
+        }
+        for key in ["locations", "threads"] {
+            if root.get(key).is_some_and(|section| !section.is_object()) {
+                return Err(WorldStateError::InvalidObject(key));
+            }
+        }
+
+        root.insert("player_entity".into(), player_value);
+        root.insert("open_world".into(), session_value);
+        {
+            let events = array_section(&mut self.state, "world_events")?;
             for (index, event) in transition.events.iter().enumerate() {
                 events.push(serde_json::json!({
                     "id": format!("{turn_id}:event:{index}"),
@@ -696,7 +702,7 @@ impl WorldState {
             }
         }
         {
-            let locations = object_section(&mut next, "locations")?;
+            let locations = object_section(&mut self.state, "locations")?;
             for change in &transition.location_changes {
                 locations.insert(
                     change.location_id.clone(),
@@ -710,7 +716,7 @@ impl WorldState {
             }
         }
         {
-            let threads = object_section(&mut next, "threads")?;
+            let threads = object_section(&mut self.state, "threads")?;
             for change in &transition.thread_changes {
                 threads.insert(
                     change.thread_id.clone(),
@@ -723,7 +729,6 @@ impl WorldState {
                 );
             }
         }
-        self.state = next;
         self.updated_at = Utc::now();
         Ok(())
     }
@@ -862,16 +867,11 @@ impl WorldState {
     ) -> Result<(), WorldStateError> {
         self.player_entity()?;
         let relationships = relationship_section(&mut self.state)?;
-        let current = relationships
-            .get(character_name)
-            .and_then(|v| v["score"].as_i64())
-            .unwrap_or(50) as i32;
-
-        let new_score = (current + delta).clamp(0, 100);
+        let score = relationship_score(relationships.get(character_name), delta);
         relationships.insert(
             character_name.into(),
             serde_json::json!({
-                "score": new_score,
+                "score": score,
                 "last_change": reason,
             }),
         );
@@ -881,13 +881,13 @@ impl WorldState {
 
     /// Get the relationship score for a character (0-100).
     pub fn get_relationship_score(&self, character_name: &str) -> i32 {
-        self.state
+        let relationship = self
+            .state
             .get("player_entity")
             .and_then(|player| player.get("relationships"))
             .or_else(|| self.state.get("relationships"))
-            .and_then(|relationships| relationships.get(character_name))
-            .and_then(|v| v["score"].as_i64())
-            .unwrap_or(50) as i32
+            .and_then(|relationships| relationships.get(character_name));
+        relationship_score(relationship, 0)
     }
 }
 
@@ -1032,6 +1032,15 @@ pub(crate) fn fit_character_world_context(
     context
 }
 
+fn relationship_score(relationship: Option<&serde_json::Value>, delta: i32) -> i32 {
+    relationship
+        .and_then(|value| value.get("score"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(50)
+        .saturating_add(i64::from(delta))
+        .clamp(0, 100) as i32
+}
+
 fn relationship_section(
     state: &mut serde_json::Value,
 ) -> Result<&mut serde_json::Map<String, serde_json::Value>, WorldStateError> {
@@ -1117,6 +1126,75 @@ mod causality_tests {
                 status: ThreadStatus::Open,
                 description: "新的事件线".into(),
             }],
+        }
+    }
+
+    #[test]
+    fn relationship_scores_match_the_wide_sum() {
+        use crate::domain::services::narrative_transition::RelationshipChange;
+        use serde_json::json;
+
+        let character = Uuid::new_v4();
+        let key = character.to_string();
+        let cases = [
+            (Some(json!({"score": 105})), 105),
+            (None, 50),
+            (Some(json!({})), 50),
+            (Some(json!([])), 50),
+            (Some(json!({"score": null})), 50),
+            (Some(json!({"score": "35"})), 50),
+            (Some(json!({"score": 35.0})), 50),
+            (Some(json!({"score": u64::MAX})), 50),
+            (Some(json!({"score": i64::MIN})), i64::MIN),
+            (Some(json!({"score": -5})), -5),
+            (Some(json!({"score": 0})), 0),
+            (Some(json!({"score": 50})), 50),
+            (Some(json!({"score": 100})), 100),
+            (Some(json!({"score": i32::MAX})), i64::from(i32::MAX)),
+            (Some(json!({"score": i64::MAX})), i64::MAX),
+        ];
+        for (relationship, score) in cases {
+            let mut initial = WorldState::new(Uuid::new_v4(), Uuid::new_v4());
+            if let Some(relationship) = relationship {
+                initial.state["relationships"][&key] = relationship;
+            }
+            let expected = |delta| (i128::from(score) + i128::from(delta)).clamp(0, 100) as i32;
+            assert_eq!(
+                initial.get_relationship_score(&key),
+                expected(0),
+                "getter at {score}"
+            );
+            for delta in [i32::MIN, -10, -20, -1, 0, 1, 10, 20, i32::MAX] {
+                let expected_entry = json!({"score": expected(delta), "last_change": "change"});
+                let mut direct = initial.clone();
+                direct.update_relationship(&key, delta, "change").unwrap();
+                assert_eq!(
+                    direct.state["relationships"][&key], expected_entry,
+                    "direct at {score} with delta {delta}"
+                );
+                if delta != 0 && (-20..=20).contains(&delta) {
+                    let mut choice = initial.clone();
+                    let mut proposal = transition("siege");
+                    proposal.relationship_changes.push(RelationshipChange {
+                        character_id: character,
+                        delta,
+                        reason: "change".into(),
+                    });
+                    let node = Uuid::new_v4();
+                    assert!(choice
+                        .apply_choice_transition(node, 1, 0, "选择", &proposal)
+                        .unwrap());
+                    assert_eq!(
+                        choice.state["relationships"][&key], expected_entry,
+                        "choice at {score} with delta {delta}"
+                    );
+                    let applied = choice.clone();
+                    assert!(!choice
+                        .apply_choice_transition(node, 1, 0, "选择", &proposal)
+                        .unwrap());
+                    assert_eq!(choice, applied);
+                }
+            }
         }
     }
 
@@ -1268,15 +1346,8 @@ mod causality_tests {
         check_choice_thread_history(true);
     }
 
-    #[test]
-    fn open_world_entry_preserves_player_thread_and_seeds_untouched_canon_thread() {
-        let user_id = Uuid::new_v4();
-        let novel_id = Uuid::new_v4();
-        let mut state = state_with_player(user_id, novel_id);
-        state.state["threads"] = serde_json::json!({
-            "branch": {"status": "open", "description": "玩家后续", "origin": "player"}
-        });
-        let context = WorldEntryContext {
+    fn canon_thread_context() -> WorldEntryContext {
+        WorldEntryContext {
             series_setting: None,
             model_version: 1,
             checkpoint_chapter: 1,
@@ -1292,10 +1363,101 @@ mod causality_tests {
             }],
             scheduled_events: vec![],
             character_goals: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn open_world_entry_preserves_player_thread_and_seeds_untouched_canon_thread() {
+        let user_id = Uuid::new_v4();
+        let novel_id = Uuid::new_v4();
+        let mut state = state_with_player(user_id, novel_id);
+        state.state["threads"] = serde_json::json!({
+            "branch": {"status": "open", "description": "玩家后续", "origin": "player"}
+        });
+        let context = canon_thread_context();
         state.start_open_world(&context).unwrap();
         assert_eq!(state.state["threads"]["branch"]["origin"], "player");
         assert_eq!(state.state["threads"]["canon"]["origin"], "canon");
+    }
+
+    #[test]
+    fn world_turn_preflights_sections_before_writing() {
+        use crate::domain::entities::world_session::parse_world_turn_transition;
+        use serde_json::json;
+
+        let mut initial = state_with_player(Uuid::new_v4(), Uuid::new_v4());
+        let context = canon_thread_context();
+        let session = initial.start_open_world(&context).unwrap();
+        let action = WorldAction {
+            kind: WorldActionKind::PursueGoal,
+            target_id: None,
+            intent: "继续前进".into(),
+        };
+        let proposal = r#"{"schema_version":1,"rendered_narrative":"继续前进","events":[{"summary":"来到城门","actor_character_ids":[],"location_id":null}]}"#;
+        let transition =
+            parse_world_turn_transition(proposal, &action, &context, &session).unwrap();
+        let turn_id = Uuid::new_v4();
+        let cases = [
+            ([None, None, None], None),
+            (
+                [
+                    Some(json!(["旧事件"])),
+                    Some(json!({"extra": 1})),
+                    Some(json!({"extra": 2})),
+                ],
+                None,
+            ),
+            (
+                [None, None, Some(json!([]))],
+                Some("world state threads must be an object"),
+            ),
+            (
+                [None, Some(json!(null)), Some(json!([]))],
+                Some("world state locations must be an object"),
+            ),
+            (
+                [Some(json!({})), Some(json!([])), Some(json!([]))],
+                Some("world state world_events must be an array"),
+            ),
+        ];
+        for (sections, expected_error) in cases {
+            let mut state = initial.clone();
+            let root = state.state.as_object_mut().unwrap();
+            for (key, value) in ["world_events", "locations", "threads"]
+                .into_iter()
+                .zip(sections)
+            {
+                root.remove(key);
+                if let Some(value) = value {
+                    root.insert(key.into(), value);
+                }
+            }
+            let before = state.clone();
+            let result = state.apply_world_turn(turn_id, &action, &transition, &context);
+            if let Some(error) = expected_error {
+                assert_eq!(result.unwrap_err().to_string(), error);
+                assert_eq!(state, before);
+            } else {
+                result.unwrap();
+                assert_eq!(state.open_world().unwrap().unwrap().turn_number, 1);
+                let mut events = before.state["world_events"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                events.push(json!({
+                    "id": format!("{turn_id}:event:0"), "turn_id": turn_id, "origin": "player",
+                    "summary": "来到城门", "actor_character_ids": [], "location_id": null,
+                    "turn_number": 1, "world_time": 1,
+                }));
+                assert_eq!(state.state["world_events"], json!(events));
+                for key in ["locations", "threads"] {
+                    assert_eq!(
+                        state.state[key],
+                        before.state.get(key).cloned().unwrap_or_else(|| json!({}))
+                    );
+                }
+            }
+        }
     }
 
     #[test]

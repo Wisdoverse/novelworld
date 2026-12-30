@@ -31,3 +31,20 @@ lean -j1 -DwarningAsError=true tools/lean/EventGroups.lean
 cargo test --locked -p novel-service --lib domain::services::canon_story_extractor::tests::event_selection_preserves_every_three_chunk_layout_and_group_boundary -- --exact
 cargo test --locked -p novel-service --lib domain::services::canon_story_extractor::tests::event_selection_skips_an_unbounded_candidate_prompt_without_dropping_events -- --exact
 ```
+
+## Prompt size precheck
+
+The precheck in `build_event_selection_prompt` sums event counts across
+chunks. Each emitted candidate has eight ASCII keys. The names occupy 76
+bytes, and two quotes plus a colon per name add 24 bytes. Values and all
+outer prompt text can only add bytes. Under that lower bound,
+`prompt_byte_gate` proves that rejecting counts above 160 preserves
+acceptance. The exact byte check still decides whether smaller inputs fit.
+The model assumes finite counts and that machine additions fit.
+
+Run the additional Rust check to tie the bound to production JSON and verify
+that two events can fit even when the input has 161 chunks.
+
+```sh
+cargo test --locked -p novel-service --lib domain::services::canon_story_extractor::tests::event_selection_count_bound_uses_emitted_keys_and_counts_events -- --exact
+```
