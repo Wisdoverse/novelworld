@@ -134,6 +134,13 @@ whole persisted reading context again after the query. A rewind withholds
 the fetched history even if old rows were eligible. Chapter-chat sends require
 an anchored excerpt, a self identity, and a matching guarded client view.
 
+For an acquired claim, the first failed guard determines its rejection
+and failure reason. A missed write returns turn conflict. A write error
+returns unavailable. The model takes guard outcomes as inputs, and the
+offline probe uses scripted dependencies.
+[Stock acquired-claim path](https://github.com/Wisdoverse/novelworld/blob/2eeafa25f1ffb971e22a088f95f863eda33a1cb6/services/agent-service/src/application/handlers/mod.rs#L923-L1002)
+and [#1198](https://github.com/Wisdoverse/novelworld/issues/1198).
+
 `find_by_layer` and `search_similar` in the memory repository check scope,
 chapter, and the marker's reader-progress bound for derived layers. The
 separate `chat_has_safe_persona_provenance` and `derived_memory_is_visible`
