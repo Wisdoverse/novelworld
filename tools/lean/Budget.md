@@ -24,6 +24,15 @@ and all three limits for arbitrary finite serialized histories. See
 [`Profile::quote` and `Profile::usage`](../../services/user-service/src/domain/entities/diagnostic_budget.rs#L287-L365)
 and the [PostgreSQL adapter's reserve, settle and seal methods](../../services/user-service/src/infrastructure/persistence/pg_diagnostic_budget.rs#L256-L379).
 
+[Local experiment #1110](https://github.com/Wisdoverse/novelworld/issues/1110)
+retained the original reservation path. The candidate passed the decision and
+statement-count checks across 640 measured batches in eight pairs. It reduced
+fresh reservations from eight SQL statements to seven, while duplicates kept
+five. The duplicate control triggered the preregistered veto. Pooled elapsed
+p95 rose from 8.740 to 20.203 ms, and paired candidate-to-stock p95 ratios had
+order medians of 1.360 and 1.578. These shared-host observations support the
+rejection without attributing the difference to the SQL change.
+
 The model assumes a verified immutable registration, adapter-side dispatch
 identity and UUID validation, a valid compiled price table, checked integer
 and database conversions, and an atomic transaction per successful step.
