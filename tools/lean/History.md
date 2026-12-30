@@ -6,6 +6,40 @@ Run `bash tools/lean/check.sh` from the repository root with the pinned
 before advancing the revision. To audit dependencies, run `#print axioms` on
 each named theorem in a scratch copy.
 
+## Recent witnessed branch events
+
+[OrderedBranchEvents.lean](./OrderedBranchEvents.lean) models the stock
+Narrative selector at [`9f39bc65e10c0ebc7f90b533732a7512aef6d65d`](https://github.com/Wisdoverse/novelworld/blob/9f39bc65e10c0ebc7f90b533732a7512aef6d65d/services/narrative-service/src/application/handlers/mod.rs#L132-L184).
+The stock selector stably sorts eligible events by chapter, choice UUID,
+and source event index before keeping the last four. For the rejected
+alternative in [#1178](https://github.com/Wisdoverse/novelworld/issues/1178),
+strictly increasing choice chapters make that sort an identity on the
+eligible sequence. Taking four from its reverse and reversing the result
+recovers the same suffix. Other histories use the original stable sort.
+
+The examples show why equal chapters with descending UUIDs and inversions
+after an ordered prefix need the fallback. They also show that placing the
+limit before eligibility can lose an older witness, and that equal complete
+keys preserve stored order. On the strictly ordered path the result contains
+the smaller of four and the eligible event count. In a single choice, any
+event position can be the sole witness. The proofs take eligibility and
+order-preserving UUID ranks as inputs. Rust tests cover the source high-water,
+filter details, and wire projection.
+
+The registered local selector trial measured a 130.71× dense thread CPU
+speedup and 24 wins in 24 pairs. The empty case added a median paired
+10.799 ns per call. The early-witness and unseen cases regressed 12.03% and
+20.58% by median paired CPU ratio. All three regressed in both arm orders
+and met the frozen veto. The stock selector stays in use. The trial timed
+selection and result destruction with preloaded choices on one host.
+
+```bash
+cargo test --locked -p narrative-service --lib application::handlers::timeline_tests::branch_context_keeps_stable_cutoffs_for_guarded_ordering -- --exact
+cargo test --locked -p narrative-service --lib application::handlers::timeline_tests::branch_context_matches_labeled_histories_across_scope_progress_and_ties -- --exact
+cargo test --locked -p narrative-service --lib toctou_tests::character_context_v3_returns_only_committed_branch_facts_before_open_world -- --exact
+cargo test --locked -p narrative-service --lib toctou_tests::character_context_v4_fingerprints_the_same_committed_branch_snapshot -- --exact
+```
+
 ## Ordering a fixed set of eligible rows
 
 [HistoryOrder.lean](./HistoryOrder.lean) encodes `find_recent` and
@@ -38,6 +72,37 @@ permutation of those rows. Pages at successive offsets partition that order,
 including pages past the end. Dropping the final ID makes two distinct tied
 rows compare equal. Inserting a newer row between reads can repeat the first
 row on the second page even with the correct order.
+
+## Post-entry witnessed player events
+
+[WitnessOrder.lean](./WitnessOrder.lean) models the
+[stored-order projection](https://github.com/Wisdoverse/novelworld/blob/3eb396e2da4957dab12fcc2e9d30c92e15155f4d/services/narrative-service/src/domain/entities/narrative_node.rs#L783-L816).
+The filter identifies eligible rows. Reversing, taking four and reversing
+again selects their last four in stored order, with ties intact.
+[Context fitting](https://github.com/Wisdoverse/novelworld/blob/3eb396e2da4957dab12fcc2e9d30c92e15155f4d/services/narrative-service/src/domain/entities/narrative_node.rs#L1007-L1043)
+can then drop leading events. The proof takes eligibility and the number
+of fit removals as inputs. Nondecreasing turn numbers are preserved when
+the input has that order. The
+[turn writer](https://github.com/Wisdoverse/novelworld/blob/3eb396e2da4957dab12fcc2e9d30c92e15155f4d/services/narrative-service/src/domain/entities/narrative_node.rs#L695-L707)
+appends each turn's events. A synthetic input with turns `[11, 3, 7]`
+kept that order through the
+[Agent validator](https://github.com/Wisdoverse/novelworld/blob/3eb396e2da4957dab12fcc2e9d30c92e15155f4d/services/agent-service/src/infrastructure/http/narrative_client.rs#L263-L273)
+and the
+[prompt projection](https://github.com/Wisdoverse/novelworld/blob/3eb396e2da4957dab12fcc2e9d30c92e15155f4d/services/agent-service/src/application/handlers/mod.rs#L787-L797).
+
+The [#1169 study](https://github.com/Wisdoverse/novelworld/issues/1169)
+matched 27 paired Narrative outcomes and checked 20 Agent prompts from
+their shared output. The registered run rejected the optimization for two
+reasons. The driver passed process index 9 as the offset instead of reducing
+it modulo nine. The range check stopped the tenth timing process before
+sampling. The allocation no-increase rule also failed in all four replicates.
+Live bytes before drop rose from 787 to 1,123 for `single` and from 768 to
+1,152 for `late-witness-many-actors`. The existing implementation stays in
+place and the incomplete timings establish no performance result.
+
+```bash
+cargo test --locked -p narrative-service --lib domain::entities::world_session::tests::public_world_context_keeps_only_the_characters_latest_witnessed_events -- --exact
+```
 
 ## Visibility at each read
 

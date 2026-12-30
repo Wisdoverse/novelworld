@@ -280,6 +280,22 @@ The command uses the merged matrix from #865. At the source sync revision,
 its cases are in `relationships_require_exact_full_progress_and_recheck_after_io`
 and `non_ready_novel_never_reads_or_exposes_relationships`.
 
+## Saved chapter on shelf reentry
+
+When a reader opens a route that selects a chapter automatically, the
+shared query client waits for that novel's pending writes and a successful,
+idle progress read. Settling a write invalidates the exact progress entry
+even when the reader is unmounted. A failed refresh offers Retry.
+
+[ReaderRecovery.lean](./ReaderRecovery.lean) models the [#1165](https://github.com/Wisdoverse/novelworld/issues/1165)
+decision under scoped pending writes, invalidation on acceptance before
+settlement, and a refresh that reads the confirmed chapter. The model
+checks that the selected chapter does not trigger a write against that
+same observation. An explicit Previous can still save a lower chapter.
+The [reentry tests](../../frontend/src/pages/reader/ui/ReaderProgressReentry.test.tsx)
+use one query client and stubbed HTTP. The model excludes independent
+clients, account switching, and navigation after selection.
+
 ## Existing-row initialization
 
 [ReaderProgressFirst.lean](./ReaderProgressFirst.lean) covers the #1057
@@ -324,6 +340,38 @@ Run the focused check with the pinned Lean toolchain.
 
 ```bash
 lean -j1 -DwarningAsError=true tools/lean/ReaderProgressFirst.lean
+```
+
+## Sealed world origin
+
+[WorldOrigin.lean](./WorldOrigin.lean) models the membership check inside
+[`WorldSession::validate`](../../services/narrative-service/src/domain/entities/world_session.rs)
+from source revision `4721d1a68ea00054c5982a5d83abec0fe672d4ad` and the
+forward scan in [#1129](https://github.com/Wisdoverse/novelworld/issues/1129).
+Under stable full-record equality, searching the remaining suffix and
+then the saved prefix on a miss preserves the stock membership decision,
+including reorders and duplicates. Ordered subsequences need at most one
+pass. A distinct prefix of 256 records needs 256 comparisons instead of
+32,896. A two-record swap at the start of 256 can take 257 instead of
+three. The model counts comparisons and assumes standard list iteration.
+
+The Rust validator test crosses 14,641 hard-rule list pairs with unique
+occurrence IDs. It includes valid reorders and requires the exact
+sealed-origin error for same-ID rewrites. The runtime controls remove the
+saved-prefix fallback or compare only hard-rule IDs. The separate extracted
+helper replay checks 14,641 pure list pairs, including repeated records.
+
+The frozen offline run measured complete `WorldSession::validate` with
+24 scored pairs per workload. Median paired candidate-to-stock thread
+CPU ratios were 0.691 for ordered extension (0.673 AB, 0.703 BA) and
+0.611 at 256 (0.594 AB, 0.616 BA), with 24/24 wins each. The two-record
+swap control was 0.961 (0.973 AB, 0.932 BA). No workload reached the
+registered regression veto. These local runs cover validation and make
+no storage, provider, or whole-turn performance claim.
+
+```bash
+lean -j1 -DwarningAsError=true tools/lean/WorldOrigin.lean
+cargo test --locked -p narrative-service --lib domain::entities::world_session::tests::sealed_origin_membership_matches_stock_for_tiny_rules -- --exact
 ```
 
 ## Source drift

@@ -36,7 +36,7 @@ vi.mock('@/entities/novel', () => ({
     isError: mocks.catalogError,
     refetch: mocks.refetchCatalog,
   }),
-  useDeleteNovel: () => ({ mutate: vi.fn() }),
+  useDeleteNovel: () => ({ mutateAsync: vi.fn() }),
   useRetryNovel: () => ({ mutate: mocks.retryNovel, isPending: false, variables: undefined }),
   useAttachNovel: () => ({ mutateAsync: mocks.attachNovel, isPending: false, variables: undefined }),
 }));

@@ -112,14 +112,20 @@ fn test_chapter_split_retained_sections_property() {
         ["【初见】", "【重逢】", "【归来】"],
     ];
     let novel_id = Uuid::nil();
-    for titles in title_families {
+    for (titles, fill, dropped) in title_families.into_iter().flat_map(|titles| {
+        ['x', 'é', '界', '🎉']
+            .into_iter()
+            .flat_map(move |fill| [(titles, fill, 99), (titles, fill, 100)])
+    }) {
         for retained in 0..8 {
             let mut text = String::from("Ignored preface.\r\n");
             let mut expected = Vec::new();
             for (index, title) in titles.into_iter().enumerate() {
                 let survives = retained & (1 << index) != 0;
-                let scalar_count = if survives { 101 } else { 100 };
-                let body = "界".repeat(scalar_count - title.trim().chars().count() - 2);
+                let scalar_count = if survives { 101 } else { dropped };
+                let body: String =
+                    std::iter::repeat_n(fill, scalar_count - title.trim().chars().count() - 2)
+                        .collect();
                 let section = format!("{title}\n\t{body}");
                 text.push_str(&section);
                 text.push_str("　 \r\n\r\n");
