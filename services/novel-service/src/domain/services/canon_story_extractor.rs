@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::LazyLock,
+};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -197,7 +200,7 @@ impl CanonExtractionErrorKind {
     }
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 #[error("invalid canonical extraction: {message}")]
 pub struct CanonExtractionError {
     kind: CanonExtractionErrorKind,
@@ -393,6 +396,16 @@ pub fn build_event_selection_prompt(
     novel_title: &str,
     chunks: &[(CanonSourceChunk, ChunkExtraction)],
 ) -> Option<String> {
+    // The eight candidate keys, their quotes, and colons need at least 100 bytes.
+    const MIN_CANDIDATE_BYTES: usize = 100;
+    let event_count: usize = chunks
+        .iter()
+        .map(|(_, extraction)| extraction.events.len())
+        .sum();
+    if !(2..=MAX_EVENT_SELECTION_PROMPT_BYTES / MIN_CANDIDATE_BYTES).contains(&event_count) {
+        return None;
+    }
+
     let mut source_chunks = Vec::new();
     let mut offset = 0usize;
     for (chunk, extraction) in chunks {
@@ -418,9 +431,6 @@ pub fn build_event_selection_prompt(
                 "candidates": candidates,
             }));
         }
-    }
-    if offset <= 1 {
-        return None;
     }
     let input = serde_json::json!({
         "novel": novel_title.chars().take(500).collect::<String>(),
@@ -762,60 +772,43 @@ pub fn canonicalize_character_references(
     extraction: &mut ChunkExtraction,
     characters: &[Character],
 ) -> Result<(), CanonExtractionError> {
-    let mut names = HashMap::<String, Option<String>>::new();
-    for character in characters {
-        let key = normalize(&character.name);
-        if names.insert(key, Some(character.name.clone())).is_some() {
-            return invalid(format!(
-                "duplicate canonical character name {}",
-                character.name
-            ));
-        }
-    }
-    let canonical = names.keys().cloned().collect::<HashSet<_>>();
-    for character in characters {
-        for alias in &character.aliases {
-            let key = normalize(alias);
-            if canonical.contains(&key) {
-                continue;
-            }
-            names
-                .entry(key)
-                .and_modify(|owner| {
-                    if owner.as_deref() != Some(character.name.as_str()) {
-                        *owner = None;
-                    }
-                })
-                .or_insert_with(|| Some(character.name.clone()));
-        }
-    }
-    let canonicalize = |name: &mut String| {
-        let Some(Some(canonical)) = names.get(&normalize(name)) else {
-            return false;
+    character_reference_resolver(characters)(extraction)
+}
+
+pub(crate) fn character_reference_resolver(
+    characters: &[Character],
+) -> impl Fn(&mut ChunkExtraction) -> Result<(), CanonExtractionError> + '_ {
+    let names = LazyLock::new(move || character_name_map(characters, |c| c.name.as_str()));
+    move |extraction| {
+        let names = LazyLock::force(&names).as_ref().map_err(Clone::clone)?;
+        let canonicalize = |name: &mut String| {
+            let Some(&canonical) = names.get(&normalize(name)) else {
+                return false;
+            };
+            canonical.clone_into(name);
+            true
         };
-        *name = canonical.clone();
-        true
-    };
-    for event in &mut extraction.events {
-        event.characters.retain_mut(&canonicalize);
-        let mut seen = HashSet::new();
-        event.characters.retain(|name| seen.insert(normalize(name)));
+        for event in &mut extraction.events {
+            event.characters.retain_mut(&canonicalize);
+            let mut seen = HashSet::new();
+            event.characters.retain(|name| seen.insert(normalize(name)));
+        }
+        extraction
+            .character_goals
+            .retain_mut(|goal| canonicalize(&mut goal.character));
+        extraction
+            .character_states
+            .retain_mut(|state| canonicalize(&mut state.name));
+        extraction.relationships.retain_mut(|relationship| {
+            canonicalize(&mut relationship.from_character)
+                && canonicalize(&mut relationship.to_character)
+                && normalize(&relationship.from_character) != normalize(&relationship.to_character)
+        });
+        extraction
+            .deaths
+            .retain_mut(|death| canonicalize(&mut death.character));
+        Ok(())
     }
-    extraction
-        .character_goals
-        .retain_mut(|goal| canonicalize(&mut goal.character));
-    extraction
-        .character_states
-        .retain_mut(|state| canonicalize(&mut state.name));
-    extraction.relationships.retain_mut(|relationship| {
-        canonicalize(&mut relationship.from_character)
-            && canonicalize(&mut relationship.to_character)
-            && normalize(&relationship.from_character) != normalize(&relationship.to_character)
-    });
-    extraction
-        .deaths
-        .retain_mut(|death| canonicalize(&mut death.character));
-    Ok(())
 }
 
 type EvidenceProjection = (String, Vec<(usize, usize, char)>);
@@ -1112,7 +1105,7 @@ pub fn assemble_model(
         }
     }
 
-    let character_names = character_name_map(characters)?;
+    let character_names = character_name_map(characters, |c| c.id)?;
     let (location_facts, location_ids) = collect_named_facts(chunks, false)?;
     let locations = location_facts
         .into_iter()
@@ -1458,37 +1451,39 @@ fn resolve_states(
         .collect()
 }
 
-fn character_name_map(
-    characters: &[Character],
-) -> Result<HashMap<String, Uuid>, CanonExtractionError> {
-    let mut names = HashMap::new();
+fn character_name_map<'c, T: Copy + Eq>(
+    characters: &'c [Character],
+    owner: impl Fn(&'c Character) -> T,
+) -> Result<HashMap<String, T>, CanonExtractionError> {
+    let mut names = HashMap::with_capacity(characters.len());
     for character in characters {
         let key = normalize(&character.name);
-        if names.insert(key, character.id).is_some() {
+        if names.insert(key, owner(character)).is_some() {
             return invalid(format!(
                 "duplicate canonical character name {}",
                 character.name
             ));
         }
     }
-    let canonical_names = names.keys().cloned().collect::<HashSet<_>>();
-    let mut aliases = HashMap::<String, Option<Uuid>>::new();
+    let mut aliases = HashMap::<String, Option<T>>::new();
     for character in characters {
+        let owner = owner(character);
         for alias in &character.aliases {
             let key = normalize(alias);
-            if canonical_names.contains(&key) {
+            if names.contains_key(&key) {
                 continue;
             }
             aliases
                 .entry(key)
-                .and_modify(|owner| {
-                    if *owner != Some(character.id) {
-                        *owner = None;
+                .and_modify(|previous| {
+                    if *previous != Some(owner) {
+                        *previous = None;
                     }
                 })
-                .or_insert(Some(character.id));
+                .or_insert(Some(owner));
         }
     }
+    names.reserve(aliases.values().flatten().count());
     names.extend(
         aliases
             .into_iter()
@@ -2925,6 +2920,28 @@ mod tests {
     }
 
     #[test]
+    fn event_selection_count_bound_uses_emitted_keys_and_counts_events() {
+        let mut chunks = event_selection_layout([1, 0, 1]);
+        let empty = chunks[1].clone();
+        chunks.resize(161, empty);
+        let prompt = build_event_selection_prompt("Novel", &chunks).unwrap();
+        let (_, json) = prompt.split_once("SELECTION_INPUT:\n").unwrap();
+        assert_event_selection_input(json, &chunks, &[(0, 0), (2, 0)]);
+        let input: serde_json::Value = serde_json::from_str(json).unwrap();
+        for source in input["source_chunks"].as_array().unwrap() {
+            for event in source["candidates"].as_array().unwrap() {
+                let fields = event.as_object().unwrap();
+                assert!(fields.keys().map(|key| key.len() + 3).sum::<usize>() >= 100);
+            }
+        }
+
+        for count in [160, 161, 256] {
+            let chunks = event_selection_layout([0, count, 0]);
+            assert!(build_event_selection_prompt("Novel", &chunks).is_none());
+        }
+    }
+
+    #[test]
     fn event_selection_skips_an_unbounded_candidate_prompt_without_dropping_events() {
         let long_summary = "x".repeat(MAX_TEXT_CHARS);
         let mut chunks = Vec::new();
@@ -3057,29 +3074,70 @@ mod tests {
 
     #[test]
     fn character_references_are_canonicalized_or_dropped() {
-        let novel_id = Uuid::new_v4();
+        let novel_id = Uuid::from_u128(10);
         let mut first = Character::new(novel_id, "First".into(), CharacterRole::Supporting);
-        first.aliases = vec!["君侯".into(), "One".into()];
+        first.id = Uuid::from_u128(1);
+        first.aliases = vec![
+            "君侯".into(),
+            "One".into(),
+            "  ONE  ".into(),
+            " SECOND ".into(),
+        ];
         let mut second = Character::new(novel_id, "Second".into(), CharacterRole::Supporting);
-        second.aliases = vec!["君侯".into()];
-        let map = character_name_map(&[first.clone(), second.clone()]).unwrap();
-        assert!(!map.contains_key(&normalize("君侯")));
-        assert_eq!(map.get(&normalize("First")), Some(&first.id));
+        second.id = Uuid::from_u128(2);
+        second.aliases = vec![" 君侯 ".into(), "君侯".into(), "FIRST".into()];
 
+        for same_id in [false, true] {
+            let mut cast = [first.clone(), second.clone()];
+            if same_id {
+                cast[1].id = cast[0].id;
+            }
+            let ids = character_name_map(&cast, |character| character.id).unwrap();
+            assert_eq!(ids.get("君侯"), same_id.then_some(&first.id));
+            assert_eq!(ids.get("one"), Some(&first.id));
+            assert_eq!(ids.get("first"), Some(&cast[0].id));
+            assert_eq!(ids.get("second"), Some(&cast[1].id));
+
+            let mut extraction = base_extraction("source", false);
+            extraction.events[0].characters = [" SECOND ", "First", "君侯", " one ", "Unknown"]
+                .map(str::to_owned)
+                .into();
+            extraction.character_goals[0].character = "Unknown".into();
+            extraction.character_states[0].name = "ONE".into();
+            extraction.relationships.push(ExtractedRelationship {
+                from_character: "First".into(),
+                to_character: "One".into(),
+                kind: "self".into(),
+                description: "Alias-induced self relationship".into(),
+                evidence: extracted_evidence("source"),
+            });
+            canonicalize_character_references(&mut extraction, &cast).unwrap();
+            assert_eq!(extraction.events[0].characters, ["Second", "First"]);
+            assert!(extraction.character_goals.is_empty());
+            assert_eq!(extraction.character_states[0].name, "First");
+            assert!(extraction.relationships.is_empty());
+        }
+    }
+
+    #[test]
+    fn duplicate_canonical_character_names_preserve_first_error_and_input() {
+        let novel_id = Uuid::new_v4();
+        let cast = ["First", "Second", " fIrst ", "SECOND"]
+            .map(|name| Character::new(novel_id, name.into(), CharacterRole::Supporting));
+        let resolve = character_reference_resolver(&cast);
         let mut extraction = base_extraction("source", false);
-        extraction.events[0].characters = vec!["First".into(), "君侯".into(), "Unknown".into()];
-        extraction.character_goals[0].character = "Unknown".into();
-        extraction.relationships.push(ExtractedRelationship {
-            from_character: "First".into(),
-            to_character: "One".into(),
-            kind: "self".into(),
-            description: "Alias-induced self relationship".into(),
-            evidence: extracted_evidence("source"),
-        });
-        canonicalize_character_references(&mut extraction, &[first, second]).unwrap();
-        assert_eq!(extraction.events[0].characters, vec!["First"]);
-        assert!(extraction.character_goals.is_empty());
-        assert!(extraction.relationships.is_empty());
+        let before = serde_json::to_vec(&extraction).unwrap();
+        let assembly_error = character_name_map(&cast, |character| character.id).unwrap_err();
+        for _ in 0..2 {
+            let error = resolve(&mut extraction).unwrap_err();
+            assert_eq!(error, assembly_error);
+            assert_eq!(error.reason_code(), "shape_invalid");
+            assert_eq!(
+                error.to_string(),
+                "invalid canonical extraction: duplicate canonical character name  fIrst "
+            );
+            assert_eq!(serde_json::to_vec(&extraction).unwrap(), before);
+        }
     }
 
     #[test]
