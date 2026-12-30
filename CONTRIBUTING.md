@@ -125,6 +125,8 @@ rebuilds that inventory and reviews the 379 records outside the earlier lists.
 Of the 184 lowercase fix subjects in [#1010](https://github.com/Wisdoverse/novelworld/issues/1010),
 137 overlap those questions. [#1018](https://github.com/Wisdoverse/novelworld/issues/1018)
 adds 29 distinct corrective records. Counts refer to revisions.
+[#1193](https://github.com/Wisdoverse/novelworld/issues/1193) extends four
+examples from #1018 with bounded generated checks and controlled browser schedules.
 
 Record new evidence in the owning issue. Preserve the original commit and its
 parent. Name the predicate and its witness. Record the evidence class, bounds,
