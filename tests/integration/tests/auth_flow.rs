@@ -55,14 +55,11 @@ impl PrivacyCleanupPort for RecordingPrivacyCleanup {
 #[tokio::test]
 async fn initial_admin_is_durable_and_single_winner() {
     let admin = connect_test_pool(1).await;
-    sqlx::query("DROP DATABASE IF EXISTS novelworld_setup_contract WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE novelworld_setup_contract")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin,
+        "DROP DATABASE IF EXISTS novelworld_setup_contract WITH (FORCE)"
+    );
+    fixture_write!(&admin, "CREATE DATABASE novelworld_setup_contract");
 
     let options = PgConnectOptions::from_str(&db_url())
         .unwrap()
@@ -143,23 +140,20 @@ async fn initial_admin_is_durable_and_single_winner() {
     ));
 
     pool.close().await;
-    sqlx::query("DROP DATABASE novelworld_setup_contract WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin,
+        "DROP DATABASE novelworld_setup_contract WITH (FORCE)"
+    );
 }
 
 #[tokio::test]
 async fn account_erasure_fails_closed_cascades_owned_data_and_resets_final_setup() {
     let admin_pool = connect_test_pool(1).await;
-    sqlx::query("DROP DATABASE IF EXISTS novelworld_erasure_contract WITH (FORCE)")
-        .execute(&admin_pool)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE novelworld_erasure_contract")
-        .execute(&admin_pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin_pool,
+        "DROP DATABASE IF EXISTS novelworld_erasure_contract WITH (FORCE)"
+    );
+    fixture_write!(&admin_pool, "CREATE DATABASE novelworld_erasure_contract");
 
     let options = PgConnectOptions::from_str(&db_url())
         .unwrap()
@@ -473,10 +467,10 @@ async fn account_erasure_fails_closed_cascades_owned_data_and_resets_final_setup
     );
 
     pool.close().await;
-    sqlx::query("DROP DATABASE novelworld_erasure_contract WITH (FORCE)")
-        .execute(&admin_pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &admin_pool,
+        "DROP DATABASE novelworld_erasure_contract WITH (FORCE)"
+    );
 }
 
 #[tokio::test]

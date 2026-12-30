@@ -333,6 +333,37 @@ theorem scanner_reaches (beforeItems suffix : List α) (target : α) :
 
 example : (rotate 2 [3, 5, 7]).head? = some 7 := by decide
 
+structure LocalResultRow (Metadata : Type u) (Json : Type v) where
+  metadata : Metadata
+  result : Option Json
+
+def takeCompletedResult (decode : Metadata → Json → Except Error Result) (missing : Error)
+    (eligible : Bool) (row : LocalResultRow Metadata Json) :
+    Option (Except Error Result) × LocalResultRow Metadata Json :=
+  if eligible then
+    let taken := row.result
+    let remaining := { row with result := none }
+    let outcome := taken.elim (.error missing) (decode remaining.metadata)
+    (some outcome, remaining)
+  else (none, row)
+
+theorem completed_result_is_single_use
+    (decode : Metadata → Json → Except Error Result) (missing : Error)
+    (row : LocalResultRow Metadata Json) :
+    let (observed, remaining) := takeCompletedResult decode missing true row
+    observed = some (match row.result with
+      | none => .error missing
+      | some json => decode row.metadata json) ∧
+    remaining.metadata = row.metadata ∧ remaining.result = none ∧
+    takeCompletedResult decode missing true remaining = (some (.error missing), remaining) := by
+  cases row with
+  | mk metadata result => cases result <;> exact ⟨rfl, rfl, rfl, rfl⟩
+
+theorem ineligible_keeps_completed_result
+    (decode : Metadata → Json → Except Error Result) (missing : Error)
+    (row : LocalResultRow Metadata Json) :
+    takeCompletedResult decode missing false row = (none, row) := rfl
+
 -- Keys encode distinct reader/novel pairs. Each action is one atomic local step.
 abbrev ReaderNovel := Nat × Nat
 
@@ -353,5 +384,52 @@ theorem scoped_run (states : ReaderNovel → State) (actions : List (ReaderNovel
 example :
     let routed := ([((1, 2), Action.admitSource 2)] : List (ReaderNovel × Action))
     ((routed.foldl routedStep (fun _ => initial)) (1, 1)).source = 1 := by decide
+
+def promptHistoryTail (history : List α) : List α :=
+  history.drop (history.length - 8)
+
+theorem prompt_history_slice (history : Array α) :
+    (history.extract (history.size - 8) history.size).toList = promptHistoryTail history.toList := by
+  simp only [promptHistoryTail, Array.toList_extract]
+  apply List.take_of_length_le
+  simp
+
+theorem prompt_history_index (history : List α) (index : Nat) :
+    (promptHistoryTail history)[index]? = history[history.length - 8 + index]? := by
+  exact List.getElem?_drop
+
+theorem prompt_history_length (history : List α) :
+    (promptHistoryTail history).length = min history.length 8 := by
+  simp only [promptHistoryTail, List.length_drop]
+  omega
+
+def projectPromptHistory (choiceError : α → Option ε) (eventError : β → Option ε)
+    (choices : List α) (events : List β) : Except ε (List α × List β) :=
+  match choices.findSome? choiceError with
+  | some error => .error error
+  | none => match events.findSome? eventError with
+    | some error => .error error
+    | none => .ok (promptHistoryTail choices, promptHistoryTail events)
+
+theorem prompt_first_choice_error (choiceError : α → Option ε) (eventError : β → Option ε)
+    (before after : List α) (events : List β) (item : α) (error : ε)
+    (priorGood : before.findSome? choiceError = none) (bad : choiceError item = some error) :
+    projectPromptHistory choiceError eventError (before ++ item :: after) events = .error error := by
+  simp [projectPromptHistory, priorGood, bad]
+
+theorem prompt_first_event_error (choiceError : α → Option ε) (eventError : β → Option ε)
+    (choices : List α) (before after : List β) (item : β) (error : ε)
+    (choicesGood : choices.findSome? choiceError = none)
+    (priorGood : before.findSome? eventError = none) (bad : eventError item = some error) :
+    projectPromptHistory choiceError eventError choices (before ++ item :: after) = .error error := by
+  simp [projectPromptHistory, choicesGood, priorGood, bad]
+
+example : promptHistoryTail (List.range 9) = [1, 2, 3, 4, 5, 6, 7, 8] := by decide
+
+example :
+    let good := List.replicate 8 (none : Option Nat)
+    projectPromptHistory id id (some 1 :: good) (some 2 :: good) = .error 1 ∧
+      projectPromptHistory id id (none :: good) (some 2 :: good) = .error 2 := by
+  exact ⟨rfl, rfl⟩
 
 end WorldTurn

@@ -742,7 +742,7 @@ pub fn build_world_turn_prompt_with_check(
     {
         return invalid("session rules do not apply to the player's novel");
     }
-    validate_world_state_checkpoint(world_state, session.context().checkpoint_chapter)?;
+    let root = validate_world_state_checkpoint(world_state, session.context().checkpoint_chapter)?;
     let player = serde_json::to_string(player)
         .map_err(|error| WorldSessionError(format!("player serialization failed: {error}")))?;
     let action_json = serde_json::to_string(action)
@@ -766,17 +766,27 @@ pub fn build_world_turn_prompt_with_check(
         .map_err(|error| WorldSessionError(format!("session serialization failed: {error}")))?;
     // The session and player are already serialized separately. Keep only the
     // recent mutable history here so prompt growth does not duplicate canon.
-    let mut prompt_state = world_state.clone();
-    if let Some(root) = prompt_state.as_object_mut() {
-        root.remove("open_world");
-        root.remove("player_entity");
-    }
+    let mut prompt_state: serde_json::Map<_, _> = root
+        .iter()
+        .map(|(key, value)| {
+            let value = match (key.as_str(), value) {
+                // Keep the original removal order for insertion-ordered maps.
+                ("open_world" | "player_entity", _) => serde_json::Value::Null,
+                ("choices" | "world_events", serde_json::Value::Array(items)) => {
+                    let start = items.len().saturating_sub(MAX_PROMPT_WORLD_HISTORY_ITEMS);
+                    serde_json::Value::Array(items[start..].to_vec())
+                }
+                _ => value.clone(),
+            };
+            (key.clone(), value)
+        })
+        .collect();
+    prompt_state.remove("open_world");
+    prompt_state.remove("player_entity");
     if let Some(choices) = prompt_state
         .get_mut("choices")
         .and_then(serde_json::Value::as_array_mut)
     {
-        let discard = choices.len().saturating_sub(MAX_PROMPT_WORLD_HISTORY_ITEMS);
-        choices.drain(..discard);
         for choice in choices {
             if let Some(object) = choice.as_object_mut() {
                 object.retain(|key, _| {
@@ -800,8 +810,6 @@ pub fn build_world_turn_prompt_with_check(
         .get_mut("world_events")
         .and_then(serde_json::Value::as_array_mut)
     {
-        let discard = events.len().saturating_sub(MAX_PROMPT_WORLD_HISTORY_ITEMS);
-        events.drain(..discard);
         for event in events {
             if let Some(text) = event.as_str() {
                 *event = trailing_chars(text, MAX_PROMPT_HISTORY_TEXT_CHARS).into();
@@ -1243,7 +1251,7 @@ pub struct CharacterContextSnapshot {
 fn validate_world_state_checkpoint(
     world_state: &serde_json::Value,
     checkpoint_chapter: i32,
-) -> Result<(), WorldSessionError> {
+) -> Result<&serde_json::Map<String, serde_json::Value>, WorldSessionError> {
     let root = world_state
         .as_object()
         .ok_or_else(|| WorldSessionError("world state must be an object".into()))?;
@@ -1276,7 +1284,7 @@ fn validate_world_state_checkpoint(
             }
         }
     }
-    Ok(())
+    Ok(root)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1450,33 +1458,29 @@ impl WorldSession {
         {
             return invalid("session canonical events do not match the entry snapshot");
         }
-        unique_values(
-            "session events",
-            self.canonical_events
-                .iter()
-                .map(|item| item.event.id.as_str()),
-        )?;
-        unique_values(
-            "session dead characters",
-            self.dead_character_ids.iter().copied(),
-        )?;
-        let characters = self
-            .context()
-            .characters
-            .iter()
-            .map(|character| character.id)
-            .collect::<HashSet<_>>();
-        if self
-            .dead_character_ids
-            .iter()
-            .any(|id| !characters.contains(id))
-            || self
+        if self.dead_character_ids != self.context().dead_character_ids {
+            unique_values(
+                "session dead characters",
+                self.dead_character_ids.iter().copied(),
+            )?;
+            let characters = self
                 .context()
+                .characters
+                .iter()
+                .map(|character| character.id)
+                .collect::<HashSet<_>>();
+            if self
                 .dead_character_ids
                 .iter()
-                .any(|id| !self.dead_character_ids.contains(id))
-        {
-            return invalid("session dead characters do not match its entry context");
+                .any(|id| !characters.contains(id))
+                || self
+                    .context()
+                    .dead_character_ids
+                    .iter()
+                    .any(|id| !self.dead_character_ids.contains(id))
+            {
+                return invalid("session dead characters do not match its entry context");
+            }
         }
         for perception in self.character_perceptions.values() {
             text_value("character perception", perception, 1_000)?;
@@ -3192,6 +3196,8 @@ mod tests {
 
     #[test]
     fn world_turn_prompt_bounds_history_without_mutating_authoritative_state() {
+        use serde_json::{json, Value};
+
         let context = context(Uuid::new_v4());
         let state = state(&context);
         let player = state.player_entity().unwrap().unwrap();
@@ -3201,21 +3207,51 @@ mod tests {
             target_id: None,
             intent: "继续前进".into(),
         };
-        let mut world_state = state.state.clone();
-        world_state["world_events"] = serde_json::Value::Array(
-            (0..33)
-                .map(|index| serde_json::json!({ "summary": format!("event-{index}") }))
-                .collect(),
-        );
-
-        let prompt =
-            build_world_turn_prompt("测试小说", &player, &action, &session, &world_state, &[])
-                .unwrap();
-
-        assert!(!prompt.contains("event-24\""));
-        assert!(prompt.contains("event-25\""));
-        assert!(prompt.contains("event-32\""));
-        assert_eq!(world_state["world_events"].as_array().unwrap().len(), 33);
+        let build = |world_state: &Value| {
+            build_world_turn_prompt("测试小说", &player, &action, &session, world_state, &[])
+        };
+        let prompt_state = |prompt: &str| {
+            let (_, state) = prompt.split_once("\nWORLD_STATE: ").unwrap();
+            serde_json::from_str::<Value>(state.split_once("\nRECENT_TURNS: ").unwrap().0).unwrap()
+        };
+        for count in [0_usize, 7, 8, 9, 33] {
+            let choice = |index| json!({ "chapter": 1, "choice_index": index });
+            let event = |index| json!({ "summary": format!("事件-{index}") });
+            let mut world_state = json!({
+                "open_world": { "private": "session" },
+                "player_entity": { "private": "player" },
+                "choices": (0..count).map(choice).collect::<Vec<_>>(),
+                "world_events": (0..count).map(event).collect::<Vec<_>>(),
+                "other": { "chapter": 55 },
+            });
+            let original = world_state.clone();
+            let start = count - count.min(8);
+            assert_eq!(
+                prompt_state(&build(&world_state).unwrap()),
+                json!({
+                    "choices": (start..count).map(choice).collect::<Vec<_>>(),
+                    "world_events": (start..count).map(event).collect::<Vec<_>>(),
+                    "other": { "chapter": 55 },
+                }),
+                "history length {count}"
+            );
+            assert_eq!(world_state, original);
+            if count == 9 {
+                world_state["choices"][0]["chapter"] = json!("invalid");
+                world_state["world_events"][0]["chapter"] = json!(2);
+                assert_eq!(
+                    build(&world_state).unwrap_err().0,
+                    "world choice chapter is invalid"
+                );
+                world_state["choices"][0]["chapter"] = json!(1);
+                assert_eq!(
+                    build(&world_state).unwrap_err().0,
+                    "world state contains an event beyond the session checkpoint"
+                );
+            }
+        }
+        let nonarray = json!({ "choices": [], "world_events": { "chapter": 55 } });
+        assert_eq!(prompt_state(&build(&nonarray).unwrap()), nonarray);
     }
 
     #[test]
@@ -3469,16 +3505,26 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("actor_character_ids");
+        let mut shared = item("shared", 2, &[]);
+        shared["actor_character_ids"] =
+            json!([other, other, unknown, other, witness.simple().to_string()]);
+        let mut malformed_tail = item("malformed-tail", 3, &[]);
+        malformed_tail["actor_character_ids"] = shared["actor_character_ids"].clone();
+        malformed_tail["actor_character_ids"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("bad UUID"));
         state.state["world_events"] = json!([
             item("oldest", 1, &[witness]),
             item("first", 2, &[witness]),
             item("secret", 2, &[other]),
-            item("shared", 2, &[other, witness]),
+            shared,
             item("implicit", 3, &[]),
             legacy,
             item("third", 3, &[witness]),
             item("fourth", 3, &[witness]),
             item("other-late", 3, &[other]),
+            malformed_tail,
         ]);
         let mut session = state.open_world().unwrap().unwrap();
         session.turn_number = 3;
@@ -3511,6 +3557,9 @@ mod tests {
             );
             for event in context.recent_player_events {
                 assert_eq!(event.actor_character_ids.first(), Some(&character));
+                if character == witness && event.summary == "shared" {
+                    assert_eq!(event.actor_character_ids, [witness, other, other, unknown]);
+                }
                 assert_eq!(
                     event.location_id,
                     Some(format!("location-{}", event.summary))
@@ -4032,5 +4081,113 @@ mod tests {
             }
         }
         assert!(saw_reorder && saw_rewrite);
+    }
+
+    #[test]
+    fn transferred_session_checks_preserve_first_error_and_input() {
+        const EVENTS: &str = "session canonical events do not match the entry snapshot";
+        const DEATHS: &str = "session dead characters do not match its entry context";
+        const DUPLICATE_DEATHS: &str =
+            "invalid narrative transition: session dead characters must be unique";
+        let [first, second, extra, unknown] = [1, 2, 3, 257].map(Uuid::from_u128);
+        for schema in [1, 2] {
+            for cast_size in [0, 3, 256] {
+                for seeded_deaths in [false, true] {
+                    let mut origin = context(first);
+                    origin.characters = (1..=cast_size)
+                        .map(|id| WorldCharacterRef {
+                            id: Uuid::from_u128(id),
+                            name: format!("Character {id}"),
+                        })
+                        .collect();
+                    if cast_size == 0 {
+                        origin.scheduled_events[0].character_ids.clear();
+                        origin.scheduled_events[0].death_character_ids.clear();
+                        origin.character_goals.clear();
+                    } else if seeded_deaths {
+                        origin.dead_character_ids = vec![first, second];
+                    }
+                    let mut follow = origin.scheduled_events[0].clone();
+                    follow.id = "follow".into();
+                    follow.sequence += 1;
+                    origin.scheduled_events.push(follow.clone());
+                    let mut active = origin.clone();
+                    if schema == 2 {
+                        active.unlocked_through_chapter = 4;
+                        follow.id = "extended".into();
+                        follow.sequence += 1;
+                        follow.source_chapters = vec![4];
+                        active.scheduled_events.push(follow);
+                    }
+                    let mut base = WorldSession::from_context(&active).unwrap();
+                    base.schema_version = schema;
+                    base.entry_context = origin;
+                    base.source_context = (schema == 2).then_some(active);
+                    base.world_time = 1;
+
+                    let mut reversed = base.dead_character_ids.clone();
+                    reversed.reverse();
+                    let mut extended = base.dead_character_ids.clone();
+                    extended.push(extra);
+                    let death_cases = [
+                        (base.dead_character_ids.clone(), None),
+                        (reversed, None),
+                        (vec![], (cast_size != 0 && seeded_deaths).then_some(DEATHS)),
+                        (extended, (cast_size == 0).then_some(DEATHS)),
+                        (vec![first, unknown], Some(DEATHS)),
+                        (vec![unknown, unknown], Some(DUPLICATE_DEATHS)),
+                    ];
+                    for event_case in 0..=7 {
+                        for (deaths, death_error) in &death_cases {
+                            let mut session = base.clone();
+                            match event_case {
+                                0 => {}
+                                1 => {
+                                    session.canonical_events.pop();
+                                }
+                                2 => session.canonical_events.swap(0, 1),
+                                3 => {
+                                    session.canonical_events[1] =
+                                        session.canonical_events[0].clone()
+                                }
+                                4 => session.canonical_events[0].event.summary.push('!'),
+                                5 => session.canonical_events[0].advanced_at_world_time = Some(0),
+                                6 => session.canonical_events[0].advanced_at_world_time = Some(2),
+                                7 => session.canonical_events[0].advanced_at_world_time = Some(1),
+                                _ => unreachable!(),
+                            }
+                            session.dead_character_ids.clone_from(deaths);
+                            let before = session.clone();
+                            let expected = if (1..=6).contains(&event_case) {
+                                Some(EVENTS)
+                            } else {
+                                *death_error
+                            };
+                            let result = session.validate();
+                            assert_eq!(
+                                result.as_ref().err().map(|error| error.0.as_str()),
+                                expected,
+                                "schema={schema} cast={cast_size} seeded={seeded_deaths} event={event_case} deaths={deaths:?}"
+                            );
+                            assert_eq!(session, before);
+                        }
+                    }
+
+                    let selected = if let Some(active) = &mut base.source_context {
+                        active
+                    } else {
+                        &mut base.entry_context
+                    };
+                    selected.scheduled_events[1].id = selected.scheduled_events[0].id.clone();
+                    base.dead_character_ids = vec![unknown, unknown];
+                    let before = base.clone();
+                    assert_eq!(
+                        base.validate().unwrap_err().0,
+                        "invalid narrative transition: scheduled_events must be unique"
+                    );
+                    assert_eq!(base, before);
+                }
+            }
+        }
     }
 }
