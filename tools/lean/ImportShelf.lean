@@ -22,4 +22,70 @@ theorem uncertain_request_excludes_only_its_files :
     partition 2 2 ["a", "b", "c", "d", "e"] = (["a", "b"], ["c", "d"], ["e"]) := by
   decide
 
+inductive RetryOutcome where
+  | accepted
+  | refused
+  deriving DecidableEq
+
+inductive RetrySignal where
+  | start
+  | finish (outcome : RetryOutcome)
+
+structure RetryEvent where
+  book : Nat
+  signal : RetrySignal
+
+structure RetryCard where
+  pending : Bool
+  notices : List RetryOutcome
+
+def retryCardStep (card : RetryCard) : RetrySignal → RetryCard
+  | .start => if card.pending then card else { card with pending := true }
+  | .finish outcome =>
+    if card.pending then ⟨false, card.notices ++ [outcome]⟩ else card
+
+def keyedRetry (cards : Nat → RetryCard) (event : RetryEvent) (book : Nat) : RetryCard :=
+  if book = event.book then retryCardStep (cards book) event.signal else cards book
+
+theorem retry_history_projects (events : List RetryEvent) (cards : Nat → RetryCard) (book : Nat) :
+    (events.foldl keyedRetry cards) book =
+      (events.filterMap fun event => if book = event.book then some event.signal else none).foldl
+        retryCardStep (cards book) := by
+  induction events generalizing cards with
+  | nil => rfl
+  | cons event events ih =>
+    simp only [List.foldl_cons, List.filterMap_cons]
+    rw [ih]
+    by_cases same : book = event.book <;> simp [same, keyedRetry]
+
+theorem pending_retry_keeps_current_attempt (card : RetryCard) (busy : card.pending = true) :
+    retryCardStep card .start = card := by
+  simp [retryCardStep, busy]
+
+theorem retry_finish_notifies_once (card : RetryCard) (outcome : RetryOutcome)
+    (busy : card.pending = true) :
+    let completed := retryCardStep card (.finish outcome)
+    completed.pending = false ∧
+      completed.notices = card.notices ++ [outcome] ∧
+      retryCardStep completed (.finish outcome) = completed := by
+  simp [retryCardStep, busy]
+
+-- The shared observer retains only the latest submitted book.
+def sharedRetry (state : Option Nat × List (Nat × RetryOutcome))
+    (event : RetryEvent) : Option Nat × List (Nat × RetryOutcome) :=
+  match event.signal with
+  | .start => (some event.book, state.2)
+  | .finish outcome =>
+    if state.1 = some event.book then (none, state.2 ++ [(event.book, outcome)]) else state
+
+theorem shared_retry_loses_first_book :
+    let starts : List RetryEvent := [⟨1, .start⟩, ⟨2, .start⟩]
+    let events := starts ++ [⟨1, .finish .refused⟩, ⟨2, .finish .accepted⟩]
+    let empty : Nat → RetryCard := fun _ => ⟨false, []⟩
+    ((starts.foldl keyedRetry empty) 1).pending = true ∧
+    (starts.foldl sharedRetry (none, [])).1 = some 2 ∧
+    ((events.foldl keyedRetry empty) 1).notices = [.refused] ∧
+    ((events.foldl keyedRetry empty) 2).notices = [.accepted] ∧
+    (events.foldl sharedRetry (none, [])).2 = [(2, .accepted)] := by decide
+
 end ImportShelf
