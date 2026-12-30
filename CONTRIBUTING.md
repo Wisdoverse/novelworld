@@ -803,8 +803,10 @@ docker compose -f docker-compose.test.yml down -v
 ```
 
 Run both ignored `world_source_http` tests against freshly migrated PostgreSQL
-when changing next-source progress. The scenario covers saved reads through a
-separate read-only router and joins concurrent advances before checking progress.
+when changing source routes or next-source progress. Keep the public GET
+principals explicit and the missing-token internal GET separate. The tests
+cover saved reads through a separate read-only router and join concurrent
+advances before checking progress.
 
 Use [the shared PostgreSQL test setup](tests/integration/tests/common/mod.rs)
 for direct connections to the integration test database. Set the connection cap
