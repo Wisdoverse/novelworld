@@ -50,6 +50,7 @@ structure Observation where
   grantDelay : Nat
   responseDelay : Nat
   reply : Reply
+  postDelay : Nat
 
 def allowed (cfg : Config) (s : State) : Prop :=
   s.sent < cfg.physicalLimit.getD (s.sent + 1)
@@ -58,7 +59,7 @@ instance (cfg : Config) (s : State) : Decidable (allowed cfg s) :=
   inferInstanceAs (Decidable (_ < _))
 
 def validGrant (cfg : Config) (s : State) (obs : Observation) : Prop :=
-  s.now + obs.grantDelay < cfg.deadline ∧
+  s.now + obs.postDelay + obs.grantDelay < cfg.deadline ∧
   match obs.grant with
   | none => False
   | some ack =>
@@ -108,7 +109,7 @@ def afterDispatch (cfg : Config) (s : State) (reply : Reply) : Decision :=
   | .terminal => {}
 
 def spent (s : State) (obs : Observation) : State :=
-  { s with sent := s.sent + 1, now := s.now + obs.grantDelay + obs.responseDelay }
+  { s with sent := s.sent + 1, now := s.now + obs.postDelay + obs.grantDelay + obs.responseDelay }
 
 structure Dispatch where
   before : State
@@ -204,6 +205,69 @@ theorem dispatch_limits (cfg : Config) (s : State) (observations : List Observat
         ∀ cap, cfg.physicalLimit = some cap → s.sent ≤ cap from
           ⟨Nat.zero_le _, hardLimit⟩)
 
+-- Each entry records whether an admitted reservation obtained a usable grant.
+def reservations (cfg : Config) (s : State) : List Observation → List Bool
+  | [] => []
+  | obs :: rest =>
+    if allowed cfg s ∧ s.now + obs.postDelay < cfg.deadline then
+      if validGrant cfg s obs then
+        true :: match (afterDispatch cfg (spent s obs) obs.reply).next with
+          | none => []
+          | some next => reservations cfg next rest
+      else [false]
+    else []
+
+theorem reservation_limits (cfg : Config) (s : State) (observations : List Observation)
+    (validStart : s.retries ≤ 3)
+    (hardLimit : ∀ cap, cfg.physicalLimit = some cap → s.sent ≤ cap) :
+    (reservations cfg s observations).length ≤ available s ∧
+    ∀ cap, cfg.physicalLimit = some cap → s.sent + (reservations cfg s observations).length ≤ cap := by
+  induction observations generalizing s with
+  | nil => simpa [reservations] using hardLimit
+  | cons obs rest ih =>
+    by_cases admitted : allowed cfg s ∧ s.now + obs.postDelay < cfg.deadline
+    · have hardStep cap (h : cfg.physicalLimit = some cap) : s.sent + 1 ≤ cap := by
+        have a := admitted.1
+        simp [allowed, h] at a
+        omega
+      have softStep : 1 ≤ available s := by unfold available; omega
+      by_cases granted : validGrant cfg s obs
+      · cases n : (afterDispatch cfg (spent s obs) obs.reply).next with
+        | none => simpa [reservations, admitted, granted, n] using And.intro softStep hardStep
+        | some next =>
+          obtain ⟨used, less, nextRetries, _⟩ :=
+            continuation_spends_allowance cfg s obs next validStart n
+          obtain ⟨soft, hard⟩ := ih next nextRetries (by simpa [used] using hardStep)
+          simp [reservations, admitted, granted, n]
+          exact ⟨by omega, by intro cap h; have bound := hard cap h; omega⟩
+      · simpa [reservations, admitted, granted] using And.intro softStep hardStep
+    · simpa [reservations, admitted] using (show 0 ≤ available s ∧
+        ∀ cap, cfg.physicalLimit = some cap → s.sent ≤ cap from
+          ⟨Nat.zero_le _, hardLimit⟩)
+
+theorem reservations_match_dispatches (cfg : Config) (s : State)
+    (observations : List Observation) :
+    ∃ tail : List Bool, (tail = [] ∨ tail = [false]) ∧
+      reservations cfg s observations = List.replicate (run cfg s observations).length true ++ tail := by
+  induction observations generalizing s with
+  | nil => exact ⟨[], Or.inl rfl, rfl⟩
+  | cons obs rest ih =>
+    by_cases admitted : allowed cfg s ∧ s.now + obs.postDelay < cfg.deadline
+    · by_cases grant : validGrant cfg s obs
+      · cases n : (afterDispatch cfg (spent s obs) obs.reply).next with
+        | none =>
+          exact ⟨[], Or.inl rfl, by simp [reservations, run, admitted.1, admitted.2, grant, n]⟩
+        | some next =>
+          obtain ⟨tail, terminal, trace⟩ := ih next
+          exact ⟨tail, terminal, by simp [reservations, run, admitted.1, admitted.2, grant, n,
+            trace, List.replicate_succ]⟩
+      · exact ⟨[false], Or.inr rfl, by simp [reservations, run, admitted, grant]⟩
+    · have blocked : ¬ (allowed cfg s ∧ validGrant cfg s obs) := by
+        intro ⟨allowedNow, grant⟩
+        have timely := grant.1
+        exact admitted ⟨allowedNow, by omega⟩
+      exact ⟨[], Or.inl rfl, by simp [reservations, run, admitted, blocked]⟩
+
 theorem plain_continuation_stays_plain (cfg : Config) (s : State) (observations : List Observation)
     (entry : Dispatch) (started : s.jsonMode = false) (valid : s.retries ≤ 3)
     (sent : entry ∈ run cfg s observations) : entry.before.jsonMode = false := by
@@ -291,7 +355,7 @@ theorem retry_delay_blocks_new_grant (cfg : Config) (s : State) (obs : Observati
 
 def config : Config := ⟨8, 20, (1, 200, 30), 7, 100, 100, 40, none⟩
 def request (id : Nat) (reply : Reply) : Observation :=
-  ⟨some ⟨8, id, id, (1, 200, 30)⟩, 0, 0, reply⟩
+  ⟨some ⟨8, id, id, (1, 200, 30)⟩, 0, 0, reply, 0⟩
 def success (id : Nat) : Reply :=
   .success (some ⟨7, 10, 4, none⟩) (some ⟨8, id, ⟨7, 10, 4, none⟩⟩)
 def empty (id : Nat) : Reply :=
@@ -313,5 +377,25 @@ example : (run config {} [request 2 (success 2)]).length = 0 := by decide
 
 example : (run config {} [request 1 (.emptyJson false (some ⟨7, 10, 1, none⟩)
     (some ⟨8, 1, ⟨7, 10, 1, none⟩⟩) 0), request 2 (success 2)]).length = 1 := by decide
+
+def failedThird (third : Observation) : List Observation :=
+  [request 1 (.retryableOrHttp 429 none 0), request 2 (empty 2), third, request 4 (success 4)]
+
+example : reservations {config with physicalLimit := some 2} {}
+    (failedThird {request 3 .terminal with grant := none}) = [true, true] := by decide
+example : reservations {config with physicalLimit := some 3} {}
+    (failedThird {request 3 .terminal with grant := none}) = [true, true, false] := by decide
+example : reservations {config with physicalLimit := some 3} {}
+    (failedThird (request 4 .terminal)) = [true, true, false] := by decide
+example : ((run {config with physicalLimit := some 3} {}
+    (failedThird {request 3 .terminal with grant := none})).map fun entry =>
+      (entry.before.jsonMode, entry.settled)) = [(true, false), (true, true)] := by decide
+example : (run {config with physicalLimit := some 3} {}
+    (failedThird (request 4 .terminal))).length = 2 := by decide
+
+example : reservations config {} [request 1 (.retryableOrHttp 429 (some 40) 0),
+    request 2 (success 2)] = [true] := by decide
+example : reservations config {} [{request 1 (success 1) with postDelay := 40}] = [] := by decide
+example : reservations config {} [{request 1 (success 1) with grantDelay := 40}] = [false] := by decide
 
 end BudgetDispatch

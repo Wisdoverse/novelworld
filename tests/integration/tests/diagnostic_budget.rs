@@ -15,8 +15,11 @@ use user_service::{
 use uuid::Uuid;
 
 async fn pool() -> PgPool {
-    PgPoolOptions::new()
-        .max_connections(16)
+    pool_with(PgPoolOptions::new().max_connections(16)).await
+}
+
+async fn pool_with(options: PgPoolOptions) -> PgPool {
+    options
         .connect(
             &std::env::var("TEST_DATABASE_URL")
                 .unwrap_or_else(|_| "postgres://test:test@localhost:25432/novelworld_test".into()),
@@ -601,6 +604,63 @@ async fn lock_timeout_returns_no_grant_and_never_retries_the_attempt() {
     };
     let receipt = repo.reserve(&registration, &fresh).await.unwrap();
     assert_eq!(receipt.ordinal, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reservation_deadline_expires_before_pool_acquisition() {
+    use std::{task::Poll, time::Duration};
+
+    let pool = pool_with(
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(30)),
+    )
+    .await;
+    let repo = PgDiagnosticBudgetRepository::new(pool.clone());
+    let registration = registration();
+    repo.provision(&registration).await.unwrap();
+    let held = pool.acquire().await.unwrap();
+
+    let blocked = attempt();
+    tokio::time::pause();
+    let result = async {
+        let reservation = repo.reserve(&registration, &blocked);
+        tokio::pin!(reservation);
+        if futures::poll!(&mut reservation).is_ready() {
+            return Err("held connection must block acquisition");
+        }
+        tokio::time::advance(Duration::from_millis(3990)).await;
+        if futures::poll!(&mut reservation).is_ready() {
+            return Err("reservation ended before four seconds");
+        }
+        tokio::time::advance(Duration::from_millis(20)).await;
+        // A manual poll never waits for a missing deadline.
+        Ok(futures::poll!(&mut reservation))
+    }
+    .await;
+    tokio::time::resume();
+    assert_eq!(
+        result,
+        Ok(Poll::Ready(Err(BudgetError::Unavailable))),
+        "application deadline should report unavailable with the connection still held"
+    );
+    drop(held);
+
+    let mut ledger = BudgetLedger::default();
+    ledger
+        .assert_persisted(&pool, &repo, &registration, "blocked acquisition")
+        .await;
+    let fresh = attempt();
+    assert_ne!(fresh.attempt_id, blocked.attempt_id);
+    let expected = ledger.reserve(registration.limits, &fresh).unwrap();
+    assert_eq!(
+        repo.reserve(&registration, &fresh).await,
+        Ok(expected),
+        "fresh attempt must have ordinal one and the exact quote"
+    );
+    ledger
+        .assert_persisted(&pool, &repo, &registration, "fresh reservation")
+        .await;
 }
 
 #[tokio::test]
