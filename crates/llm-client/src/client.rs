@@ -197,6 +197,8 @@ impl LlmClient {
         req.model = model_name;
         req.stream = false;
 
+        let max_attempts = req.max_attempts;
+        let allowance_exhausted = |attempts| max_attempts.is_some_and(|limit| attempts >= limit);
         let mut provider_started = false;
         let mut pending_attempt = None;
         match tokio::time::timeout_at(deadline, async {
@@ -205,10 +207,7 @@ impl LlmClient {
             let mut missing_attempt_usage = false;
             loop {
                 provider_started = false;
-                if req
-                    .max_attempts
-                    .is_some_and(|limit| physical_attempts >= limit)
-                {
+                if allowance_exhausted(physical_attempts) {
                     labels.finish("budget_error", started);
                     return Err(anyhow!(
                         "LLM attempt allowance exhausted; do not send another request"
@@ -375,7 +374,12 @@ impl LlmClient {
                             );
                             retry_attempt += 1;
                             log_retry("chat", status, retry_attempt, &e);
-                            tokio::time::sleep(delay).await;
+                            wait_for_retry(
+                                delay,
+                                deadline,
+                                budget.is_none() && !allowance_exhausted(physical_attempts),
+                            )
+                            .await;
                             continue;
                         }
                         labels.finish("error", started);
@@ -498,7 +502,7 @@ impl LlmClient {
                                 api_error.and_then(|error| error.retry_after.as_deref()),
                             );
                             log_retry("stream_setup", status, attempt + 1, &error);
-                            tokio::time::sleep(delay).await;
+                            wait_for_retry(delay, deadline, budget.is_none()).await;
                             continue;
                         }
                         labels.finish("setup_error", started);
@@ -611,7 +615,7 @@ impl LlmClient {
                                 api_error.and_then(|error| error.retry_after.as_deref()),
                             );
                             log_retry("embedding", status, attempt + 1, &error);
-                            tokio::time::sleep(delay).await;
+                            wait_for_retry(delay, deadline, budget.is_none()).await;
                             continue;
                         }
                         labels.finish("error", started);
@@ -635,6 +639,14 @@ impl LlmClient {
                 }
             }
         }
+    }
+}
+
+async fn wait_for_retry(delay: Duration, deadline: TokioInstant, guard_deadline: bool) {
+    tokio::time::sleep(delay).await;
+    if guard_deadline && TokioInstant::now() >= deadline {
+        // This runs within timeout_at so its caller classifies the deadline error.
+        std::future::pending::<()>().await;
     }
 }
 
