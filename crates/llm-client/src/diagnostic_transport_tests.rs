@@ -1168,6 +1168,78 @@ async fn chat_grant_sequence_across_retries_and_json_fallback() {
 }
 
 #[tokio::test]
+async fn chat_counts_an_unusable_third_reservation_only_when_admitted() {
+    for (cap, malformed) in [(2, false), (3, false), (3, true)] {
+        let case = format!("cap={cap}, malformed={malformed}");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let control_events = events.clone();
+        let control = LocalHttp::start(move |path, body| {
+            let suffix = path.rsplit('/').next().unwrap();
+            let mut observed = control_events.lock().unwrap();
+            observed.push((suffix.to_owned(), body.clone()));
+            if suffix == "reserve"
+                && observed
+                    .iter()
+                    .filter(|(event, _)| event == "reserve")
+                    .count()
+                    == 3
+            {
+                return malformed.then(|| (200, "application/json", b"{".to_vec()));
+            }
+            control_reply(path, body)
+        })
+        .await;
+        let provider_events = events.clone();
+        let provider = LocalHttp::start(move |path, body| {
+            let mut observed = provider_events.lock().unwrap();
+            observed.push((path.to_owned(), body.clone()));
+            match observed.iter().filter(|(event, _)| event == path).count() {
+                1 => Some((429, "application/json", b"{}".to_vec())),
+                2 => json_reply(completion("", true)),
+                _ => json_reply(completion("unexpected dispatch", true)),
+            }
+        })
+        .await;
+        let mut request = request();
+        request.json_mode = true;
+        request.max_attempts = Some(cap);
+        let result = client(&control, &provider).chat(request).await;
+
+        let observed = events.lock().unwrap();
+        let mut expected = vec![
+            "reserve",
+            "/v1/chat/completions",
+            "reserve",
+            "/v1/chat/completions",
+            "settle",
+        ];
+        if cap == 3 {
+            expected.push("reserve");
+        }
+        let trace: Vec<_> = observed.iter().map(|(event, _)| event.as_str()).collect();
+        assert_eq!(trace, expected, "{case}");
+        for index in [1, 3] {
+            assert_eq!(
+                observed[index].1["response_format"],
+                json!({"type": "json_object"}),
+                "{case}"
+            );
+        }
+        assert_eq!(
+            observed[4].1["attempt_id"], observed[2].1["attempt_id"],
+            "{case}"
+        );
+
+        let error = result.unwrap_err();
+        if cap == 2 {
+            assert!(error.to_string().contains("allowance exhausted"), "{case}");
+        } else {
+            assert!(error.is::<BudgetControlError>(), "{case}: {error:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn invalid_or_stream_attempt_allowances_never_reserve_or_dispatch() {
     let control = LocalHttp::start(control_reply).await;
     let provider = LocalHttp::start(|_, _| panic!("provider work is forbidden")).await;

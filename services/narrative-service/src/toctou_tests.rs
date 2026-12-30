@@ -1222,6 +1222,29 @@ impl ToctouFixture {
         }
     }
 
+    fn choice_record(
+        &self,
+        id: Uuid,
+        node_id: Uuid,
+        chapter_number: i32,
+        choice_text: String,
+        transition: NarrativeTransition,
+        created_at: chrono::DateTime<Utc>,
+    ) -> UserChoiceRecord {
+        UserChoiceRecord {
+            id,
+            user_id: self.user_id,
+            novel_id: self.novel_id,
+            node_id,
+            chapter_number,
+            choice_index: 0,
+            choice_text,
+            consequence: transition.rendered_narrative.clone(),
+            transition,
+            created_at,
+        }
+    }
+
     fn chapter() -> ChapterInfo {
         ChapterInfo {
             content: format!("夜色笼罩古城。{ANCHOR}城外传来急促的马蹄声。"),
@@ -2622,34 +2645,38 @@ async fn future_branch_request_is_rejected_before_provider_or_node_write() {
     assert!(fixture.nodes.lock().unwrap().is_empty());
 }
 
+fn choice_transition(
+    canonical_checkpoint_chapter: i32,
+    rendered_narrative: &str,
+    events: Vec<TransitionEvent>,
+) -> NarrativeTransition {
+    NarrativeTransition {
+        schema_version: 1,
+        prompt_version: "narrative-transition-v1".into(),
+        canon_model_version: 1,
+        canonical_checkpoint_chapter,
+        rendered_narrative: rendered_narrative.into(),
+        events,
+        relationship_changes: vec![],
+        location_changes: vec![],
+        thread_changes: vec![],
+    }
+}
+
 fn with_consequential_first_chapter() -> (Arc<ToctouFixture>, UserChoiceRecord) {
     let fixture = Arc::new(ToctouFixture::at_chapter(true, 1));
     fixture.available_chapters.lock().unwrap().push(2);
     fixture.current_chapter.store(2, Ordering::SeqCst);
     let node = fixture.nodes.lock().unwrap()[0].clone();
-    let transition = NarrativeTransition {
-        schema_version: 1,
-        prompt_version: "narrative-transition-v1".into(),
-        canon_model_version: 1,
-        canonical_checkpoint_chapter: 1,
-        rendered_narrative: "玩家在第一章作出了选择。".into(),
-        events: vec![],
-        relationship_changes: vec![],
-        location_changes: vec![],
-        thread_changes: vec![],
-    };
-    let choice = UserChoiceRecord {
-        id: Uuid::new_v4(),
-        user_id: fixture.user_id,
-        novel_id: fixture.novel_id,
-        node_id: node.id,
-        chapter_number: 1,
-        choice_index: 0,
-        choice_text: node.choices[0].text.clone(),
-        consequence: transition.rendered_narrative.clone(),
+    let transition = choice_transition(1, "玩家在第一章作出了选择。", vec![]);
+    let choice = fixture.choice_record(
+        Uuid::new_v4(),
+        node.id,
+        1,
+        node.choices[0].text.clone(),
         transition,
-        created_at: Utc::now(),
-    };
+        Utc::now(),
+    );
     *fixture.choice.lock().unwrap() = Some(choice.clone());
     (fixture, choice)
 }
@@ -2720,30 +2747,16 @@ async fn character_choice_recovery_ignores_hidden_open_world_high_water_and_swit
             character_id.to_string(): {"score": 88, "last_change": "PRIVATE_WORLD_MARKER"}
         });
     }
-    let transition = NarrativeTransition {
-        schema_version: 1,
-        prompt_version: "narrative-transition-v1".into(),
-        canon_model_version: 1,
-        canonical_checkpoint_chapter: fixture.source_chapter,
-        rendered_narrative: "已提交分支后果".into(),
-        events: vec![],
-        relationship_changes: vec![],
-        location_changes: vec![],
-        thread_changes: vec![],
-    };
+    let transition = choice_transition(fixture.source_chapter, "已提交分支后果", vec![]);
     let created_at = Utc::now();
-    *fixture.choice.lock().unwrap() = Some(UserChoiceRecord {
-        id: Uuid::new_v4(),
-        user_id: fixture.user_id,
-        novel_id: fixture.novel_id,
-        node_id: node.id,
-        chapter_number: node.chapter_number,
-        choice_index: 0,
-        choice_text: node.choices[0].text.clone(),
-        consequence: transition.rendered_narrative.clone(),
-        transition: transition.clone(),
+    *fixture.choice.lock().unwrap() = Some(fixture.choice_record(
+        Uuid::new_v4(),
+        node.id,
+        node.chapter_number,
+        node.choices[0].text.clone(),
+        transition.clone(),
         created_at,
-    });
+    ));
     *fixture.player_chapter.lock().unwrap() = Some(PlayerChapter {
         user_id: fixture.user_id,
         novel_id: fixture.novel_id,
@@ -2829,13 +2842,10 @@ async fn character_context_v3_returns_only_committed_branch_facts_before_open_wo
         .unwrap()
         .is_none());
 
-    let transition = NarrativeTransition {
-        schema_version: 1,
-        prompt_version: "narrative-transition-v1".into(),
-        canon_model_version: 1,
-        canonical_checkpoint_chapter: fixture.source_chapter,
-        rendered_narrative: "PRIVATE_RENDERED_NARRATIVE 已提交。".into(),
-        events: vec![
+    let transition = choice_transition(
+        fixture.source_chapter,
+        "PRIVATE_RENDERED_NARRATIVE 已提交。",
+        vec![
             TransitionEvent {
                 summary: "  角色亲眼见证城门关闭  ".into(),
                 actor_character_ids: vec![character_id],
@@ -2847,22 +2857,15 @@ async fn character_context_v3_returns_only_committed_branch_facts_before_open_wo
                 location_id: None,
             },
         ],
-        relationship_changes: vec![],
-        location_changes: vec![],
-        thread_changes: vec![],
-    };
-    *fixture.choice.lock().unwrap() = Some(UserChoiceRecord {
-        id: Uuid::new_v4(),
-        user_id: fixture.user_id,
-        novel_id: fixture.novel_id,
-        node_id: Uuid::new_v4(),
-        chapter_number: fixture.source_chapter,
-        choice_index: 0,
-        choice_text: "PRIVATE_CHOICE_TEXT".into(),
-        consequence: transition.rendered_narrative.clone(),
+    );
+    *fixture.choice.lock().unwrap() = Some(fixture.choice_record(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        fixture.source_chapter,
+        "PRIVATE_CHOICE_TEXT".into(),
         transition,
-        created_at: Utc::now(),
-    });
+        Utc::now(),
+    ));
 
     let envelope = handler
         .get_character_context_envelope(fixture.user_id, fixture.novel_id, character_id)
@@ -2920,21 +2923,15 @@ async fn character_context_v4_fingerprints_the_same_committed_branch_snapshot() 
     assert!(before.branch_context.is_none());
     assert!(before.world_context.is_none());
 
-    let transition = NarrativeTransition {
-        schema_version: 1,
-        prompt_version: "narrative-transition-v1".into(),
-        canon_model_version: 1,
-        canonical_checkpoint_chapter: fixture.source_chapter,
-        rendered_narrative: "生成后果只留在读者时间线。".into(),
-        events: vec![TransitionEvent {
+    let transition = choice_transition(
+        fixture.source_chapter,
+        "生成后果只留在读者时间线。",
+        vec![TransitionEvent {
             summary: "角色亲眼见证城门关闭".into(),
             actor_character_ids: vec![character_id],
             location_id: None,
         }],
-        relationship_changes: vec![],
-        location_changes: vec![],
-        thread_changes: vec![],
-    };
+    );
     let node_id = Uuid::new_v4();
     let choice_text = "PRIVATE_CHOICE_TEXT";
     fixture
@@ -2943,18 +2940,14 @@ async fn character_context_v4_fingerprints_the_same_committed_branch_snapshot() 
         .unwrap()
         .apply_choice_transition(node_id, fixture.source_chapter, 0, choice_text, &transition)
         .unwrap();
-    *fixture.choice.lock().unwrap() = Some(UserChoiceRecord {
-        id: Uuid::new_v4(),
-        user_id: fixture.user_id,
-        novel_id: fixture.novel_id,
+    *fixture.choice.lock().unwrap() = Some(fixture.choice_record(
+        Uuid::new_v4(),
         node_id,
-        chapter_number: fixture.source_chapter,
-        choice_index: 0,
-        choice_text: choice_text.into(),
-        consequence: transition.rendered_narrative.clone(),
+        fixture.source_chapter,
+        choice_text.into(),
         transition,
-        created_at: Utc::now(),
-    });
+        Utc::now(),
+    ));
 
     let after = handler
         .get_character_context_snapshot(fixture.user_id, fixture.novel_id, character_id)
@@ -3122,30 +3115,16 @@ async fn committed_legacy_shared_node_replays_exactly_without_provider() {
     )
     .with_anchor_quote(ANCHOR.into());
     fixture.nodes.lock().unwrap().push(shared.clone());
-    let transition = NarrativeTransition {
-        schema_version: 1,
-        prompt_version: "narrative-transition-v1".into(),
-        canon_model_version: 1,
-        canonical_checkpoint_chapter: fixture.source_chapter,
-        rendered_narrative: "已经提交的旧分支后果。".into(),
-        events: vec![],
-        relationship_changes: vec![],
-        location_changes: vec![],
-        thread_changes: vec![],
-    };
+    let transition = choice_transition(fixture.source_chapter, "已经提交的旧分支后果。", vec![]);
     let created_at = Utc::now();
-    *fixture.choice.lock().unwrap() = Some(UserChoiceRecord {
-        id: Uuid::new_v4(),
-        user_id: fixture.user_id,
-        novel_id: fixture.novel_id,
-        node_id: shared.id,
-        chapter_number: shared.chapter_number,
-        choice_index: 0,
-        choice_text: shared.choices[0].text.clone(),
-        consequence: transition.rendered_narrative.clone(),
-        transition: transition.clone(),
+    *fixture.choice.lock().unwrap() = Some(fixture.choice_record(
+        Uuid::new_v4(),
+        shared.id,
+        shared.chapter_number,
+        shared.choices[0].text.clone(),
+        transition.clone(),
         created_at,
-    });
+    ));
     *fixture.player_chapter.lock().unwrap() = Some(PlayerChapter {
         user_id: fixture.user_id,
         novel_id: fixture.novel_id,
@@ -3357,29 +3336,15 @@ async fn committed_character_branch_rechecks_its_own_source_chapter() {
     fixture.clear_world_state();
     fixture.self_identity.store(false, Ordering::SeqCst);
     let node_id = fixture.nodes.lock().unwrap()[0].id;
-    let transition = NarrativeTransition {
-        schema_version: 1,
-        prompt_version: "narrative-transition-v1".into(),
-        canon_model_version: 1,
-        canonical_checkpoint_chapter: fixture.source_chapter,
-        rendered_narrative: "已提交分支。".into(),
-        events: vec![],
-        relationship_changes: vec![],
-        location_changes: vec![],
-        thread_changes: vec![],
-    };
-    *fixture.choice.lock().unwrap() = Some(UserChoiceRecord {
-        id: Uuid::new_v4(),
-        user_id: fixture.user_id,
-        novel_id: fixture.novel_id,
+    let transition = choice_transition(fixture.source_chapter, "已提交分支。", vec![]);
+    *fixture.choice.lock().unwrap() = Some(fixture.choice_record(
+        Uuid::new_v4(),
         node_id,
-        chapter_number: fixture.source_chapter,
-        choice_index: 0,
-        choice_text: "留在城内追查线索".into(),
-        consequence: transition.rendered_narrative.clone(),
+        fixture.source_chapter,
+        "留在城内追查线索".into(),
         transition,
-        created_at: Utc::now(),
-    });
+        Utc::now(),
+    ));
     fixture.block_next_node_read.store(true, Ordering::SeqCst);
     let handler = Arc::new(fixture.handler());
     let user_id = fixture.user_id;

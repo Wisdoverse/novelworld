@@ -12,3 +12,15 @@ pub(super) async fn connect_test_pool(max_connections: u32) -> PgPool {
         .await
         .unwrap()
 }
+
+macro_rules! fixture_write {
+    ($pool:expr, $sql:literal $(, $value:expr)* $(,)?) => {
+        sqlx::query($sql)
+            $(.bind($value))*
+            .execute($pool)
+            .await
+            .unwrap()
+    };
+}
+
+pub(super) use fixture_write;
