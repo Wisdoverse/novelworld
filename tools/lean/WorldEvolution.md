@@ -148,7 +148,7 @@ cargo test --locked -p narrative-service --lib domain::entities::world_session::
 ## Reducer, journal and ordinary choices
 
 [WorldEvolutionReplay.lean](WorldEvolutionReplay.lean) follows the projected
-[world reducer](../../services/narrative-service/src/domain/entities/narrative_node.rs#L517-L748).
+[`apply_world_turn_with_check`](../../services/narrative-service/src/domain/entities/narrative_node.rs).
 An inventory removal may fail after removing an earlier item in its working
 copy. The rejected update preserves the entire recorded checkpoint and
 journal. Completing advances that reader's turn and world clock once.
@@ -180,6 +180,25 @@ checkpoint, representable counters, and serialized successful writes
 under the existing transaction contract. Inventory, location, event payloads
 and clocks are modeled. JSON field validation, chronology outside the chosen
 source segment, concurrent locks and I/O results remain implementation evidence.
+
+[#1159](https://github.com/Wisdoverse/novelworld/issues/1159) replaces the full
+state copy in `apply_world_turn_with_check` at `1a4511025ae8c5ba11826ccb2b0022098221820a`.
+The commit-section model checks the root, serialized player, serialized session,
+event array, location object, and thread object errors in that order. The five
+write keys are distinct. Missing sections default to empty only on success.
+Existing null or wrong-shaped values fail as malformed.
+
+`same_world_and_result` compares the original staged edits with ordered
+preflight. It preserves the first error or the same committed fields and
+untouched data for the same success-clock sample. `failure_preserves_world`
+preserves the original state and timestamp on any returned error. The model
+takes earlier validation, serialization results, and ordered appends and
+upserts as inputs. JSON serialization, clock scheduling, allocation, and
+PostgreSQL transactions remain outside this model.
+
+```bash
+cargo test --locked -p narrative-service --lib domain::entities::narrative_node::causality_tests::world_turn_preflights_sections_before_writing -- --exact
+```
 
 `submit_choice` calls the model at most three times for one ordinary
 consequence. Only a parse or contract rejection in the bounded reply
