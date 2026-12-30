@@ -690,6 +690,12 @@ At chapter 400, seven of eight requests returned grounded context. The
 unscored replay passed all eight. The original fallback stopped the trial
 before scoring. Keep the #1045 SQL and two-second client deadline.
 
+The [single-term comparison #1071](https://github.com/Wisdoverse/novelworld/issues/1071)
+reduced primary-query SQL p95 by 96.18% and 96.48% across two clusters,
+with all 24 paired primary blocks improving. Four controls crossed both
+regression limits in the first cluster and three in the second, so the change
+was rejected.
+
 ### Decision rule
 
 A passing report keeps the current architecture. It does not justify a durable
