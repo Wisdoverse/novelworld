@@ -71,7 +71,7 @@ changes the cost lower bound.
 
 ## Executable regressions
 
-The [reserve acknowledgement tests](../../crates/llm-client/src/diagnostic_transport_tests.rs#L511-L711)
+The [reserve acknowledgement tests](../../crates/llm-client/src/diagnostic_transport_tests.rs#L520-L720)
 check positional and other malformed control replies in loopback chat
 and embedding. Those cases verify one control request and zero provider
 requests per operation. Stream setup shares the reserve helper with

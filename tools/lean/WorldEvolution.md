@@ -58,7 +58,7 @@ order and eligibility. It does not derive goal rotation, source evidence,
 or the successful-turn validation rules.
 
 Checked against `6083bc70b58dc56009f262a910fa3127bb7eba5e` for
-[`active_character_agents`](../../services/narrative-service/src/domain/entities/world_session.rs#L1488).
+[`active_character_agents`](https://github.com/Wisdoverse/novelworld/blob/6083bc70b58dc56009f262a910fa3127bb7eba5e/services/narrative-service/src/domain/entities/world_session.rs#L1488).
 The executable test checks explicit ordered prompt and event IDs for
 direct and goal targets, dead and overlapping candidates, and rotating
 goal fill. A fifth living actor is rejected by the parser, and stored
@@ -67,6 +67,29 @@ changing the world.
 
 ```bash
 cargo test --locked -p narrative-service --lib bounded_actor_selection_controls_prompt_and_stored_events
+```
+
+## World turn prompt history
+
+[#1157](https://github.com/Wisdoverse/novelworld/issues/1157) changes the
+[prompt builder](../../services/narrative-service/src/domain/entities/world_session.rs#L708)
+from the full clone at `c23c7742970ac1763860828c37cc91f7ae68947f` to a bounded
+history copy.
+Review the [checkpoint validator](../../services/narrative-service/src/domain/entities/world_session.rs#L1251) with the projection.
+The handler applies the existing byte and character budgets to the complete prompt.
+
+[WorldTurn.lean](./WorldTurn.lean) equates the ordered slice with dropping the
+old prefix. It gives the exact index offset and `min(length, 8)` retained length.
+The model assumes finite ordered choice and event arrays with per-record errors
+supplied by the Rust validator. It returns the first choice error ahead of any
+event error, including errors in records outside the retained suffix. Object and
+array shape checks, JSON field scrubbing, serialization, and allocation counts
+have separate executable evidence.
+
+```bash
+lean -j1 -DwarningAsError=true tools/lean/WorldTurn.lean
+cargo test --locked -p narrative-service --lib domain::entities::world_session::tests::world_turn_prompt_bounds_history_without_mutating_authoritative_state -- --exact
+cargo test --locked -p narrative-service --lib domain::entities::world_session::tests::maximum_legal_choice_history_stays_inside_the_world_turn_prompt_budget -- --exact
 ```
 
 ## Frozen D20 checks and movement
@@ -96,6 +119,26 @@ progress recheck. The D20 fixture checks effective targets in both investigation
 catalogs and declines ambiguous matches. It preserves the entry context and
 the rule template.
 
+The comparison base `fdb5cd08c723cc755111680e5ff708167b5bd55f` cloned the choices
+array when building the restricted view.
+[#1162](https://github.com/Wisdoverse/novelworld/issues/1162) moves the original
+array into a new object with empty `world_events`.
+[`narrative_world_state`](../../services/narrative-service/src/application/handlers/mod.rs#L942)
+checks the full ceiling for self and the validated choice ceiling for other
+identities. Both internal callers receive the original snapshot.
+
+`RestrictedChoiceView` in [WorldEvolutionReplay.lean](WorldEvolutionReplay.lean)
+models the first error, progress observation, and exact restricted fields.
+The model assumes supplied choice validation and reader observations.
+An absent ceiling skips the chapter read. A later identity observation
+cannot restore a removed field. Rust tests check reuse of the owned array
+and hidden-state exclusion.
+
+```bash
+cargo test --locked -p narrative-service --lib choices_only_world_state_reuses_the_owned_choice_array
+cargo test --locked -p narrative-service --lib character_choice_recovery_ignores_hidden_open_world_high_water_and_switching_back_resumes
+```
+
 The [transition parser](../../services/narrative-service/src/domain/entities/world_session.rs#L523-L619)
 clears every proposed player effect and canonical override after a failed
 check. A failed targeted action can commit an empty mutation with the
@@ -105,7 +148,7 @@ the relevant target effect. A successful Travel admits only the requested
 valid destination. The same destination rule applies to narrative mode
 without a check. A non-Travel proposal loses its destination before
 validation, and a stored non-Travel destination is invalid on replay.
-[The transition validator](../../services/narrative-service/src/domain/entities/world_session.rs#L871-L1148)
+[The transition validator](../../services/narrative-service/src/domain/entities/world_session.rs#L873-L1161)
 checks stored effects and bindings.
 
 The model starts after decoding and abstracts the template version,
@@ -125,7 +168,7 @@ cargo test --locked -p narrative-service --lib domain::entities::world_session::
 ## Reducer, journal and ordinary choices
 
 [WorldEvolutionReplay.lean](WorldEvolutionReplay.lean) follows the projected
-[world reducer](../../services/narrative-service/src/domain/entities/narrative_node.rs#L517-L748).
+[`apply_world_turn_with_check`](../../services/narrative-service/src/domain/entities/narrative_node.rs).
 An inventory removal may fail after removing an earlier item in its working
 copy. The rejected update preserves the entire recorded checkpoint and
 journal. Completing advances that reader's turn and world clock once.
@@ -149,7 +192,7 @@ looks up the scoped key, returns only status, relevant projection state and
 the source high-water, and leaves both world and status stores unchanged.
 The API checks ownership and saved progress before the read and rechecks
 that progress against the returned high-water.
-[The status handler](../../services/narrative-service/src/application/handlers/mod.rs#L1408-L1436)
+[The status handler](../../services/narrative-service/src/application/handlers/mod.rs#L1411-L1439)
 owns those reads.
 
 The reducer assumes validated application transitions, a valid owned
@@ -158,6 +201,25 @@ under the existing transaction contract. Inventory, location, event payloads
 and clocks are modeled. JSON field validation, chronology outside the chosen
 source segment, concurrent locks and I/O results remain implementation evidence.
 
+[#1159](https://github.com/Wisdoverse/novelworld/issues/1159) replaces the full
+state copy in `apply_world_turn_with_check` at `1a4511025ae8c5ba11826ccb2b0022098221820a`.
+The commit-section model checks the root, serialized player, serialized session,
+event array, location object, and thread object errors in that order. The five
+write keys are distinct. Missing sections default to empty only on success.
+Existing null or wrong-shaped values fail as malformed.
+
+`same_world_and_result` compares the original staged edits with ordered
+preflight. It preserves the first error or the same committed fields and
+untouched data for the same success-clock sample. `failure_preserves_world`
+preserves the original state and timestamp on any returned error. The model
+takes earlier validation, serialization results, and ordered appends and
+upserts as inputs. JSON serialization, clock scheduling, allocation, and
+PostgreSQL transactions remain outside this model.
+
+```bash
+cargo test --locked -p narrative-service --lib domain::entities::narrative_node::causality_tests::world_turn_preflights_sections_before_writing -- --exact
+```
+
 `submit_choice` calls the model at most three times for one ordinary
 consequence. Only a parse or contract rejection in the bounded reply
 permits another logical call. Provider failures, oversized replies and
@@ -165,8 +227,8 @@ an invalid final rendered consequence stop. The projected retry loop
 uses one fixed request context. Later authority checks at final commit
 are outside this loop. Exact replay of an already committed choice is
 outside the new generation loop.
-[The choice handler](../../services/narrative-service/src/application/handlers/mod.rs#L2747-L2953)
-and [its rejection-history test](../../services/narrative-service/src/toctou_tests.rs#L3143)
+[The choice handler](../../services/narrative-service/src/application/handlers/mod.rs#L2750-L2956)
+and [its rejection-history test](../../services/narrative-service/src/toctou_tests.rs#L3142)
 exercise the distinction.
 
 ```bash

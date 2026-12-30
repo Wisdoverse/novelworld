@@ -116,6 +116,33 @@ sequential controls. It checks pending click refusal, the exact notice
 channel and wording after each response, and list reorder after a
 successful retry.
 
+### Overlapping shelf removals
+
+The page-owned mutation at `eddbd49137ae9ab1bf5b8734a7ac07a4214363f0`
+used one per-call observer for multiple removals.
+[Before the fix](https://github.com/Wisdoverse/novelworld/blob/eddbd49137ae9ab1bf5b8734a7ac07a4214363f0/frontend/src/pages/shelf/ui/ShelfPage.tsx#L442-L453).
+The [shelf](../../frontend/src/pages/shelf/ui/ShelfPage.tsx) now awaits
+each removal separately, checks its mounted root and compares the
+initiating reader with the live auth store before reporting the result.
+The [route](../../frontend/src/app/App.tsx) keys the page by reader ID.
+A refetch can remove the card while the initiating page still owes a
+notice. On success the existing mutation clears recovery for the
+initiating reader and book and invalidates the shelf and catalog.
+
+[ImportShelf.lean](ImportShelf.lean) checks ordered notices for eligible
+settlements and suppression when either owner check fails. It assumes
+one settlement per dispatched request and observes the current mount
+and reader at delivery. The model covers the feedback decision and
+leaves transport, storage and React scheduling to the runtime checks.
+
+From `frontend`, run `pnpm test src/app/App.shelf-removal.test.tsx`.
+The 13 mounted cases cover both outcome assignments and completion
+orders, sequential removals, early card removal, navigation, reader
+replacement, and a reader handoff while the old card remains attached.
+They exercise the real route, auth store and query cache with synthetic
+HTTP replies and verify exact notices and scoped recovery records.
+[#1099](https://github.com/Wisdoverse/novelworld/issues/1099)
+
 ### Public JSON and immediate upload failures
 
 The #949 checks follow source revision `ce1556350d7b147937658766f9284ee0f93478f4`.
