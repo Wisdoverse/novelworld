@@ -67,16 +67,16 @@ function getRetryErrorMessage(error: unknown) {
   }
 }
 
-function NovelCard({ novel, onOpen, onDelete, onRetry, onImport, onManageWorldSeries, retrying }: {
+function NovelCard({ novel, onOpen, onDelete, onImport, onManageWorldSeries }: {
   novel: Novel;
   onOpen: () => void;
   onDelete: () => void;
-  onRetry: () => void;
   onImport: () => void;
   onManageWorldSeries: () => void;
-  retrying: boolean;
 }) {
   const locale = useLocale();
+  const retryNovel = useRetryNovel();
+  const retrying = retryNovel.isPending;
   const failureGuidance = getFailureGuidance(novel.parse_error);
   const statusConfig = {
     pending: { icon: Loader2, color: '#5f6368', label: t("Awaiting parsing"), spin: true },
@@ -196,7 +196,10 @@ function NovelCard({ novel, onOpen, onDelete, onRetry, onImport, onManageWorldSe
               onClick={(event) => {
                 event.stopPropagation();
                 if (failureGuidance?.action === 'import') onImport();
-                else onRetry();
+                else retryNovel.mutate(novel.id, {
+                  onSuccess: () => toast.success(t("Parsing restarted")),
+                  onError: (error) => toast.error(getRetryErrorMessage(error)),
+                });
               }}
               className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold"
               style={{
@@ -335,7 +338,6 @@ export function ShelfPage() {
     refetch,
   } = useNovels();
   const deleteNovel = useDeleteNovel(user?.id);
-  const retryNovel = useRetryNovel();
   const processingCount = novels?.filter(
     novel => novel.status === 'pending' || novel.status === 'parsing',
   ).length ?? 0;
@@ -444,13 +446,8 @@ export function ShelfPage() {
                     onSuccess: () => toast.success(t("Removed from shelf. Add it again to continue your original world.")),
                     onError: (error) => toast.error(getApiErrorMessage(error, t("Could not remove from shelf"))),
                   })}
-                  onRetry={() => retryNovel.mutate(novel.id, {
-                    onSuccess: () => toast.success(t("Parsing restarted")),
-                    onError: (error) => toast.error(getRetryErrorMessage(error)),
-                  })}
                   onImport={() => setShowImport(true)}
                   onManageWorldSeries={() => setWorldSeriesNovel(novel)}
-                  retrying={retryNovel.isPending && retryNovel.variables === novel.id}
                 />
               ))}
             </AnimatePresence>

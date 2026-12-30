@@ -79,7 +79,7 @@ impl Drop for LocalHttp {
 }
 
 impl LocalHttp {
-    async fn start(
+    pub(super) async fn start(
         reply: impl Fn(&str, &Value) -> Option<(u16, &'static str, Vec<u8>)> + Send + Sync + 'static,
     ) -> Self {
         Self::start_with_delay(Duration::ZERO, reply).await
@@ -185,7 +185,7 @@ fn json_reply(value: Value) -> Option<(u16, &'static str, Vec<u8>)> {
     Some((200, "application/json", serde_json::to_vec(&value).unwrap()))
 }
 
-fn control_reply(path: &str, request: &Value) -> Option<(u16, &'static str, Vec<u8>)> {
+pub(super) fn control_reply(path: &str, request: &Value) -> Option<(u16, &'static str, Vec<u8>)> {
     if path.ends_with("/reserve") {
         let embedding = request["operation"] == "embedding";
         json_reply(
@@ -200,7 +200,7 @@ fn control_reply(path: &str, request: &Value) -> Option<(u16, &'static str, Vec<
     }
 }
 
-fn request() -> ChatRequest {
+pub(super) fn request() -> ChatRequest {
     ChatRequest::new(
         LlmOperation::SetupConnection,
         budget::profile().model.clone(),
@@ -210,7 +210,7 @@ fn request() -> ChatRequest {
     .thinking(false)
 }
 
-fn client(control: &LocalHttp, provider: &LocalHttp) -> LlmClient {
+pub(super) fn client(control: &LocalHttp, provider: &LocalHttp) -> LlmClient {
     let budget =
         BudgetClient::new(Binding::new(Uuid::new_v4()), &control.origin, TOKEN.into()).unwrap();
     LlmClient::diagnostic_test_client(Arc::new(budget), provider.origin.clone())
@@ -248,7 +248,7 @@ fn completion(content: &str, usage: bool) -> Value {
         "usage": if usage { json!({"prompt_tokens":10,"completion_tokens":2}) } else { Value::Null }})
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn concurrent_canon_calls_settle_before_the_next_reservation() {
     #[derive(Default)]
     struct Ledger {
@@ -294,22 +294,31 @@ async fn concurrent_canon_calls_settle_before_the_next_reservation() {
         }
     })
     .await;
-    let provider = LocalHttp::start_with_delay(Duration::from_millis(20), |_, _| {
-        json_reply(completion("ok", true))
-    })
-    .await;
+    let provider = LocalHttp::start(|_, _| json_reply(completion("ok", true))).await;
     let binding = Binding::new_for_profile(Uuid::new_v4(), &profile.profile);
     let owner = BudgetClient::new(binding, &control.origin, TOKEN.into()).unwrap();
     let client = LlmClient::diagnostic_test_client(Arc::new(owner), provider.origin.clone());
-    let results = join_all((0..4).map(|_| {
-        client.chat(
-            ChatRequest::new(LlmOperation::CanonExtraction, &profile.model)
-                .message("user", "synthetic Canon source")
-                .max_tokens(8192)
-                .thinking(false),
-        )
-    }))
-    .await;
+    let entered = std::cell::Cell::new(0);
+    let completed = std::cell::Cell::new(0);
+    let mut calls = std::pin::pin!(join_all((0..4).map(|_| async {
+        entered.set(entered.get() + 1);
+        let result = client
+            .chat(
+                ChatRequest::new(LlmOperation::CanonExtraction, &profile.model)
+                    .message("user", "synthetic Canon source")
+                    .max_tokens(8192)
+                    .thinking(false),
+            )
+            .await;
+        completed.set(completed.get() + 1);
+        result
+    })));
+    // No loopback task can run during this poll on the current thread.
+    assert!(futures::poll!(&mut calls).is_pending());
+    assert_eq!(entered.get(), 4, "initial Canon entrants");
+    assert_eq!(completed.get(), 0, "initial Canon completions");
+    assert_eq!((control.count(), provider.count()), (0, 0));
+    let results = calls.await;
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     assert_eq!(provider.count(), 4);
     assert_eq!(control.count(), 8);
@@ -1163,6 +1172,78 @@ async fn chat_grant_sequence_across_retries_and_json_fallback() {
                     "{case}: {error:?}",
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_counts_an_unusable_third_reservation_only_when_admitted() {
+    for (cap, malformed) in [(2, false), (3, false), (3, true)] {
+        let case = format!("cap={cap}, malformed={malformed}");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let control_events = events.clone();
+        let control = LocalHttp::start(move |path, body| {
+            let suffix = path.rsplit('/').next().unwrap();
+            let mut observed = control_events.lock().unwrap();
+            observed.push((suffix.to_owned(), body.clone()));
+            if suffix == "reserve"
+                && observed
+                    .iter()
+                    .filter(|(event, _)| event == "reserve")
+                    .count()
+                    == 3
+            {
+                return malformed.then(|| (200, "application/json", b"{".to_vec()));
+            }
+            control_reply(path, body)
+        })
+        .await;
+        let provider_events = events.clone();
+        let provider = LocalHttp::start(move |path, body| {
+            let mut observed = provider_events.lock().unwrap();
+            observed.push((path.to_owned(), body.clone()));
+            match observed.iter().filter(|(event, _)| event == path).count() {
+                1 => Some((429, "application/json", b"{}".to_vec())),
+                2 => json_reply(completion("", true)),
+                _ => json_reply(completion("unexpected dispatch", true)),
+            }
+        })
+        .await;
+        let mut request = request();
+        request.json_mode = true;
+        request.max_attempts = Some(cap);
+        let result = client(&control, &provider).chat(request).await;
+
+        let observed = events.lock().unwrap();
+        let mut expected = vec![
+            "reserve",
+            "/v1/chat/completions",
+            "reserve",
+            "/v1/chat/completions",
+            "settle",
+        ];
+        if cap == 3 {
+            expected.push("reserve");
+        }
+        let trace: Vec<_> = observed.iter().map(|(event, _)| event.as_str()).collect();
+        assert_eq!(trace, expected, "{case}");
+        for index in [1, 3] {
+            assert_eq!(
+                observed[index].1["response_format"],
+                json!({"type": "json_object"}),
+                "{case}"
+            );
+        }
+        assert_eq!(
+            observed[4].1["attempt_id"], observed[2].1["attempt_id"],
+            "{case}"
+        );
+
+        let error = result.unwrap_err();
+        if cap == 2 {
+            assert!(error.to_string().contains("allowance exhausted"), "{case}");
+        } else {
+            assert!(error.is::<BudgetControlError>(), "{case}: {error:?}");
         }
     }
 }

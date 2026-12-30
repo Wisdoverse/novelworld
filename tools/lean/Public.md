@@ -77,7 +77,7 @@ exact persisted strings in its own allowlist. It shows a local notice in
 place of the persisted text and offers the matching retry or import action.
 The recognized legacy notice retains its older guidance and retry action.
 Unknown or absent strings use the generic notice and retry action.
-[The card selection](../../frontend/src/pages/shelf/ui/ShelfPage.tsx#L186-L211)
+[The card selection](../../frontend/src/pages/shelf/ui/ShelfPage.tsx#L184-L215)
 keeps the raw string out of the visible error.
 
 These proofs start from the typed error chain and the persisted message.
@@ -92,6 +92,29 @@ cargo test --locked -p integration-tests --test repository_contracts import_clai
 From `frontend`, run `pnpm test src/pages/shelf/ui/ShelfPage.test.tsx`.
 The commands use the [#828 typed guidance matrix](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/services/novel-service/src/application/handlers/mod.rs#L1451-L1617)
 and the [#832 shelf action cases](../../frontend/src/pages/shelf/ui/ShelfPage.test.tsx).
+
+### Overlapping shelf retries
+
+One page-level retry observer handled every card at `38306a89`.
+Each mounted card now owns its retry observer and feedback under its novel ID.
+[Before the fix](https://github.com/Wisdoverse/novelworld/blob/38306a89dd21dbff1cc0d74ed9e0f2dc73442386/frontend/src/pages/shelf/ui/ShelfPage.tsx#L338).
+[Current card](../../frontend/src/pages/shelf/ui/ShelfPage.tsx#L70).
+
+A list refetch may reorder the cards without moving pending state to another
+novel. The existing mutation still invalidates the shelf list on acceptance.
+[ImportShelf.lean](ImportShelf.lean) projects arbitrary event histories to
+each key and shows how a shared observer can lose the first book's pending
+state and result notice. A pending card records its own outcome once and
+clears pending. The model assumes stable mounted keys and that each
+settlement belongs to the card's current pending request. The mounted
+test checks the React observer lifetime and localized notices.
+
+From `frontend`, run `pnpm test src/pages/shelf/ui/ShelfPage.retry.test.tsx`.
+The case matrix uses the application query client and synthetic HTTP replies
+to exercise both result assignments and response orders, with solo and
+sequential controls. It checks pending click refusal, the exact notice
+channel and wording after each response, and list reorder after a
+successful retry.
 
 ### Public JSON and immediate upload failures
 
