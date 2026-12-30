@@ -1458,33 +1458,29 @@ impl WorldSession {
         {
             return invalid("session canonical events do not match the entry snapshot");
         }
-        unique_values(
-            "session events",
-            self.canonical_events
-                .iter()
-                .map(|item| item.event.id.as_str()),
-        )?;
-        unique_values(
-            "session dead characters",
-            self.dead_character_ids.iter().copied(),
-        )?;
-        let characters = self
-            .context()
-            .characters
-            .iter()
-            .map(|character| character.id)
-            .collect::<HashSet<_>>();
-        if self
-            .dead_character_ids
-            .iter()
-            .any(|id| !characters.contains(id))
-            || self
+        if self.dead_character_ids != self.context().dead_character_ids {
+            unique_values(
+                "session dead characters",
+                self.dead_character_ids.iter().copied(),
+            )?;
+            let characters = self
                 .context()
+                .characters
+                .iter()
+                .map(|character| character.id)
+                .collect::<HashSet<_>>();
+            if self
                 .dead_character_ids
                 .iter()
-                .any(|id| !self.dead_character_ids.contains(id))
-        {
-            return invalid("session dead characters do not match its entry context");
+                .any(|id| !characters.contains(id))
+                || self
+                    .context()
+                    .dead_character_ids
+                    .iter()
+                    .any(|id| !self.dead_character_ids.contains(id))
+            {
+                return invalid("session dead characters do not match its entry context");
+            }
         }
         for perception in self.character_perceptions.values() {
             text_value("character perception", perception, 1_000)?;
@@ -4085,5 +4081,113 @@ mod tests {
             }
         }
         assert!(saw_reorder && saw_rewrite);
+    }
+
+    #[test]
+    fn transferred_session_checks_preserve_first_error_and_input() {
+        const EVENTS: &str = "session canonical events do not match the entry snapshot";
+        const DEATHS: &str = "session dead characters do not match its entry context";
+        const DUPLICATE_DEATHS: &str =
+            "invalid narrative transition: session dead characters must be unique";
+        let [first, second, extra, unknown] = [1, 2, 3, 257].map(Uuid::from_u128);
+        for schema in [1, 2] {
+            for cast_size in [0, 3, 256] {
+                for seeded_deaths in [false, true] {
+                    let mut origin = context(first);
+                    origin.characters = (1..=cast_size)
+                        .map(|id| WorldCharacterRef {
+                            id: Uuid::from_u128(id),
+                            name: format!("Character {id}"),
+                        })
+                        .collect();
+                    if cast_size == 0 {
+                        origin.scheduled_events[0].character_ids.clear();
+                        origin.scheduled_events[0].death_character_ids.clear();
+                        origin.character_goals.clear();
+                    } else if seeded_deaths {
+                        origin.dead_character_ids = vec![first, second];
+                    }
+                    let mut follow = origin.scheduled_events[0].clone();
+                    follow.id = "follow".into();
+                    follow.sequence += 1;
+                    origin.scheduled_events.push(follow.clone());
+                    let mut active = origin.clone();
+                    if schema == 2 {
+                        active.unlocked_through_chapter = 4;
+                        follow.id = "extended".into();
+                        follow.sequence += 1;
+                        follow.source_chapters = vec![4];
+                        active.scheduled_events.push(follow);
+                    }
+                    let mut base = WorldSession::from_context(&active).unwrap();
+                    base.schema_version = schema;
+                    base.entry_context = origin;
+                    base.source_context = (schema == 2).then_some(active);
+                    base.world_time = 1;
+
+                    let mut reversed = base.dead_character_ids.clone();
+                    reversed.reverse();
+                    let mut extended = base.dead_character_ids.clone();
+                    extended.push(extra);
+                    let death_cases = [
+                        (base.dead_character_ids.clone(), None),
+                        (reversed, None),
+                        (vec![], (cast_size != 0 && seeded_deaths).then_some(DEATHS)),
+                        (extended, (cast_size == 0).then_some(DEATHS)),
+                        (vec![first, unknown], Some(DEATHS)),
+                        (vec![unknown, unknown], Some(DUPLICATE_DEATHS)),
+                    ];
+                    for event_case in 0..=7 {
+                        for (deaths, death_error) in &death_cases {
+                            let mut session = base.clone();
+                            match event_case {
+                                0 => {}
+                                1 => {
+                                    session.canonical_events.pop();
+                                }
+                                2 => session.canonical_events.swap(0, 1),
+                                3 => {
+                                    session.canonical_events[1] =
+                                        session.canonical_events[0].clone()
+                                }
+                                4 => session.canonical_events[0].event.summary.push('!'),
+                                5 => session.canonical_events[0].advanced_at_world_time = Some(0),
+                                6 => session.canonical_events[0].advanced_at_world_time = Some(2),
+                                7 => session.canonical_events[0].advanced_at_world_time = Some(1),
+                                _ => unreachable!(),
+                            }
+                            session.dead_character_ids.clone_from(deaths);
+                            let before = session.clone();
+                            let expected = if (1..=6).contains(&event_case) {
+                                Some(EVENTS)
+                            } else {
+                                *death_error
+                            };
+                            let result = session.validate();
+                            assert_eq!(
+                                result.as_ref().err().map(|error| error.0.as_str()),
+                                expected,
+                                "schema={schema} cast={cast_size} seeded={seeded_deaths} event={event_case} deaths={deaths:?}"
+                            );
+                            assert_eq!(session, before);
+                        }
+                    }
+
+                    let selected = if let Some(active) = &mut base.source_context {
+                        active
+                    } else {
+                        &mut base.entry_context
+                    };
+                    selected.scheduled_events[1].id = selected.scheduled_events[0].id.clone();
+                    base.dead_character_ids = vec![unknown, unknown];
+                    let before = base.clone();
+                    assert_eq!(
+                        base.validate().unwrap_err().0,
+                        "invalid narrative transition: scheduled_events must be unique"
+                    );
+                    assert_eq!(base, before);
+                }
+            }
+        }
     }
 }
