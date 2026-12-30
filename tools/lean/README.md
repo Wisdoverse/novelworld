@@ -115,6 +115,17 @@ consistent choice projection, and atomic decisions under the shared
 world-state lock. It starts at the initial clock with no legacy rows. Its
 journal stores the newest entry first.
 
+[#1151](https://github.com/Wisdoverse/novelworld/issues/1151) moves the result
+JSON out of the local row in `completed_result`. Exact replay checks the
+claim before taking the value. Recovery already has a selected row and
+retains its ID for error logging. `completed_result_is_single_use` gives
+the same first result or error as decoding the original payload, preserves
+all other row fields, and reports a missing result on a second use.
+`ineligible_keeps_completed_result` preserves the untouched row. These laws
+assume the same deterministic decoder and validators, with the payload and
+the untouched metadata as their only inputs. A fresh database read has its
+own payload. PostgreSQL replay and recovery tests check the implementation.
+
 The ordered writer proofs start with an idle chapter-two entry and a fresh
 turn key at an arbitrary clock. An absent source projects to chapter two in
 this fixture. It matches the original entry and becomes stale after extension
