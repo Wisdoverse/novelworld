@@ -481,6 +481,11 @@ or errors are checked as explicit SQLx calls.
 Use `raw_world_state` to inspect persisted JSON, including malformed fixtures.
 `world_state_row` uses `get_or_create` and returns a domain object.
 
+Run `cargo test --locked -p integration-tests --test repository_contracts
+production_repositories_match_fresh_schema -- --exact` against freshly migrated
+PostgreSQL. The chat cases check stale claims, rewind visibility, lease reclaim,
+and rollback on a duplicate message ID.
+
 Run retained-source replay checks with a loopback S3 fixture and the disposable
 PostgreSQL database below.
 
