@@ -233,7 +233,7 @@ transport retries, and provider semantic quality are outside this model. See
 [the contract parser](../../services/narrative-service/src/domain/services/narrative_engine.rs#L42-L80),
 and [the LLM adapter](../../services/narrative-service/src/infrastructure/llm/mod.rs#L31-L44).
 
-The [branch repair history matrix from #825](../../services/narrative-service/src/toctou_tests.rs#L3400)
+The [branch repair history matrix from #825](../../services/narrative-service/src/toctou_tests.rs#L3399)
 exercises the transition with bad contract replies, provider failures and late
 authority changes. Run
 `cargo test --locked -p narrative-service --lib toctou_tests::branch_generation_`.
