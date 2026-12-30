@@ -287,7 +287,7 @@ route at the adjacent admitted source. The dashboard uses the new scene as
 the latest panel with the Player's recorded location. The existing turn
 remains the preceding narrative. This branch is separate from optional
 chapter-opening content and focus. See
-[the reader selection](../../frontend/src/pages/reader/ui/ReaderPage.tsx#L225-L274)
+[the reader selection](../../frontend/src/pages/reader/ui/ReaderPage.tsx#L227-L276)
 and [the dashboard panels](../../frontend/src/widgets/world-dashboard/ui/WorldDashboard.tsx#L270-L302).
 
 The model assumes validated storage entries, an already started

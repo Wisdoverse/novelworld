@@ -280,6 +280,22 @@ The command uses the merged matrix from #865. At the source sync revision,
 its cases are in `relationships_require_exact_full_progress_and_recheck_after_io`
 and `non_ready_novel_never_reads_or_exposes_relationships`.
 
+## Saved chapter on shelf reentry
+
+When a reader opens a route that selects a chapter automatically, the
+shared query client waits for that novel's pending writes and a successful,
+idle progress read. Settling a write invalidates the exact progress entry
+even when the reader is unmounted. A failed refresh offers Retry.
+
+[ReaderRecovery.lean](./ReaderRecovery.lean) models the [#1165](https://github.com/Wisdoverse/novelworld/issues/1165)
+decision under scoped pending writes, invalidation on acceptance before
+settlement, and a refresh that reads the confirmed chapter. The model
+checks that the selected chapter does not trigger a write against that
+same observation. An explicit Previous can still save a lower chapter.
+The [reentry tests](../../frontend/src/pages/reader/ui/ReaderProgressReentry.test.tsx)
+use one query client and stubbed HTTP. The model excludes independent
+clients, account switching, and navigation after selection.
+
 ## Existing-row initialization
 
 [ReaderProgressFirst.lean](./ReaderProgressFirst.lean) covers the #1057
