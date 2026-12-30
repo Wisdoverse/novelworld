@@ -742,7 +742,7 @@ pub fn build_world_turn_prompt_with_check(
     {
         return invalid("session rules do not apply to the player's novel");
     }
-    validate_world_state_checkpoint(world_state, session.context().checkpoint_chapter)?;
+    let root = validate_world_state_checkpoint(world_state, session.context().checkpoint_chapter)?;
     let player = serde_json::to_string(player)
         .map_err(|error| WorldSessionError(format!("player serialization failed: {error}")))?;
     let action_json = serde_json::to_string(action)
@@ -766,17 +766,27 @@ pub fn build_world_turn_prompt_with_check(
         .map_err(|error| WorldSessionError(format!("session serialization failed: {error}")))?;
     // The session and player are already serialized separately. Keep only the
     // recent mutable history here so prompt growth does not duplicate canon.
-    let mut prompt_state = world_state.clone();
-    if let Some(root) = prompt_state.as_object_mut() {
-        root.remove("open_world");
-        root.remove("player_entity");
-    }
+    let mut prompt_state: serde_json::Map<_, _> = root
+        .iter()
+        .map(|(key, value)| {
+            let value = match (key.as_str(), value) {
+                // Keep the original removal order for insertion-ordered maps.
+                ("open_world" | "player_entity", _) => serde_json::Value::Null,
+                ("choices" | "world_events", serde_json::Value::Array(items)) => {
+                    let start = items.len().saturating_sub(MAX_PROMPT_WORLD_HISTORY_ITEMS);
+                    serde_json::Value::Array(items[start..].to_vec())
+                }
+                _ => value.clone(),
+            };
+            (key.clone(), value)
+        })
+        .collect();
+    prompt_state.remove("open_world");
+    prompt_state.remove("player_entity");
     if let Some(choices) = prompt_state
         .get_mut("choices")
         .and_then(serde_json::Value::as_array_mut)
     {
-        let discard = choices.len().saturating_sub(MAX_PROMPT_WORLD_HISTORY_ITEMS);
-        choices.drain(..discard);
         for choice in choices {
             if let Some(object) = choice.as_object_mut() {
                 object.retain(|key, _| {
@@ -800,8 +810,6 @@ pub fn build_world_turn_prompt_with_check(
         .get_mut("world_events")
         .and_then(serde_json::Value::as_array_mut)
     {
-        let discard = events.len().saturating_sub(MAX_PROMPT_WORLD_HISTORY_ITEMS);
-        events.drain(..discard);
         for event in events {
             if let Some(text) = event.as_str() {
                 *event = trailing_chars(text, MAX_PROMPT_HISTORY_TEXT_CHARS).into();
@@ -1243,7 +1251,7 @@ pub struct CharacterContextSnapshot {
 fn validate_world_state_checkpoint(
     world_state: &serde_json::Value,
     checkpoint_chapter: i32,
-) -> Result<(), WorldSessionError> {
+) -> Result<&serde_json::Map<String, serde_json::Value>, WorldSessionError> {
     let root = world_state
         .as_object()
         .ok_or_else(|| WorldSessionError("world state must be an object".into()))?;
@@ -1276,7 +1284,7 @@ fn validate_world_state_checkpoint(
             }
         }
     }
-    Ok(())
+    Ok(root)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1397,7 +1405,13 @@ impl WorldSession {
         // The entry goal citation bound cannot exceed the unlocked chapter.
         if let Some(active) = &self.source_context {
             fn contains_all<T: PartialEq>(current: &[T], origin: &[T]) -> bool {
-                origin.iter().all(|item| current.contains(item))
+                let mut remaining = current.iter();
+                origin.iter().all(|item| {
+                    let earlier = current.len() - remaining.len();
+                    // A reordered origin item can still match in the visited prefix.
+                    remaining.any(|candidate| candidate == item)
+                        || current[..earlier].contains(item)
+                })
             }
 
             active.validate_source()?;
@@ -3186,6 +3200,8 @@ mod tests {
 
     #[test]
     fn world_turn_prompt_bounds_history_without_mutating_authoritative_state() {
+        use serde_json::{json, Value};
+
         let context = context(Uuid::new_v4());
         let state = state(&context);
         let player = state.player_entity().unwrap().unwrap();
@@ -3195,21 +3211,51 @@ mod tests {
             target_id: None,
             intent: "继续前进".into(),
         };
-        let mut world_state = state.state.clone();
-        world_state["world_events"] = serde_json::Value::Array(
-            (0..33)
-                .map(|index| serde_json::json!({ "summary": format!("event-{index}") }))
-                .collect(),
-        );
-
-        let prompt =
-            build_world_turn_prompt("测试小说", &player, &action, &session, &world_state, &[])
-                .unwrap();
-
-        assert!(!prompt.contains("event-24\""));
-        assert!(prompt.contains("event-25\""));
-        assert!(prompt.contains("event-32\""));
-        assert_eq!(world_state["world_events"].as_array().unwrap().len(), 33);
+        let build = |world_state: &Value| {
+            build_world_turn_prompt("测试小说", &player, &action, &session, world_state, &[])
+        };
+        let prompt_state = |prompt: &str| {
+            let (_, state) = prompt.split_once("\nWORLD_STATE: ").unwrap();
+            serde_json::from_str::<Value>(state.split_once("\nRECENT_TURNS: ").unwrap().0).unwrap()
+        };
+        for count in [0_usize, 7, 8, 9, 33] {
+            let choice = |index| json!({ "chapter": 1, "choice_index": index });
+            let event = |index| json!({ "summary": format!("事件-{index}") });
+            let mut world_state = json!({
+                "open_world": { "private": "session" },
+                "player_entity": { "private": "player" },
+                "choices": (0..count).map(choice).collect::<Vec<_>>(),
+                "world_events": (0..count).map(event).collect::<Vec<_>>(),
+                "other": { "chapter": 55 },
+            });
+            let original = world_state.clone();
+            let start = count - count.min(8);
+            assert_eq!(
+                prompt_state(&build(&world_state).unwrap()),
+                json!({
+                    "choices": (start..count).map(choice).collect::<Vec<_>>(),
+                    "world_events": (start..count).map(event).collect::<Vec<_>>(),
+                    "other": { "chapter": 55 },
+                }),
+                "history length {count}"
+            );
+            assert_eq!(world_state, original);
+            if count == 9 {
+                world_state["choices"][0]["chapter"] = json!("invalid");
+                world_state["world_events"][0]["chapter"] = json!(2);
+                assert_eq!(
+                    build(&world_state).unwrap_err().0,
+                    "world choice chapter is invalid"
+                );
+                world_state["choices"][0]["chapter"] = json!(1);
+                assert_eq!(
+                    build(&world_state).unwrap_err().0,
+                    "world state contains an event beyond the session checkpoint"
+                );
+            }
+        }
+        let nonarray = json!({ "choices": [], "world_events": { "chapter": 55 } });
+        assert_eq!(prompt_state(&build(&nonarray).unwrap()), nonarray);
     }
 
     #[test]
@@ -3974,5 +4020,70 @@ mod tests {
         sparse_session.turn_number = 2;
         sparse_session.world_time = 2;
         check(&sparse, &sparse_session, &pursue, &[target, a, next_goal]);
+    }
+
+    #[test]
+    fn sealed_origin_membership_matches_stock_for_tiny_rules() {
+        let mut lists = Vec::new();
+        for length in 0..=4 {
+            for mut word in 0..3_usize.pow(length) {
+                let mut occurrences = [0; 2];
+                let mut rules = Vec::new();
+                for _ in 0..length {
+                    let symbol = word % 3;
+                    word /= 3;
+                    // Symbols 0 and 1 share IDs but carry different descriptions.
+                    let family = usize::from(symbol == 2);
+                    rules.push(WorldRuleRef {
+                        id: format!("rule-{family}-{}", occurrences[family]),
+                        description: format!("Rule {symbol}"),
+                    });
+                    occurrences[family] += 1;
+                }
+                lists.push(rules);
+            }
+        }
+        assert_eq!(lists.len() * lists.len(), 14_641);
+        let context = context(Uuid::from_u128(1));
+        let mut session = WorldSession::from_context(&context).unwrap();
+        session.schema_version = 2;
+        session.source_context = Some(context);
+
+        let mut saw_reorder = false;
+        let mut saw_rewrite = false;
+        for origin in &lists {
+            session.entry_context.hard_rules.clone_from(origin);
+            for current in &lists {
+                session
+                    .source_context
+                    .as_mut()
+                    .unwrap()
+                    .hard_rules
+                    .clone_from(current);
+                let retained = origin.iter().all(|member| current.contains(member));
+                let expected = if retained {
+                    Ok(())
+                } else {
+                    Err("active source context rewrites its sealed origin")
+                };
+                let result = session.validate();
+                assert_eq!(
+                    result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|error| error.0.as_str()),
+                    expected,
+                    "active {current:?}, sealed {origin:?}"
+                );
+                if origin.len() == current.len() && origin != current {
+                    saw_reorder |= retained;
+                    saw_rewrite |= !retained
+                        && origin
+                            .iter()
+                            .all(|member| current.iter().any(|entry| entry.id == member.id));
+                }
+            }
+        }
+        assert!(saw_reorder && saw_rewrite);
     }
 }
