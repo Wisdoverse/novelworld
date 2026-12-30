@@ -73,6 +73,37 @@ including pages past the end. Dropping the final ID makes two distinct tied
 rows compare equal. Inserting a newer row between reads can repeat the first
 row on the second page even with the correct order.
 
+## Post-entry witnessed player events
+
+[WitnessOrder.lean](./WitnessOrder.lean) models the
+[stored-order projection](https://github.com/Wisdoverse/novelworld/blob/3eb396e2da4957dab12fcc2e9d30c92e15155f4d/services/narrative-service/src/domain/entities/narrative_node.rs#L783-L816).
+The filter identifies eligible rows. Reversing, taking four and reversing
+again selects their last four in stored order, with ties intact.
+[Context fitting](https://github.com/Wisdoverse/novelworld/blob/3eb396e2da4957dab12fcc2e9d30c92e15155f4d/services/narrative-service/src/domain/entities/narrative_node.rs#L1007-L1043)
+can then drop leading events. The proof takes eligibility and the number
+of fit removals as inputs. Nondecreasing turn numbers are preserved when
+the input has that order. The
+[turn writer](https://github.com/Wisdoverse/novelworld/blob/3eb396e2da4957dab12fcc2e9d30c92e15155f4d/services/narrative-service/src/domain/entities/narrative_node.rs#L695-L707)
+appends each turn's events. A synthetic input with turns `[11, 3, 7]`
+kept that order through the
+[Agent validator](https://github.com/Wisdoverse/novelworld/blob/3eb396e2da4957dab12fcc2e9d30c92e15155f4d/services/agent-service/src/infrastructure/http/narrative_client.rs#L263-L273)
+and the
+[prompt projection](https://github.com/Wisdoverse/novelworld/blob/3eb396e2da4957dab12fcc2e9d30c92e15155f4d/services/agent-service/src/application/handlers/mod.rs#L787-L797).
+
+The [#1169 study](https://github.com/Wisdoverse/novelworld/issues/1169)
+matched 27 paired Narrative outcomes and checked 20 Agent prompts from
+their shared output. The registered run rejected the optimization for two
+reasons. The driver passed process index 9 as the offset instead of reducing
+it modulo nine. The range check stopped the tenth timing process before
+sampling. The allocation no-increase rule also failed in all four replicates.
+Live bytes before drop rose from 787 to 1,123 for `single` and from 768 to
+1,152 for `late-witness-many-actors`. The existing implementation stays in
+place and the incomplete timings establish no performance result.
+
+```bash
+cargo test --locked -p narrative-service --lib domain::entities::world_session::tests::public_world_context_keeps_only_the_characters_latest_witnessed_events -- --exact
+```
+
 ## Visibility at each read
 
 [HistoryVisibility.lean](./HistoryVisibility.lean) models the chat repository's

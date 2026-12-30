@@ -88,4 +88,43 @@ theorem shared_retry_loses_first_book :
     ((events.foldl keyedRetry empty) 2).notices = [.accepted] ∧
     (events.foldl sharedRetry (none, [])).2 = [(2, .accepted)] := by decide
 
+structure ShelfRemoval where
+  mount : Nat
+  reader : Nat
+  book : Nat
+  activeMount : Option Nat
+  currentReader : Option Nat
+  outcome : RetryOutcome
+
+def ShelfRemoval.notice (settled : ShelfRemoval) : Option (Nat × RetryOutcome) :=
+  if settled.activeMount = some settled.mount ∧ settled.currentReader = some settled.reader then
+    some (settled.book, settled.outcome)
+  else none
+
+theorem shelf_removal_suppresses_stale (settled : ShelfRemoval)
+    (stale : settled.activeMount ≠ some settled.mount ∨ settled.currentReader ≠ some settled.reader) :
+    settled.notice = none := by
+  rcases stale with gone | switched
+  · simp [ShelfRemoval.notice, gone]
+  · simp [ShelfRemoval.notice, switched]
+
+theorem shelf_removals_notify_in_order (settled : List ShelfRemoval)
+    (current : ∀ item ∈ settled,
+      item.activeMount = some item.mount ∧ item.currentReader = some item.reader) :
+    settled.filterMap ShelfRemoval.notice = settled.map fun item => (item.book, item.outcome) := by
+  induction settled with
+  | nil => rfl
+  | cons item rest ih =>
+    have head := current item (by simp)
+    have tail := ih (fun other mem => current other (List.mem_cons_of_mem item mem))
+    rw [List.filterMap_cons, List.map_cons]
+    have notice : item.notice = some (item.book, item.outcome) := by simp [ShelfRemoval.notice, head]
+    simp [notice, tail]
+
+theorem shelf_removal_handoff_before_remount :
+    (⟨1, 1, 1, some 1, some 2, .accepted⟩ : ShelfRemoval).notice = none := by decide
+
+theorem shelf_removal_after_unmount :
+    (⟨1, 1, 2, none, some 1, .refused⟩ : ShelfRemoval).notice = none := by decide
+
 end ImportShelf

@@ -73,35 +73,37 @@ export function ReaderPage() {
   const navigate = useNavigate();
   const { key: locationKey, hash: locationHash } = useLocation();
   const authenticatedUserId = useAuthStore(state => state.user?.id);
-  // Resolve retained recovery before any endpoint that can initialize progress.
-  const savedProgressOnly = Boolean(novelId && readPendingWorldSource(authenticatedUserId, novelId));
-  const {
-    data: loadedProgress,
-    isLoading: isProgressLoading,
-    isFetching: isProgressFetching,
-    isError: isProgressError,
-    error: progressError,
-    refetch: refetchProgress,
-  } = useReadingProgress(novelId || '', savedProgressOnly);
-  const readingProgress = authenticatedUserId && (loadedProgress?.user_id !== authenticatedUserId
-    || loadedProgress.novel_id !== novelId) ? undefined : loadedProgress;
-  const {
-    mutate: updateCurrentChapter,
-    isPending: isProgressSaving,
-    isError: isProgressSaveError,
-    reset: resetProgressUpdate,
-  } = useUpdateReadingProgress(novelId || '');
-  const resetReaderIdentity = useResetReaderIdentity(novelId || '');
-  const readerIdentityUnavailable = getApiErrorCode(progressError)
-    === 'reader_identity_unavailable';
   const parsedChapter = chapterNum === undefined ? undefined : Number(chapterNum);
   const routeChapter = parsedChapter !== undefined
     && Number.isInteger(parsedChapter)
     && parsedChapter >= 1
     ? parsedChapter
     : undefined;
-  const currentChapter = routeChapter ?? readingProgress?.current_chapter ?? 0;
+  const resolvingChapter = routeChapter === undefined;
   const neutralEntry = chapterNum === undefined;
+  const {
+    mutate: updateCurrentChapter,
+    isPending: isProgressSaving,
+    isError: isProgressSaveError,
+    reset: resetProgressUpdate,
+  } = useUpdateReadingProgress(novelId || '');
+  // Resolve retained recovery before any endpoint that can initialize progress.
+  const savedProgressOnly = Boolean(novelId && readPendingWorldSource(authenticatedUserId, novelId));
+  const {
+    data: loadedProgress,
+    isLoading: isProgressLoading,
+    isFetching: isProgressFetching,
+    isPaused: isProgressPaused,
+    isError: isProgressError,
+    error: progressError,
+    refetch: refetchProgress,
+  } = useReadingProgress(novelId || '', savedProgressOnly, !resolvingChapter || !isProgressSaving);
+  const readingProgress = authenticatedUserId && (loadedProgress?.user_id !== authenticatedUserId
+    || loadedProgress.novel_id !== novelId) ? undefined : loadedProgress;
+  const resetReaderIdentity = useResetReaderIdentity(novelId || '');
+  const readerIdentityUnavailable = getApiErrorCode(progressError)
+    === 'reader_identity_unavailable';
+  const currentChapter = routeChapter ?? readingProgress?.current_chapter ?? 0;
   const sourceProgression = useWorldSourceProgression({
     novelId: novelId || '', userId: authenticatedUserId, progress: readingProgress, routeChapter, routeKey: locationKey,
     neutralEntry, navigate: path => navigate(path, { replace: neutralEntry }),
@@ -353,10 +355,12 @@ export function ReaderPage() {
   const submitChoice = useSubmitNarrativeChoice(novelId || '');
 
   useEffect(() => {
-    if (routeChapter === undefined && readingProgress && !sourceProgression.isConfirming) {
+    if (resolvingChapter && readingProgress && !sourceProgression.isConfirming
+      && !isProgressSaving && !isProgressFetching && !isProgressPaused && !isProgressError) {
       navigate(`/reader/${novelId}/${readingProgress.current_chapter}`, { replace: true });
     }
-  }, [navigate, novelId, readingProgress, routeChapter, sourceProgression.isConfirming]);
+  }, [navigate, novelId, readingProgress, resolvingChapter, sourceProgression.isConfirming,
+    isProgressSaving, isProgressFetching, isProgressPaused, isProgressError]);
 
   useLayoutEffect(() => {
     if (chatRecoveryLocation.current !== locationKey) chatRecoveryLocation.current = undefined;
@@ -574,7 +578,7 @@ export function ReaderPage() {
     goToChapter(currentChapter - 1);
   };
 
-  if (isProgressError && !readingProgress) {
+  if (isProgressError && (!readingProgress || (resolvingChapter && !isProgressSaving && !isProgressFetching))) {
     return (
       <main className="app-surface flex min-h-screen items-center justify-center px-4 py-10">
         <div className="surface-card w-full max-w-lg px-7 py-12 text-center sm:px-10">
@@ -603,7 +607,7 @@ export function ReaderPage() {
     );
   }
 
-  if (routeChapter === undefined || currentChapter < 1 || isProgressLoading || !readingProgress) {
+  if (resolvingChapter || currentChapter < 1 || isProgressLoading || !readingProgress) {
     return (
       <main className="app-surface relative flex min-h-screen items-center justify-center">
         <div className="absolute right-3 top-3">
