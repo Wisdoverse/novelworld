@@ -3498,6 +3498,62 @@ mod timeline_tests {
     }
 
     #[test]
+    fn branch_context_keeps_stable_cutoffs_for_guarded_ordering() {
+        use crate::domain::services::narrative_transition::TransitionEvent;
+
+        let [user, novel, viewer, other] = [1, 2, 3, 4].map(Uuid::from_u128);
+        let select = recent_character_branch_context;
+        let row = |chapter, id, label: i32, event_count: i32| {
+            let events = (0..event_count)
+                .map(|ordinal| TransitionEvent {
+                    summary: (10 * label + ordinal).to_string(),
+                    actor_character_ids: vec![if label == 0 { other } else { viewer }],
+                    location_id: None,
+                })
+                .collect();
+            let mut choice = branch_choice(user, novel, chapter, events);
+            choice.id = Uuid::from_u128(id);
+            choice
+        };
+        let check = |label: &str, choices: &[_], progress, high_water, expected: &[i32]| {
+            let context = select(choices, user, novel, viewer, progress).expect(label);
+            let summaries: Vec<_> = context
+                .events
+                .into_iter()
+                .map(|event| event.summary)
+                .collect();
+            let expected: Vec<_> = expected.iter().map(ToString::to_string).collect();
+            assert_eq!(summaries, expected, "{label}");
+            assert_eq!(context.source_chapter_high_water, high_water, "{label}");
+        };
+
+        let mut sparse = vec![row(1, 1, 1, 1), row(2, 2, 2, 1)];
+        sparse.extend((3..=10).map(|chapter| row(chapter, chapter as u128, 0, 1)));
+        check("ordered-sparse", &sparse, 10, 2, &[10, 20]);
+
+        let one_choice = [row(1, 10, 1, 1), row(2, 20, 2, 6), row(3, 30, 3, 1)];
+        check("same-choice", &one_choice, 2, 2, &[22, 23, 24, 25]);
+
+        let tied_chapter = [row(2, 30, 3, 2), row(2, 10, 1, 2), row(2, 20, 2, 2)];
+        check("descending-uuid", &tied_chapter, 2, 2, &[20, 21, 30, 31]);
+
+        let mut late = (1..=12)
+            .map(|chapter| row(chapter, chapter as u128, chapter, 1))
+            .collect::<Vec<_>>();
+        late.push(row(2, 70, 7, 1));
+        check("late-inversion", &late, 12, 12, &[90, 100, 110, 120]);
+
+        // The highest key appears 16 times. Its last four occurrences survive.
+        let mixed = (0..64)
+            .map(|label| {
+                let chapter = if label % 4 == 2 { 3 } else { 2 };
+                row(chapter, chapter as u128, label + 1, 1)
+            })
+            .collect::<Vec<_>>();
+        check("mixed-stable-ties", &mixed, 3, 3, &[510, 550, 590, 630]);
+    }
+
+    #[test]
     fn branch_context_matches_labeled_histories_across_scope_progress_and_ties() {
         use crate::domain::services::narrative_transition::TransitionEvent;
 
