@@ -834,6 +834,11 @@ paged history sequences against committed message pairs, including a rewind,
 reader identity, equal timestamps, and chapter-chat visibility for legacy
 and guarded clients. This verifies repository behavior.
 
+Run `cargo test --locked -p integration-tests --test repository_contracts
+narrative_node_first_writer_is_immutable_under_concurrent_and_repeated_save -- --exact`
+against freshly migrated PostgreSQL to check the single-choice node fixture.
+The same suite covers choice ordering, entry races, and the chat revision fence.
+
 The production-shaped development base uses PostgreSQL-backed cache mode and
 does not start Redis. To exercise the optional production Redis projection,
 set `CACHE_MODE=redis`, a strong URL-safe `REDIS_PASSWORD`, and the matching
