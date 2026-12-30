@@ -2661,10 +2661,10 @@ impl NovelCommandHandler {
                 .map(|(index, expected_boundaries)| {
                     let llm = self.llm.clone();
                     let llm_budget = llm_budget.clone();
-                    let chapter = chapters[index].clone();
+                    let chapter = &chapters[index];
                     async move {
                         let prompt =
-                            chapter_boundary_detector::build_prompt(&chapter, expected_boundaries)?;
+                            chapter_boundary_detector::build_prompt(chapter, expected_boundaries)?;
                         let detection: chapter_boundary_detector::ChapterBoundaryDetection =
                             validated_json(
                                 llm.as_ref(),
@@ -2684,7 +2684,7 @@ impl NovelCommandHandler {
                             )
                             .await?;
                         let parts = chapter_boundary_detector::split_chapter(
-                            &chapter,
+                            chapter,
                             &detection,
                             expected_boundaries,
                         )?;
@@ -2696,11 +2696,11 @@ impl NovelCommandHandler {
                 .await
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
-            let repairs = results.into_iter().collect::<HashMap<_, _>>();
+            let mut repairs = results.into_iter().collect::<HashMap<_, _>>();
             let mut repaired = Vec::new();
             for (index, chapter) in chapters.into_iter().enumerate() {
-                match repairs.get(&index) {
-                    Some(parts) => repaired.extend(parts.iter().cloned()),
+                match repairs.remove(&index) {
+                    Some(parts) => repaired.extend(parts),
                     None => repaired.push(chapter),
                 }
             }
