@@ -313,3 +313,36 @@ From `frontend`, run
 The held-response test varies source and text independently and verifies
 that an eligible response fills the field without creating or confirming
 a series. The model does not cover navigation, authentication, or storage.
+
+## World session validation transfers
+
+[SessionTransfers.lean](./SessionTransfers.lean) models the two validation
+changes in [#1141](https://github.com/Wisdoverse/novelworld/issues/1141)
+against `17913b14f75c299566fb1937eec120bcf3a1ec3a`. The selected context
+has already passed version-specific validation and any sealed origin checks.
+Equal event counts and ordered full event equality transfer unique IDs to
+the session. The session clock check still applies. A zipped comparison
+alone can accept a truncated event list.
+
+Equal death lists transfer uniqueness and unlocked-cast membership.
+Unequal lists follow the original check order. A reordered or extended
+list can pass. An empty session list fails when the context records
+deaths. Equal length alone cannot establish membership. The model
+preserves the first error at this cut and passes through the perception
+outcome. It assumes prior context validation and starts after origin
+selection.
+
+The Rust test checks v1 and v2 origins, source extension, and empty and
+full casts. It checks full validation results, first errors, and input
+preservation across event, timestamp, and death-list cases.
+
+The registered local comparison retained 384 CPU pairs and 128
+allocation records. No workload met the CPU veto. Allocation requests
+and requested bytes fell for singleton, legacy, typical, and 256-record
+sessions on both measured paths. No allocation counter increased.
+The study covers local validation and source high-water reading.
+
+```bash
+lean -j1 -DwarningAsError=true tools/lean/SessionTransfers.lean
+cargo test --locked -p narrative-service --lib transferred_session_checks_preserve_first_error_and_input
+```
