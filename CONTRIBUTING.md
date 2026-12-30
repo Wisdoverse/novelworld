@@ -502,6 +502,10 @@ The legacy chat drift cases keep damage SQL, expected error, and repair SQL
 together. Progress rollback compares both relations before and after the
 failed migration.
 
+The chat replay ranges assume append-only numbering in `ALL_MIGRATIONS`.
+Check both ordered sequences if the full list changes.
+[#1199](https://github.com/Wisdoverse/novelworld/issues/1199)
+
 Run `cargo test --locked -p novel-service --lib lore_search_keeps_the_first_32_distinct_candidates`
 to compare lore terms with the ordered candidate stream. The generated inputs
 include a 1,000-character query. The [lore term model](tools/lean/LoreWriter.md#query-term-limit)
