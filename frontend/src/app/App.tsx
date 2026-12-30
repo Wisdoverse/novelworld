@@ -175,7 +175,7 @@ function AppRouteContent() {
       <Route path="/" element={<HomePage />} />
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<LoginPage initialRegister />} />
-      <Route path="/shelf" element={user ? <ShelfPage /> : <Navigate to="/login" replace />} />
+      <Route path="/shelf" element={user ? <ShelfPage key={user.id} /> : <Navigate to="/login" replace />} />
       <Route path="/reader/:novelId/:chapterNum" element={user ? <AuthorizedReaderPage key={user.id} /> : <Navigate to="/login" replace />} />
       <Route path="/reader/:novelId" element={user ? <AuthorizedReaderPage key={user.id} /> : <Navigate to="/login" replace />} />
       <Route path="/characters/:novelId" element={user ? <CharactersPage /> : <Navigate to="/login" replace />} />
