@@ -89,6 +89,33 @@ cargo test --locked -p novel-service --lib merged_name_variants_resolve_to_one_c
 cargo test --locked -p novel-service --lib prompt_example_names_are_grounded_only_when_present_in_source
 ```
 
+[#1146](https://github.com/Wisdoverse/novelworld/issues/1146) shares the two-pass
+map builder between reference cleanup and assembly. In the
+[Canon extractor](../../services/novel-service/src/domain/services/canon_story_extractor.rs),
+`character_reference_resolver` compares exact raw names and `assemble_model`
+compares UUIDs. Distinct names with one UUID can conflict for cleanup and
+agree for assembly. `projected_lookup_agrees` models canonical precedence
+over any alias claims. `projected_alias_agreement` gives the condition for
+retaining an alias for either owner type.
+
+In [the import handler](../../services/novel-service/src/application/handlers/mod.rs),
+`complete_canon_async` creates a resolver for one attempt. A valid parsed
+checkpoint or reply forces the fixed cast's map. Later valid parses reuse
+the map or its first duplicate-name error. `cached_scan_exact` preserves
+the ordered result of each parse and cleanup, with one construction if any
+parse succeeds and zero otherwise. The proof assumes a fixed immutable
+cast, a deterministic build result and supplied parser outcomes. Its order
+is the order presented to the resolver. Rust's lazy primitive supplies
+thread-safe initialization. Parser internals, hash maps, allocation and
+future completion schedules are outside the model.
+
+```sh
+cargo test --locked -p novel-service --lib character_references_are_canonicalized_or_dropped
+cargo test --locked -p novel-service --lib duplicate_canonical_character_names_preserve_first_error_and_input
+cargo test --locked -p novel-service --lib canon_scan_restores_source_order_after_unordered_checkpoints
+cargo test --locked -p integration-tests --test repository_contracts canon_current_checkpoint_recovery_replaces_invalid_evidence_and_resumes -- --exact
+```
+
 ## Book clues
 
 [BookClues](https://github.com/Wisdoverse/novelworld/blob/87f923c632fc6edcf8d01f99ff52762e820b03cc/services/novel-service/src/domain/services/series_matching.rs#L9-L77)

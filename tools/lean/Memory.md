@@ -6,7 +6,7 @@ The original copied encoder for #999 is pinned at
 the current implementation. Run the following commands with Lean 4.37.1.
 
 ```bash
-for proof in MemoryBudget MemorySummary MemoryProvenance; do
+for proof in MemoryBudget MemorySummary MemoryProvenance VectorLiteral; do
   lean -j1 -DwarningAsError=true "tools/lean/$proof.lean" || exit
 done
 ```
@@ -41,7 +41,7 @@ item when the first consumes the entire JSON budget. Counting the input
 would yield two. Semantic deduplication still uses the original Mid contents.
 The Lean model does not cover string equality or byte slicing.
 [Mid count and deduplication](../../services/agent-service/src/domain/services/memory_manager.rs#L488).
-[Byte, count, and deduplication checks](../../services/agent-service/src/domain/services/memory_manager.rs#L1416).
+[Byte, count, and deduplication checks](../../services/agent-service/src/domain/services/memory_manager.rs#L1421).
 
 The retained origin layers form a prefix of the ordered, already filtered
 candidate layers. Halving changes the content length and preserves its origin
@@ -50,8 +50,34 @@ An unescaped 3,996-scalar Permanent value encodes to 4,000 scalars. Adding one
 Long value with one scalar would cost 4,004, so the final Long count is zero.
 An additional witness checks escaped quote, backslash, and newline costs.
 [Semantic count and output](../../services/agent-service/src/domain/services/memory_manager.rs#L560).
-[JSON bound](../../services/agent-service/src/domain/services/memory_manager.rs#L1494).
-[Retained Long count and the 4,000 and 4,004 witnesses](../../services/agent-service/src/domain/services/memory_manager.rs#L1924).
+[JSON bound](../../services/agent-service/src/domain/services/memory_manager.rs#L1499).
+[Retained Long count and the 4,000 and 4,004 witnesses](../../services/agent-service/src/domain/services/memory_manager.rs#L1929).
+
+### Semantic first occurrences
+
+For #1113, `scan_projected_eq_take_distinct` proves that stopping after any
+number of distinct projected contents returns the same ordered entries as
+scanning the full list and taking that prefix. An earlier entry keeps its
+layer even when a later match comes from another layer. The five-entry
+selection uses the originally retrieved raw direct contents as exclusions,
+including values dropped from either direct JSON block. Distinct direct
+Permanent IDs set the Permanent overfetch allowance and exclude matching
+semantic IDs before projection.
+
+The model takes the repository order and projected values as input. The
+caller handles provenance, reader identity, ID exclusion, and fact
+authentication before the comparable content key reaches the scan. The
+witnesses show how raw keys can leave a canonical duplicate and how taking
+the prefix before exclusions can lose an eligible entry.
+`selected_projected_long_exact` connects the scan to `selected_long_exact`
+for the separate JSON scalar budget. Allocation movement is checked in Rust.
+[Original projection and selection](https://github.com/Wisdoverse/novelworld/blob/81adc919b871369827f93ac7c2dd5c8f4b43887b/services/agent-service/src/domain/services/memory_manager.rs#L511-L569).
+[Current `semantic_memory_content`, `build_context_with_semantic`, and tests](../../services/agent-service/src/domain/services/memory_manager.rs).
+
+```bash
+cargo test --locked -p agent-service --lib semantic_prompt_keeps_first_eligible_projected_content_across_layers
+cargo test --locked -p agent-service --lib semantic_projection_moves_ordinary_content
+```
 
 ## Summary window input
 
@@ -70,7 +96,7 @@ scalars fit the budget and count each inserted separator once. The proof assumes
 decoding, Rust's iterator implementation, and source-window validity to the
 production code.
 [Borrowed input and source validation](../../services/agent-service/src/domain/services/memory_manager.rs#L398).
-[Unicode and boundary oracle](../../services/agent-service/src/domain/services/memory_manager.rs#L1293).
+[Unicode and boundary oracle](../../services/agent-service/src/domain/services/memory_manager.rs#L1298).
 
 The positive cases include a four-byte scalar with quota one and an empty
 retained line. Counting consumed scalars as bytes cuts the wrong endpoint.
@@ -95,7 +121,7 @@ cache, or authorization path supplies correct data.
 [Shared conditions](../../services/agent-service/src/domain/services/memory_manager.rs#L32).
 [Mid and semantic callers](../../services/agent-service/src/domain/services/memory_manager.rs#L488).
 [Recent chat caller](../../services/agent-service/src/domain/services/memory_manager.rs#L603).
-[Unmarked and out-of-scope regression](../../services/agent-service/src/domain/services/memory_manager.rs#L2363).
+[Unmarked and out-of-scope regression](../../services/agent-service/src/domain/services/memory_manager.rs#L2372).
 
 ## Semantic retrieval limit
 
@@ -111,12 +137,25 @@ prefix first. The model assumes the input order and supplied eligibility.
 It does not prove SQL execution, vector distances, or the other visibility
 clauses.
 
-The [repository query](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs#L285)
+The [repository query](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs#L291)
 ranks only eligible Long and Permanent rows. The PostgreSQL selector
 uses distinct distances and verifies exact typed results from limit zero
 through the full eligible set. A source-backed Mid row remains available
 through its direct layer read. The Permanent row is separate from the
 legacy quarantine case.
+
+## PostgreSQL vector literal
+
+[VectorLiteral.lean](VectorLiteral.lean) checks that the
+[direct writer](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs#L11)
+preserves brackets, commas, and the coordinate order of the joined form.
+For nonempty Display text per coordinate, the UTF-8 output takes at least
+`max(2, 2n + 1)` bytes for `n` coordinates. The model assumes one byte per
+ASCII punctuation mark and identical Display text in both forms. The
+[Rust oracle](../../services/agent-service/src/infrastructure/persistence/pg_memory_repo.rs#L346)
+checks actual Display bytes for both signs and all exponents. The
+[local measurement #1120](https://github.com/Wisdoverse/novelworld/issues/1120)
+records allocation and CPU observations for conversion alone.
 
 ## Existing executable checks
 

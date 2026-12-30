@@ -117,13 +117,14 @@ Add one concise immutable comment for that event or decision.
 Before deleting an obsolete comment, preserve unique audit and no-rerun evidence.
 Before deletion, migrate inbound links.
 
-Start with the [historical repair index](https://github.com/Wisdoverse/novelworld/issues/847).
-[#992](https://github.com/Wisdoverse/novelworld/issues/992) checks the 100 questions in #762.
-[#1000](https://github.com/Wisdoverse/novelworld/issues/1000) covers 50 more records from #767.
-[#1010](https://github.com/Wisdoverse/novelworld/issues/1010) reconstructs the 184 lowercase
-fix subjects at the #847 cutoff. [#1018](https://github.com/Wisdoverse/novelworld/issues/1018)
-checks the 29 records labeled corrective in #803. The #1010 list overlaps
-#992 and #1000. The #1018 pairs fall outside all three lists.
+The [historical repair index](https://github.com/Wisdoverse/novelworld/issues/847)
+pins 605 non-merge commits. [#1022](https://github.com/Wisdoverse/novelworld/issues/1022)
+rebuilds that inventory and reviews the 379 records outside the earlier lists.
+[#992](https://github.com/Wisdoverse/novelworld/issues/992) and
+[#1000](https://github.com/Wisdoverse/novelworld/issues/1000) cover 150 questions.
+Of the 184 lowercase fix subjects in [#1010](https://github.com/Wisdoverse/novelworld/issues/1010),
+137 overlap those questions. [#1018](https://github.com/Wisdoverse/novelworld/issues/1018)
+adds 29 distinct corrective records. Counts refer to revisions.
 
 Record new evidence in the owning issue. Preserve the original commit and its
 parent. Name the predicate and its witness. Record the evidence class, bounds,
@@ -265,6 +266,8 @@ cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -
 The architecture self-test checks SQL from both branches of a conditional,
 SQL inside a macro, and an environment key inside `format!`. The configuration
 fixture expects `LAYER008` for a standalone function in `main.rs`.
+Rust snippet fixtures enable fact collection and state expected diagnostic
+counts at their assertions.
 
 Run `cargo test --locked -p novel-service --lib infrastructure::document::tests`
 after changing EPUB extraction or its renderer. The document tests cover
@@ -318,8 +321,9 @@ The `repository_contracts` suite uses PostgreSQL and a scripted model to check
 Canon checkpoint recovery through the import retry handler. It checks which
 requests are sent for valid and invalid current chunk and event grouping
 checkpoints. A repaired chunk survives a grouping failure and is reused on
-retry. Successful completion persists source evidence and removes the
-checkpoints. These finite histories use synthetic source and model responses.
+retry. The fixture waits for admission release before retrying. Successful
+completion persists source evidence and removes the checkpoints. These finite
+histories use synthetic source and model responses.
 
 Keep chapter, events, choice text, IDs, and timestamps explicit when seeding
 Narrative choice records for these tests.
@@ -494,6 +498,10 @@ string, array, object).
 SQL NULL and absent choice keys are separate cases from JSON null. This finite
 domain establishes the tested stored shapes. Arbitrary JSON semantics and
 concurrent migration safety need separate evidence.
+
+The legacy chat drift cases keep damage SQL, expected error, and repair SQL
+together. Progress rollback compares both relations before and after the
+failed migration.
 
 Run `cargo test --locked -p novel-service --lib lore_search_keeps_the_first_32_distinct_candidates`
 to compare lore terms with the ordered candidate stream. The generated inputs
@@ -780,7 +788,10 @@ selection and initial mode in jsdom.
 
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
 changes. Wait for mounted toast and chat entry states before accessibility or
-geometry checks. Check transient notices through scan completion.
+geometry checks. In one chat poll sample, require CSS visibility, positive
+width and height, opacity one, and an absent or identity transform. The poll
+establishes readiness only at the accepted observation. Check transient notices
+through scan completion.
 
 Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:

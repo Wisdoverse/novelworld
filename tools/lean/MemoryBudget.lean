@@ -127,6 +127,39 @@ theorem selected_long_exact (budget itemLimit : Nat) (candidates : List Value) :
   rw [List.map_take, ← layerPrefix]
   simp
 
+-- Keys are the contents after projection. Values carry the origin layer and encoder costs.
+def distinctProjected [DecidableEq Key] : List Key → List (Key × Value) → List (Key × Value)
+  | _, [] => []
+  | excluded, row :: rest =>
+    if row.1 ∈ excluded then distinctProjected excluded rest
+    else row :: distinctProjected (row.1 :: excluded) rest
+
+def scanProjected [DecidableEq Key] : List Key → Nat → List (Key × Value) → List (Key × Value)
+  | _, 0, _ | _, _, [] => []
+  | excluded, n + 1, row :: rest =>
+    if row.1 ∈ excluded then scanProjected excluded (n + 1) rest
+    else row :: scanProjected (row.1 :: excluded) n rest
+
+theorem scan_projected_eq_take_distinct [DecidableEq Key]
+    (excluded : List Key) (n : Nat) (rows : List (Key × Value)) :
+    scanProjected excluded n rows = (distinctProjected excluded rows).take n := by
+  induction rows generalizing n excluded with
+  | nil => cases n <;> rfl
+  | cons row rest ih =>
+    cases n with
+    | zero => rfl
+    | succ n =>
+      by_cases h : row.1 ∈ excluded <;> simp [scanProjected, distinctProjected, h, ih]
+
+theorem selected_projected_long_exact [DecidableEq Key]
+    (excluded : List Key) (budget itemLimit : Nat) (rows : List (Key × Value)) :
+    selectedLong ((scanProjected excluded itemLimit rows).map Prod.snd)
+      (retain budget itemLimit ((scanProjected excluded itemLimit rows).map Prod.snd)) =
+      longCount ((retain budget itemLimit
+        (((distinctProjected excluded rows).take itemLimit).map Prod.snd)).map Value.layer) := by
+  rw [scan_projected_eq_take_distinct]
+  exact selected_long_exact _ _ _
+
 def fullPermanent : Value := ⟨.permanent, 3996, id⟩
 def smallLong : Value := ⟨.long, 1, id⟩
 def escaped : Value := ⟨.permanent, 3, fun chars => 2 * chars⟩
@@ -156,5 +189,18 @@ def smallMid : Value := { smallLong with layer := .mid }
 
 theorem mid_drops_tail_before_counting : (retain 4000 5 [fullMid, smallMid]).length = 1 := by
   simp [retain, fitReversed, encodedChars, fullMid, smallMid, fullPermanent, smallLong]
+
+theorem early_limit_can_lose_first_eligible :
+    let rows : List (Nat × Value) := [(0, smallLong), (1, fullPermanent), (2, smallLong)]
+    (scanProjected [0] 2 rows).map (fun row => (row.1, row.2.layer)) = [(1, .permanent), (2, .long)] ∧
+    (scanProjected [0] 2 (rows.take 2)).map (fun row => (row.1, row.2.layer)) = [(1, .permanent)] := by
+  decide
+
+theorem raw_keys_can_preserve_a_projected_duplicate :
+    let projected : List (Nat × Value) := [(1, fullPermanent), (1, smallLong)]
+    let raw : List (Nat × Value) := [(0, fullPermanent), (1, smallLong)]
+    ((scanProjected [] 2 projected).map fun row => row.2.layer) = [.permanent] ∧
+    ((scanProjected [] 2 raw).map fun row => row.2.layer) = [.permanent, .long] := by
+  decide
 
 end NovelWorld.MemoryBudget
