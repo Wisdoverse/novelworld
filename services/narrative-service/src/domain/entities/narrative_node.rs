@@ -127,40 +127,29 @@ impl WorldState {
             .get("choices")
             .and_then(serde_json::Value::as_array)
             .ok_or(WorldStateError::InvalidChoices)?;
-        choices
-            .iter()
-            .map(|choice| {
-                choice
-                    .get("chapter")
-                    .and_then(serde_json::Value::as_i64)
-                    .and_then(|chapter| i32::try_from(chapter).ok())
-                    .filter(|chapter| *chapter >= 1)
-                    .ok_or(WorldStateError::InvalidChoices)
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(|chapters| chapters.into_iter().max())
+        choices.iter().try_fold(None, |latest, choice| {
+            let chapter = choice
+                .get("chapter")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|chapter| i32::try_from(chapter).ok())
+                .filter(|chapter| *chapter >= 1)
+                .ok_or(WorldStateError::InvalidChoices)?;
+            Ok(latest.max(Some(chapter)))
+        })
     }
 
     /// Highest source chapter represented anywhere in the user-visible world
     /// state. Consumers compare this with current reading progress and omit the
     /// whole derived state after a rewind rather than partially leaking it.
     pub fn source_chapter_high_water(&self) -> Result<Option<i32>, WorldStateError> {
-        let mut high_water = self.latest_choice_chapter()?;
-        if let Some(player) = self.player_entity()? {
-            high_water = Some(
-                high_water.map_or(player.canonical_checkpoint_chapter, |chapter| {
-                    chapter.max(player.canonical_checkpoint_chapter)
-                }),
-            );
-        }
-        if let Some(session) = self.open_world()? {
-            high_water = Some(
-                high_water.map_or(session.context().unlocked_through_chapter, |chapter| {
-                    chapter.max(session.context().unlocked_through_chapter)
-                }),
-            );
-        }
-        Ok(high_water)
+        let choice = self.latest_choice_chapter()?;
+        let player = self
+            .player_entity()?
+            .map(|player| player.canonical_checkpoint_chapter);
+        let source = self
+            .open_world()?
+            .map(|session| session.context().unlocked_through_chapter);
+        Ok(choice.max(player).max(source))
     }
 
     /// 记录读者的选择
@@ -1238,6 +1227,8 @@ mod causality_tests {
 
     #[test]
     fn source_high_water_tracks_the_latest_committed_choice() {
+        use serde_json::json;
+
         let mut state = WorldState::new(Uuid::new_v4(), Uuid::new_v4());
         state.state["choices"] = serde_json::json!([
             {"chapter": 1},
@@ -1246,6 +1237,55 @@ mod causality_tests {
 
         assert_eq!(state.latest_choice_chapter().unwrap(), Some(4));
         assert_eq!(state.source_chapter_high_water().unwrap(), Some(4));
+
+        state.state["choices"] = json!([]);
+        assert_eq!(state.latest_choice_chapter().unwrap(), None);
+        assert_eq!(state.source_chapter_high_water().unwrap(), None);
+        for first in [1, 4, i32::MAX] {
+            for next in [1, 4, i32::MAX] {
+                state.state["choices"] =
+                    json!([{"chapter": first}, {"chapter": next}, {"chapter": first}]);
+                let maximum = Some(first.max(next));
+                assert_eq!(state.latest_choice_chapter().unwrap(), maximum);
+                assert_eq!(state.source_chapter_high_water().unwrap(), maximum);
+            }
+        }
+
+        state.state["player_entity"] = json!(null);
+        state.state["open_world"] = json!(false);
+        let overflow = i64::from(i32::MAX) + 1;
+        for bad in [None, Some(-1), Some(0), Some(overflow)] {
+            state.state["choices"] = json!([{"chapter": i32::MAX}, {"chapter": bad}]);
+            assert!(matches!(
+                state.latest_choice_chapter(),
+                Err(WorldStateError::InvalidChoices)
+            ));
+            let high_water = state.source_chapter_high_water();
+            assert!(matches!(high_water, Err(WorldStateError::InvalidChoices)));
+        }
+        state.state["choices"] = json!([{"chapter": i32::MAX}]);
+        let high_water = state.source_chapter_high_water();
+        assert!(matches!(
+            high_water,
+            Err(WorldStateError::InvalidPlayerEntity(_))
+        ));
+        state.state.as_object_mut().unwrap().remove("player_entity");
+        let high_water = state.source_chapter_high_water();
+        assert!(matches!(
+            high_water,
+            Err(WorldStateError::InvalidWorldSession(_))
+        ));
+
+        state.state["choices"] = json!([{"chapter": 0}, {}]);
+        let entry = state.validate_world_entry_checkpoint(4);
+        assert!(matches!(entry, Err(WorldStateError::TimelineConflict(_))));
+        assert!(matches!(
+            state.latest_choice_chapter(),
+            Err(WorldStateError::InvalidChoices)
+        ));
+        state.state["choices"].as_array_mut().unwrap().reverse();
+        let entry = state.validate_world_entry_checkpoint(4);
+        assert!(matches!(entry, Err(WorldStateError::InvalidChoices)));
     }
 
     fn check_choice_thread_history(legacy: bool) {

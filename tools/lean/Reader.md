@@ -208,6 +208,19 @@ bytes at return in both arms. The result supports this local decoder change.
 It does not measure storage, network, provider, or whole-turn performance.
 Use #1118 for the frozen inputs, measurements, and concrete equivalence checks.
 
+[ChoiceMaximum.lean](./ChoiceMaximum.lean) starts with each row's decoded
+chapter or exact error. The stock reference
+`17913b14f75c299566fb1937eec120bcf3a1ec3a` collects chapters before
+taking their maximum. The fold in `latest_choice_chapter` preserves the
+empty result, maximum, and first error, including after `i32::MAX`.
+Every position has a witness where skipping that row hides an error.
+The model preserves the choice, player, and session error order in
+`source_chapter_high_water` and visibility at every supplied saved chapter.
+JSON decoding, entry admission, and authority reads remain implementation
+checks.
+[World state methods](../../services/narrative-service/src/domain/entities/narrative_node.rs)
+and [#1122](https://github.com/Wisdoverse/novelworld/issues/1122).
+
 ## Player entry
 
 [ReaderEntry.lean](./ReaderEntry.lean) models the button and submit handler
