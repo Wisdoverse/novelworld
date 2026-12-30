@@ -1066,6 +1066,31 @@ struct ToctouFixture {
     agent_memory_release: Notify,
 }
 
+fn fixture_world_transition(
+    canonical_checkpoint_chapter: i32,
+    rendered_narrative: String,
+    events: Vec<TransitionEvent>,
+) -> WorldTurnTransition {
+    WorldTurnTransition {
+        schema_version: 1,
+        prompt_version: "world-turn-v2".into(),
+        canon_model_version: 1,
+        canonical_checkpoint_chapter,
+        rendered_narrative,
+        events,
+        relationship_changes: vec![],
+        location_changes: vec![],
+        thread_changes: vec![],
+        player_location_id: None,
+        inventory_additions: vec![],
+        inventory_removals: vec![],
+        knowledge_discoveries: vec![],
+        faction_changes: vec![],
+        attribute_changes: vec![],
+        canonical_event_change: None,
+    }
+}
+
 impl ToctouFixture {
     fn new(with_node: bool) -> Self {
         Self::at_chapter(with_node, 2)
@@ -1373,28 +1398,15 @@ impl ToctouFixture {
             target_id: Some(character_id.to_string()),
             intent: "向守门人确认城门发生了什么".into(),
         };
-        let transition = WorldTurnTransition {
-            schema_version: 1,
-            prompt_version: "world-turn-v2".into(),
-            canon_model_version: 1,
-            canonical_checkpoint_chapter: self.source_chapter,
-            rendered_narrative: "守门人确认城门已经关闭。".into(),
-            events: vec![TransitionEvent {
+        let transition = fixture_world_transition(
+            self.source_chapter,
+            "守门人确认城门已经关闭。".into(),
+            vec![TransitionEvent {
                 summary: "守门人确认城门已经关闭".into(),
                 actor_character_ids: vec![character_id],
                 location_id: None,
             }],
-            relationship_changes: vec![],
-            location_changes: vec![],
-            thread_changes: vec![],
-            player_location_id: None,
-            inventory_additions: vec![],
-            inventory_removals: vec![],
-            knowledge_discoveries: vec![],
-            faction_changes: vec![],
-            attribute_changes: vec![],
-            canonical_event_change: None,
-        };
+        );
         let mut committed_state = self.world_state.lock().unwrap().clone();
         committed_state.start_open_world(&entry_context).unwrap();
         committed_state
@@ -1424,24 +1436,11 @@ impl ToctouFixture {
                 intent: format!("执行第 {turn_number} 回合"),
             },
             resolution: None,
-            transition: WorldTurnTransition {
-                schema_version: 1,
-                prompt_version: "world-turn-v2".into(),
-                canon_model_version: 1,
-                canonical_checkpoint_chapter: 2,
-                rendered_narrative: format!("第 {turn_number} 回合已经提交。"),
-                events: vec![],
-                relationship_changes: vec![],
-                location_changes: vec![],
-                thread_changes: vec![],
-                player_location_id: None,
-                inventory_additions: vec![],
-                inventory_removals: vec![],
-                knowledge_discoveries: vec![],
-                faction_changes: vec![],
-                attribute_changes: vec![],
-                canonical_event_change: None,
-            },
+            transition: fixture_world_transition(
+                2,
+                format!("第 {turn_number} 回合已经提交。"),
+                vec![],
+            ),
             created_at: now,
             completed_at: now,
         }
@@ -3594,20 +3593,7 @@ async fn cached_branch_node_is_hidden_when_open_world_starts_during_the_read() {
     });
 
     fixture.wait_for_node_read().await;
-    let context = WorldEntryContext {
-        series_setting: None,
-        model_version: 1,
-        checkpoint_chapter: source_chapter,
-        unlocked_through_chapter: source_chapter,
-        characters: vec![],
-        locations: vec![],
-        factions: vec![],
-        hard_rules: vec![],
-        dead_character_ids: vec![],
-        threads: vec![],
-        scheduled_events: vec![],
-        character_goals: vec![],
-    };
+    let context = fixture.entry_context(source_chapter, None);
     fixture
         .world_state
         .lock()
@@ -4074,20 +4060,7 @@ async fn open_world_view_returns_not_found_when_the_world_is_missing_or_erased()
 #[tokio::test]
 async fn open_world_view_rechecks_progress_after_loading_the_journal() {
     let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = WorldEntryContext {
-        series_setting: None,
-        model_version: 1,
-        checkpoint_chapter: 2,
-        unlocked_through_chapter: 2,
-        characters: vec![],
-        locations: vec![],
-        factions: vec![],
-        hard_rules: vec![],
-        dead_character_ids: vec![],
-        threads: vec![],
-        scheduled_events: vec![],
-        character_goals: vec![],
-    };
+    let entry_context = fixture.entry_context(2, None);
     fixture
         .world_state
         .lock()
@@ -4122,20 +4095,7 @@ async fn open_world_view_rechecks_progress_after_loading_the_journal() {
 #[tokio::test]
 async fn open_world_view_does_not_mix_a_future_journal_with_an_older_state_snapshot() {
     let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = WorldEntryContext {
-        series_setting: None,
-        model_version: 1,
-        checkpoint_chapter: 2,
-        unlocked_through_chapter: 2,
-        characters: vec![],
-        locations: vec![],
-        factions: vec![],
-        hard_rules: vec![],
-        dead_character_ids: vec![],
-        threads: vec![],
-        scheduled_events: vec![],
-        character_goals: vec![],
-    };
+    let entry_context = fixture.entry_context(2, None);
     {
         let mut state = fixture.world_state.lock().unwrap();
         state.start_open_world(&entry_context).unwrap();
@@ -4556,28 +4516,15 @@ async fn post_commit_identity_flip_is_outcome_unknown_and_same_key_replays() {
         target_id: None,
         intent: "寻找失踪的信使".into(),
     };
-    let transition = WorldTurnTransition {
-        schema_version: 1,
-        prompt_version: "world-turn-v2".into(),
-        canon_model_version: 1,
-        canonical_checkpoint_chapter: fixture.source_chapter,
-        rendered_narrative: "你留在城内追查线索，守卫的脚步声逐渐逼近。".into(),
-        events: vec![TransitionEvent {
+    let transition = fixture_world_transition(
+        fixture.source_chapter,
+        "你留在城内追查线索，守卫的脚步声逐渐逼近。".into(),
+        vec![TransitionEvent {
             summary: "玩家继续追查失踪的信使".into(),
             actor_character_ids: vec![],
             location_id: None,
         }],
-        relationship_changes: vec![],
-        location_changes: vec![],
-        thread_changes: vec![],
-        player_location_id: None,
-        inventory_additions: vec![],
-        inventory_removals: vec![],
-        knowledge_discoveries: vec![],
-        faction_changes: vec![],
-        attribute_changes: vec![],
-        canonical_event_change: None,
-    };
+    );
     let entry_context = fixture.entry_context(fixture.source_chapter, None);
     let mut committed_state = fixture.world_state.lock().unwrap().clone();
     committed_state
@@ -4650,20 +4597,7 @@ async fn post_commit_identity_flip_is_outcome_unknown_and_same_key_replays() {
 #[tokio::test]
 async fn pending_projection_stays_pending_if_progress_rewinds_before_acknowledgement() {
     let fixture = Arc::new(ToctouFixture::new(false));
-    let entry_context = WorldEntryContext {
-        series_setting: None,
-        model_version: 1,
-        checkpoint_chapter: 2,
-        unlocked_through_chapter: 2,
-        characters: vec![],
-        locations: vec![],
-        factions: vec![],
-        hard_rules: vec![],
-        dead_character_ids: vec![],
-        threads: vec![],
-        scheduled_events: vec![],
-        character_goals: vec![],
-    };
+    let entry_context = fixture.entry_context(2, None);
     fixture
         .world_state
         .lock()
@@ -4680,24 +4614,7 @@ async fn pending_projection_stays_pending_if_progress_rewinds_before_acknowledge
         turn_id,
         action: action.clone(),
         resolution: None,
-        transition: WorldTurnTransition {
-            schema_version: 1,
-            prompt_version: "world-turn-v2".into(),
-            canon_model_version: 1,
-            canonical_checkpoint_chapter: 2,
-            rendered_narrative: "已提交但尚未确认记忆投影。".into(),
-            events: vec![],
-            relationship_changes: vec![],
-            location_changes: vec![],
-            thread_changes: vec![],
-            player_location_id: None,
-            inventory_additions: vec![],
-            inventory_removals: vec![],
-            knowledge_discoveries: vec![],
-            faction_changes: vec![],
-            attribute_changes: vec![],
-            canonical_event_change: None,
-        },
+        transition: fixture_world_transition(2, "已提交但尚未确认记忆投影。".into(), vec![]),
         world_state: fixture.world_state.lock().unwrap().clone(),
     });
     fixture

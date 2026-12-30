@@ -131,6 +131,39 @@ theorem partial_view_needs_canonical_evidence (valid ready summary canonicalEvid
   simp [readerNameVisible, different] at visible
   exact visible.2
 
+-- The selected source is absent when the shared map is empty.
+def chapterSourceMatch (source : Option (List Char)) (name : List Char)
+    (known : List (List Char)) : Option Nat :=
+  source.bind fun text => sourceNameOffset text name known
+
+def namesForChapters (mapEmpty : Bool) (known : List (List Char)) : List (List Char) :=
+  if mapEmpty then [] else known
+
+theorem shared_chapter_map_preserves_match (source : Option (List Char)) (name : List Char)
+    (known : List (List Char)) (mapEmpty : Bool) (shared : mapEmpty = true → source = none) :
+    chapterSourceMatch source name (namesForChapters mapEmpty known) =
+      chapterSourceMatch source name known := by
+  by_cases h : mapEmpty = true
+  · simp [namesForChapters, chapterSourceMatch, shared h]
+  · have nonempty : mapEmpty = false := by cases mapEmpty <;> simp_all
+    simp [namesForChapters, nonempty]
+
+theorem shared_chapter_map_preserves_visibility (source : Option (List Char))
+    (name : List Char) (known : List (List Char)) (mapEmpty : Bool)
+    (shared : mapEmpty = true → source = none) (valid ready summary : Bool)
+    (current total : Nat) (first : Option Nat) :
+    readerNameVisible valid ready summary
+        (chapterSourceMatch source name (namesForChapters mapEmpty known)).isSome
+        current total first =
+      readerNameVisible valid ready summary (chapterSourceMatch source name known).isSome
+        current total first := by
+  rw [shared_chapter_map_preserves_match source name known mapEmpty shared]
+
+example : sourceNameOffset "Lady Alice. Alice arrived.".toList "Alice".toList
+    ["Lady Alice".toList] = some 12 := by decide
+example : sourceNameOffset "Lady Alice. Alice arrived.".toList "Alice".toList [] =
+    some 5 := by decide
+
 -- The first 张张 is inside 甲张张. Its overlap at the second 张 is independent.
 theorem repeated_scalar_overlap_is_visible : sourceNameOffset "甲张张张。张张".toList "张张".toList ["甲张张".toList] =
     some 6 := by decide
