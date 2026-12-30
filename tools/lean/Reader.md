@@ -173,6 +173,41 @@ revision, its cases are in `changed_branch_revision_after_provider_commits_no_me
 `equivalent_visible_context_with_new_revision_streams_no_done_or_commit`, and
 `unavailable_final_revision_commits_no_messages`.
 
+## Stored world decoding
+
+[WorldDecode.lean](./WorldDecode.lean) checks the source chapter high-water
+and visibility decision after decoding. The model takes the choice maximum
+and the exact validated player and session results, including errors, as
+inputs. If the owned and borrowed decoders agree, the maximum and the
+visibility result agree for every saved chapter. The player error has
+precedence over the session error. The model does not establish Serde
+agreement, validator behavior, or any authority read.
+[High-water calculation at 7f4278c8](https://github.com/Wisdoverse/novelworld/blob/7f4278c8d6e1665ee609a2df3c9daa006baac637/services/narrative-service/src/domain/entities/narrative_node.rs#L144-L164)
+and [visibility check](https://github.com/Wisdoverse/novelworld/blob/7f4278c8d6e1665ee609a2df3c9daa006baac637/services/narrative-service/src/application/handlers/mod.rs#L783-L839).
+
+The #1118 equivalence replay checks 33 fixed cases and 34,992 single-leaf
+replacements across two synthetic states. It compares exact typed results
+or errors and verifies that decoding leaves the inputs intact.
+
+The allocation laws separate common work and owned output from transient
+work in each decoder. In the accepted [#1118](https://github.com/Wisdoverse/novelworld/issues/1118)
+offline run, borrowing preserved both owned outputs and reduced allocation
+requests and requested bytes in the complete high-water call. The table
+reports original → borrowed. CPU and wall columns are medians of paired
+borrowed-to-original ratios over 24 scored pairs per input.
+
+| State | Input bytes | Requests | Requested bytes | Thread CPU ratio | Wall ratio | Faster CPU pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Absent | 177 | 0 → 0 | 0 → 0 | 0.987527 | 0.990378 | 17/24 |
+| Small | 2,211 | 210 → 89 | 18,334 → 5,702 | 0.592803 | 0.592990 | 24/24 |
+| Typical | 22,831 | 2,278 → 950 | 214,586 → 60,363 | 0.576389 | 0.457772 | 24/24 |
+| Populated | 177,934 | 16,934 → 6,718 | 1,656,958 → 461,928 | 0.559581 | 0.492282 | 24/24 |
+
+In the populated case the player and session retained 28,084 and 197,950
+bytes at return in both arms. The result supports this local decoder change.
+It does not measure storage, network, provider, or whole-turn performance.
+Use #1118 for the frozen inputs, measurements, and concrete equivalence checks.
+
 ## Player entry
 
 [ReaderEntry.lean](./ReaderEntry.lean) models the button and submit handler
@@ -289,6 +324,38 @@ Run the focused check with the pinned Lean toolchain.
 
 ```bash
 lean -j1 -DwarningAsError=true tools/lean/ReaderProgressFirst.lean
+```
+
+## Sealed world origin
+
+[WorldOrigin.lean](./WorldOrigin.lean) models the membership check inside
+[`WorldSession::validate`](../../services/narrative-service/src/domain/entities/world_session.rs)
+from source revision `4721d1a68ea00054c5982a5d83abec0fe672d4ad` and the
+forward scan in [#1129](https://github.com/Wisdoverse/novelworld/issues/1129).
+Under stable full-record equality, searching the remaining suffix and
+then the saved prefix on a miss preserves the stock membership decision,
+including reorders and duplicates. Ordered subsequences need at most one
+pass. A distinct prefix of 256 records needs 256 comparisons instead of
+32,896. A two-record swap at the start of 256 can take 257 instead of
+three. The model counts comparisons and assumes standard list iteration.
+
+The Rust validator test crosses 14,641 hard-rule list pairs with unique
+occurrence IDs. It includes valid reorders and requires the exact
+sealed-origin error for same-ID rewrites. The runtime controls remove the
+saved-prefix fallback or compare only hard-rule IDs. The separate extracted
+helper replay checks 14,641 pure list pairs, including repeated records.
+
+The frozen offline run measured complete `WorldSession::validate` with
+24 scored pairs per workload. Median paired candidate-to-stock thread
+CPU ratios were 0.691 for ordered extension (0.673 AB, 0.703 BA) and
+0.611 at 256 (0.594 AB, 0.616 BA), with 24/24 wins each. The two-record
+swap control was 0.961 (0.973 AB, 0.932 BA). No workload reached the
+registered regression veto. These local runs cover validation and make
+no storage, provider, or whole-turn performance claim.
+
+```bash
+lean -j1 -DwarningAsError=true tools/lean/WorldOrigin.lean
+cargo test --locked -p narrative-service --lib domain::entities::world_session::tests::sealed_origin_membership_matches_stock_for_tiny_rules -- --exact
 ```
 
 ## Source drift

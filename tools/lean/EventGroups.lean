@@ -61,4 +61,10 @@ example : accepts 0 [0, 2, 0, 1] 0 [1] = true := by decide
 -- Index 2 is the first index of the last chunk, so an inclusive upper bound fails.
 example : accepts 0 [0, 2, 0, 1] 1 [2] = false := by decide
 
+/-- Each emitted candidate contributes at least 100 encoded bytes. -/
+theorem prompt_byte_gate (count bytes : Nat) (keys : 100 * count ≤ bytes) :
+    (2 ≤ count ∧ bytes ≤ 16000) ↔
+      (2 ≤ count ∧ count ≤ 160 ∧ bytes ≤ 16000) := by
+  omega
+
 end EventGroups

@@ -337,7 +337,9 @@ export function ShelfPage() {
     isError,
     refetch,
   } = useNovels();
-  const deleteNovel = useDeleteNovel(user?.id);
+  const readerId = user?.id;
+  const deleteNovel = useDeleteNovel(readerId);
+  const shelfRoot = useRef<HTMLDivElement>(null);
   const processingCount = novels?.filter(
     novel => novel.status === 'pending' || novel.status === 'parsing',
   ).length ?? 0;
@@ -345,8 +347,21 @@ export function ShelfPage() {
   const [showSharedLibrary, setShowSharedLibrary] = useState(false);
   const [worldSeriesNovel, setWorldSeriesNovel] = useState<Novel>();
 
+  const removeNovel = async (novelId: string) => {
+    const shelfIsCurrent = () =>
+      shelfRoot.current !== null && useAuthStore.getState().user?.id === readerId;
+
+    try {
+      await deleteNovel.mutateAsync(novelId);
+    } catch (error) {
+      if (shelfIsCurrent()) toast.error(getApiErrorMessage(error, t("Could not remove from shelf")));
+      return;
+    }
+    if (shelfIsCurrent()) toast.success(t("Removed from shelf. Add it again to continue your original world."));
+  };
+
   return (
-    <div className="app-surface min-h-screen">
+    <div ref={shelfRoot} className="app-surface min-h-screen">
       {/* Navigation */}
       <header
         className="sticky top-0 z-40 flex items-center justify-between border-b border-[#e1e3e8] bg-white/95 px-4 py-3 backdrop-blur-xl sm:px-6"
@@ -442,10 +457,7 @@ export function ShelfPage() {
                   key={novel.id}
                   novel={novel}
                   onOpen={() => navigate(`/reader/${novel.id}`)}
-                  onDelete={() => deleteNovel.mutate(novel.id, {
-                    onSuccess: () => toast.success(t("Removed from shelf. Add it again to continue your original world.")),
-                    onError: (error) => toast.error(getApiErrorMessage(error, t("Could not remove from shelf"))),
-                  })}
+                  onDelete={() => { void removeNovel(novel.id); }}
                   onImport={() => setShowImport(true)}
                   onManageWorldSeries={() => setWorldSeriesNovel(novel)}
                 />

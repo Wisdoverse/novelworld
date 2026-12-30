@@ -47,4 +47,24 @@ theorem strict_threshold_can_drop_ties :
       [((1, 4), 4), ((2, 4), 4), ((3, 5), 5)] ∧
     scoreThenFilter score (fun n => decide (4 < n)) rows = [((3, 5), 5)] := by decide
 
+-- Chapter, whole-text score, and word score observed in #1127, scaled by 10^7.
+private def scorerFixture : List (Nat × Nat × Nat) :=
+  [(1, 5925926, 5000000), (2, 4347826, 6250000), (3, 5294118, 5625000), (4, 10000000, 10000000)]
+
+private def scorerOrder (score : Nat → Nat → Nat) (order : List Nat) : List (Nat × Nat) :=
+  let hits := scoreThenFilter (fun row => score row.2.1 row.2.2)
+    (fun n => decide (800000 ≤ n)) scorerFixture
+  order.filterMap fun chapter =>
+    (hits.find? fun pair => pair.1.1 == chapter).map fun pair => (chapter, pair.2)
+
+theorem scorer_omissions_change_strict_top_three :
+    let full := scorerOrder max [4, 2, 1, 3]
+    let noWhole := scorerOrder (fun _ word => word) [4, 2, 3, 1]
+    let noWord := scorerOrder (fun whole _ => whole) [4, 1, 3, 2]
+    let strict := fun (a b : Nat × Nat) => b.2 < a.2
+    [full, noWhole, noWord].map List.length = [4, 4, 4] ∧
+      [full, noWhole, noWord].map (fun rows => (rows.take 3).map Prod.fst) =
+        [[4, 2, 1], [4, 2, 3], [4, 1, 3]] ∧
+      full.Pairwise strict ∧ noWhole.Pairwise strict ∧ noWord.Pairwise strict := by decide
+
 end NovelWorld.LoreRank
