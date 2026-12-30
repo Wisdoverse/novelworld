@@ -900,14 +900,48 @@ fn redirects_are_not_followed_or_observed_as_target_responses() {
 
 #[tokio::test(start_paused = true)]
 async fn retry_delay_cannot_outlive_the_total_deadline() {
-    check_retry_deadline(false).await;
+    check_retry_deadline(RetryPath::Chat, false).await;
 }
 
-async fn check_retry_deadline(embedding: bool) {
-    use crate::diagnostic_transport_tests::LocalHttp;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetryPath {
+    Chat,
+    StreamSetup,
+    Embedding,
+    CappedChat,
+    ObservedChat,
+    BudgetedStream,
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_retry_stops_when_backoff_and_total_deadline_are_ready() {
+    for path in [
+        RetryPath::Chat,
+        RetryPath::StreamSetup,
+        RetryPath::Embedding,
+    ] {
+        check_retry_deadline(path, false).await;
+        check_retry_deadline(path, true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_retry_preserves_allowance_and_evidence_errors() {
+    for path in [
+        RetryPath::CappedChat,
+        RetryPath::ObservedChat,
+        RetryPath::BudgetedStream,
+    ] {
+        check_retry_deadline(path, true).await;
+    }
+}
+
+async fn check_retry_deadline(kind: RetryPath, late: bool) {
+    use crate::diagnostic_transport_tests as fixtures;
+    use fixtures::LocalHttp;
     use tokio::time::{advance, timeout, Instant as TestInstant};
 
-    let (path, retry_metric) = if embedding {
+    let (path, retry_metric) = if kind == RetryPath::Embedding {
         ("/v1/embeddings", "novelworld_embedding_retries_total")
     } else {
         ("/v1/chat/completions", "novelworld_llm_retries_total")
@@ -919,17 +953,35 @@ async fn check_retry_deadline(embedding: bool) {
         };
         let server = LocalHttp::start_with_delay_and_retry_after(Duration::ZERO, 1, reply).await;
         let control = LocalHttp::start_with_delay_and_retry_after(Duration::ZERO, 0, reply).await;
-        let client = LlmClient::new().with_openai_compatible("test", "key", &server.origin);
+        let budget_control = if kind == RetryPath::BudgetedStream {
+            Some(LocalHttp::start(fixtures::control_reply).await)
+        } else {
+            None
+        };
+        let client = match &budget_control {
+            Some(control) => fixtures::client(control, &server),
+            None => LlmClient::new().with_openai_compatible("test", "key", &server.origin),
+        };
+        let provider = if budget_control.is_some() {
+            "deepseek"
+        } else {
+            "test"
+        };
+        let control_path = match kind {
+            RetryPath::BudgetedStream => RetryPath::StreamSetup,
+            RetryPath::CappedChat | RetryPath::ObservedChat => RetryPath::Chat,
+            other => other,
+        };
         let control_client =
             LlmClient::new().with_openai_compatible("control", "key", &control.origin);
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _guard = metrics::set_default_local_recorder(&recorder);
-        let mut request = std::pin::pin!(retry_deadline_request(&client, "test", embedding));
+        let mut request = std::pin::pin!(retry_deadline_request(&client, "test", kind));
         let mut immediate = std::pin::pin!(retry_deadline_request(
             &control_client,
             "control",
-            embedding
+            control_path
         ));
         let started = TestInstant::now();
         let setup_guard = Instant::now();
@@ -948,7 +1000,7 @@ async fn check_retry_deadline(embedding: bool) {
                 futures::poll!(&mut request).is_pending(),
                 "{path} {status} completed before the backoff deadline"
             );
-            reached_backoff = reached_backoff || retry_count("test") == 1.0;
+            reached_backoff = reached_backoff || retry_count(provider) == 1.0;
             if reached_backoff {
                 assert!(futures::poll!(&mut immediate).is_pending());
                 // Tokio's zero-delay sleep still needs a timer tick.
@@ -969,46 +1021,120 @@ async fn check_retry_deadline(embedding: bool) {
         );
         assert_eq!(started.elapsed(), Duration::from_millis(1));
 
+        let timely_receipts = control.count();
+        assert_eq!(
+            timely_receipts, 2,
+            "{kind:?} {status}: timely retry receipt"
+        );
         advance(Duration::from_millis(248)).await;
         assert!(
             futures::poll!(&mut request).is_pending(),
             "{path} {status} completed before 250 ms"
         );
-        advance(Duration::from_millis(1)).await;
-        let error = timeout(Duration::from_millis(1), &mut request)
-            .await
-            .expect("request must finish at the test deadline")
-            .unwrap_err();
-        assert_eq!(
-            started.elapsed(),
-            Duration::from_millis(250),
-            "{path} {status} deadline observation must occur at 250 ms"
-        );
-        assert_eq!(error.to_string(), "LLM request exceeded the total deadline");
-        assert_eq!(server.count(), 1, "{path} {status} sent a second request");
+        let embedding_entries = &crate::providers::openai::TEST_EMBED_ADAPTER_ENTRIES;
+        let before = embedding_entries.with(std::cell::Cell::get);
+        let observed_at = if late { 1002 } else { 250 };
+        let error = if late {
+            // Drive the timer wheel without polling the request after the 249 ms checkpoint.
+            let mut barrier = std::pin::pin!(tokio::time::sleep_until(
+                started + Duration::from_millis(observed_at)
+            ));
+            assert!(futures::poll!(&mut barrier).is_pending());
+            advance(Duration::from_millis(observed_at - 249)).await;
+            barrier.await;
+            let std::task::Poll::Ready(result) = futures::poll!(&mut request) else {
+                panic!("{kind:?} {status} still pending with both timers ready");
+            };
+            result.unwrap_err()
+        } else {
+            advance(Duration::from_millis(1)).await;
+            timeout(Duration::from_millis(1), &mut request)
+                .await
+                .expect("request must finish at the test deadline")
+                .unwrap_err()
+        };
+        assert_eq!(started.elapsed(), Duration::from_millis(observed_at));
+        match kind {
+            RetryPath::CappedChat => assert!(error.to_string().contains("allowance exhausted")),
+            RetryPath::ObservedChat => assert!(error.is::<crate::ResponseEvidenceError>()),
+            RetryPath::BudgetedStream => {
+                assert!(
+                    error.is::<crate::diagnostic_budget::BudgetControlError>(),
+                    "{error:?}"
+                );
+                assert_eq!(budget_control.as_ref().unwrap().count(), 1);
+            }
+            _ => assert_eq!(error.to_string(), "LLM request exceeded the total deadline"),
+        }
+        let local_entries = match kind {
+            RetryPath::Embedding => (embedding_entries.with(std::cell::Cell::get) - before) as f64,
+            _ => {
+                let mode = if matches!(kind, RetryPath::StreamSetup | RetryPath::BudgetedStream) {
+                    "stream"
+                } else {
+                    "sync"
+                };
+                metric_value(
+                    &handle.render(),
+                    "novelworld_llm_attempts_total",
+                    &[
+                        ("provider", provider),
+                        ("mode", mode),
+                        ("status", "timeout"),
+                    ],
+                )
+            }
+        };
+        assert_eq!(local_entries, 0.0, "{kind:?} {status}: local retry entries");
+        if !late {
+            assert_eq!(server.count(), 1, "{path} {status} sent a second request");
+        }
     }
 }
 
-async fn retry_deadline_request(client: &LlmClient, provider: &str, embedding: bool) -> Result<()> {
-    if embedding {
-        client
+async fn retry_deadline_request(client: &LlmClient, provider: &str, path: RetryPath) -> Result<()> {
+    if path == RetryPath::Embedding {
+        return client
             .embed(EmbeddingRequest {
                 model: format!("{provider}/embedding-model"),
                 input: "remember this".into(),
             })
             .await
-            .map(drop)
-    } else {
-        client
-            .chat(
-                ChatRequest::new(
-                    crate::LlmOperation::CharacterExtraction,
-                    format!("{provider}/model"),
-                )
-                .max_tokens(4_096),
-            )
+            .map(drop);
+    }
+    if path == RetryPath::BudgetedStream {
+        return client
+            .chat_stream(crate::diagnostic_transport_tests::request())
             .await
-            .map(drop)
+            .map(drop);
+    }
+    let request = ChatRequest::new(
+        crate::LlmOperation::CharacterExtraction,
+        format!("{provider}/model"),
+    )
+    .max_tokens(4_096);
+    if path == RetryPath::ObservedChat {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let request = request.observe_responses(move |evidence| {
+            assert!(matches!(evidence.status, 429 | 503) && evidence.complete);
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        let result = client.chat(request).await.map(drop);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        return result;
+    }
+    let request = if path == RetryPath::CappedChat {
+        request.max_attempts(1)
+    } else {
+        request
+    };
+    if path == RetryPath::StreamSetup {
+        client.chat_stream(request).await.map(drop)
+    } else {
+        client.chat(request).await.map(drop)
     }
 }
 
@@ -1273,7 +1399,7 @@ fn embedding_authentication_is_optional_without_sending_an_empty_bearer() {
 
 #[tokio::test(start_paused = true)]
 async fn embedding_retry_delay_cannot_outlive_the_total_deadline() {
-    check_retry_deadline(true).await;
+    check_retry_deadline(RetryPath::Embedding, false).await;
 }
 
 #[test]

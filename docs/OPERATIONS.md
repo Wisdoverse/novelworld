@@ -663,6 +663,19 @@ eight chapter-3 requests grounded successfully, with identical prompts in
 all four pairs. The server timings cover SQL execution only.
 [Ranking SQL measurement #1045](https://github.com/Wisdoverse/novelworld/issues/1045).
 
+A later PostgreSQL 18.6 trial tested skipping trigram scoring when the
+lexical score was at least one. For the single-word query at chapter 400,
+server execution p95 fell from 2,049.926 to 61.570 ms in one cluster and from
+1,942.954 to 58.173 ms in the other. The chapter 3 control p95 rose from 24.214 to
+29.361 ms in the first cluster and fell from 29.086 to 24.561 ms in the
+second. The first increase exceeded both control limits of 10% and 1 ms,
+so the existing query and two-second Novel client deadline stay. In the
+separate Agent client trial, 12 of 16 pairs grounded on both sides with
+identical prompts. All four full-question pairs at chapter 400 fell back
+on both sides. The fixed-delay first-content target of 0.826 s remains below
+the 1.000 s provider hold.
+[Single-word ranking trial #1051](https://github.com/Wisdoverse/novelworld/issues/1051).
+
 ### Decision rule
 
 A passing report keeps the current architecture. It does not justify a durable
@@ -912,6 +925,24 @@ mixed text, and 12% for late Chinese matches. These full lookups were slower
 in five, six, and six of eight pairs, respectively. The runs measure synthetic
 lookup CPU. Scheduling contention limits elapsed-time conclusions.
 [Protocol, ranges, and reproduction archive](https://github.com/Wisdoverse/novelworld/issues/823)
+
+### Character list route measurement
+
+The single registered comparison used 12 alternating pairs on the Novel
+Axum router for `GET /novels/{id}/characters?chapter_chat=true` with local
+PostgreSQL 18.6. The sequential primary fixture had 50 names near the start
+of a 256 KiB chapter at progress 2 of 3. Pooled request p95 was 213.836218 ms
+on the baseline and 208.157384 ms with a request-local ASCII fold. The fold
+missed the 30% reduction target and won 4 of 12 pairs.
+
+Three controls exceeded the 5% pooled regression limit and had median
+paired p95 ratios above one in both orders. Pooled p95 rose 33.1% for the
+11,026-byte chapter at concurrency eight, 9.6% for the single-name lookup
+at concurrency one, and 59.5% for the completed reader at concurrency
+eight. CPU pressure (some avg10) ranged from 80.62% to 97.58% at cell edges.
+Shared-host scheduling limits attribution of the latency differences.
+The fold was rejected.
+[Registration, results, and reproduction instructions](https://github.com/Wisdoverse/novelworld/issues/1082).
 
 ### Scanned character profile merge CPU
 

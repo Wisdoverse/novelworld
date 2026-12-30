@@ -5,6 +5,7 @@ use agent_service::{
     infrastructure::persistence::account_export::PgAccountExport as AgentAccountExport,
 };
 use common::connect_test_pool;
+use common::fixture_write;
 use futures::StreamExt;
 use narrative_service::{
     domain::ports::AccountExportPort as NarrativeAccountExportPort,
@@ -33,105 +34,93 @@ async fn production_account_exports_are_complete_scoped_deterministic_and_secret
     let other_private_node_id = Uuid::new_v4();
 
     for (id, marker) in [(user_id, "owner"), (other_user_id, "other-user-marker")] {
-        sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
-            .bind(id)
-            .bind(format!("account-export-{marker}-{id}@test.invalid"))
-            .bind(format!("SENTINEL_PASSWORD_{marker}"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(
+            &pool,
+            "INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)",
+            id,
+            format!("account-export-{marker}-{id}@test.invalid"),
+            format!("SENTINEL_PASSWORD_{marker}")
+        );
     }
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO novels (id, user_id, title, cover_url, original_file_key, status) \
          VALUES ($1, $2, 'Portable novel', 'https://assets.invalid/cover', \
                  'SENTINEL_OBJECT_KEY', 'ready'), \
                 ($3, $4, 'other-user-marker novel', NULL, NULL, 'ready')",
-    )
-    .bind(novel_id)
-    .bind(user_id)
-    .bind(other_novel_id)
-    .bind(other_user_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_id,
+        user_id,
+        other_novel_id,
+        other_user_id
+    );
     let failed_novel_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO novels (id, user_id, title, status, parse_error) \
          VALUES ($1, $2, 'Failed import', 'error', 'private-provider-token-marker')",
-    )
-    .bind(failed_novel_id)
-    .bind(user_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO user_novels (user_id, novel_id) VALUES ($1, $2)")
-        .bind(user_id)
-        .bind(failed_novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO user_novels (user_id, novel_id) VALUES ($1, $2), ($3, $4)")
-        .bind(user_id)
-        .bind(novel_id)
-        .bind(other_user_id)
-        .bind(other_novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
+        failed_novel_id,
+        user_id
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO user_novels (user_id, novel_id) VALUES ($1, $2)",
+        user_id,
+        failed_novel_id
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO user_novels (user_id, novel_id) VALUES ($1, $2), ($3, $4)",
+        user_id,
+        novel_id,
+        other_user_id,
+        other_novel_id
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO chapters (id, novel_id, chapter_number, title, content) \
          VALUES ($1, $2, 1, 'Beginning', 'Portable source chapter'), \
                 (uuid_generate_v4(), $3, 1, NULL, 'other-user-marker chapter')",
-    )
-    .bind(chapter_id)
-    .bind(novel_id)
-    .bind(other_novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        chapter_id,
+        novel_id,
+        other_novel_id
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO characters (id, novel_id, name, avatar_url, personality) \
          VALUES ($1, $3, 'Aster', 'https://assets.invalid/avatar', 'patient'), \
                 ($2, $3, 'Bryn', NULL, 'bold'), \
                 (uuid_generate_v4(), $4, 'other-user-marker character', NULL, NULL)",
-    )
-    .bind(character_id)
-    .bind(second_character_id)
-    .bind(novel_id)
-    .bind(other_novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        character_id,
+        second_character_id,
+        novel_id,
+        other_novel_id
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO character_relationships \
          (novel_id, from_character_id, to_character_id, relationship_type, description) \
          VALUES ($1, $2, $3, 'ally', 'Trusted ally')",
-    )
-    .bind(novel_id)
-    .bind(character_id)
-    .bind(second_character_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        novel_id,
+        character_id,
+        second_character_id
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO canon_story_models \
          (novel_id, model_version, schema_version, prompt_version, content) \
          VALUES ($1, 1, 1, 'account-export-test', $2), \
                 ($1, 2, 1, 'account-export-test', $3), \
                 ($1, 3, 1, 'account-export-test', $4), \
                 ($1, 4, 1, 'account-export-test', $5)",
-    )
-    .bind(novel_id)
-    .bind(json!({"world": "portable canon"}))
-    .bind(json!({"events": [{"evidence": {"confidence": 1.0}}]}))
-    .bind(json!({"events": [{"evidence": {"confidence": 0.7}}]}))
-    .bind(json!({"events": [
-        {"evidence": {"confidence": 1.0}},
-        {"evidence": {"confidence": 0.7}},
-    ]}))
-    .execute(&pool)
-    .await
-    .unwrap();
+        novel_id,
+        json!({"world": "portable canon"}),
+        json!({"events": [{"evidence": {"confidence": 1.0}}]}),
+        json!({"events": [{"evidence": {"confidence": 0.7}}]}),
+        json!({"events": [
+            {"evidence": {"confidence": 1.0}},
+            {"evidence": {"confidence": 0.7}},
+        ]})
+    );
     let mut additional_models = vec![
         (
             2,
@@ -218,111 +207,88 @@ async fn production_account_exports_are_complete_scoped_deterministic_and_secret
         }
     }
     for (index, (schema, content, _)) in additional_models.iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO canon_story_models (novel_id, model_version, schema_version, prompt_version, content)
-             VALUES ($1, $2, $3, 'account-export-test', $4::text::jsonb)",
-        )
-        .bind(novel_id)
-        .bind(i32::try_from(index).unwrap() + 5)
-        .bind(schema)
-        .bind(content)
-        .execute(&pool)
-        .await
-        .unwrap();
+        fixture_write!(&pool, "INSERT INTO canon_story_models (novel_id, model_version, schema_version, prompt_version, content)
+             VALUES ($1, $2, $3, 'account-export-test', $4::text::jsonb)", novel_id, i32::try_from(index).unwrap() + 5, schema, content);
     }
     // H4 identity boundary: one progress row adopts character identity so the
     // export must prove identity data is portable (and stays out of canon).
     let identity_character_id = Uuid::new_v4();
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO characters (id, novel_id, name, first_appearance_chapter) \
          VALUES ($1, $2, 'Portable identity', 1)",
-    )
-    .bind(identity_character_id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        identity_character_id,
+        novel_id
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO reading_progress (user_id, novel_id, current_chapter, reader_identity_type, \
          reader_identity, reader_character_id) \
          VALUES ($1, $2, 1, 'character', 'Portable identity', $4), ($1, $3, 1, 'self', NULL, NULL)",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(other_novel_id)
-    .bind(identity_character_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        user_id,
+        novel_id,
+        other_novel_id,
+        identity_character_id
+    );
 
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO chat_messages \
          (character_id, user_id, novel_id, role, content, chapter_context) \
          VALUES ($1, $2, $3, 'user', 'Portable conversation', 1)",
-    )
-    .bind(character_id)
-    .bind(user_id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        character_id,
+        user_id,
+        novel_id
+    );
     let embedding = format!("[0.3141592653589793,{}]", vec!["0"; 1535].join(","));
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO character_memories \
          (character_id, user_id, novel_id, layer, content, importance, chapter_number, \
           embedding, access_count, last_accessed) \
          VALUES ($1, $2, $3, 'long', 'Portable memory', 9, 1, $4::vector, 777777, NOW())",
-    )
-    .bind(character_id)
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(embedding)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        character_id,
+        user_id,
+        novel_id,
+        embedding
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO chat_turns \
          (id, user_id, character_id, novel_id, request_fingerprint, chapter_context, \
           reader_identity_type, deviation_mode, status, failure_code) \
          VALUES ($1, $2, $3, $4, $5, 1, 'self', 'canon', 'failed', \
                  'SENTINEL_CHAT_FAILURE')",
-    )
-    .bind(Uuid::new_v4())
-    .bind(user_id)
-    .bind(character_id)
-    .bind(novel_id)
-    .bind(vec![0x5a_u8; 32])
-    .execute(&pool)
-    .await
-    .unwrap();
+        Uuid::new_v4(),
+        user_id,
+        character_id,
+        novel_id,
+        vec![0x5a_u8; 32]
+    );
 
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO narrative_nodes \
          (id, novel_id, chapter_number, description, choices) \
          VALUES ($1, $2, 1, 'Portable canonical branch', '[]'), \
                 (uuid_generate_v4(), $3, 1, 'other-user-marker branch', '[]')",
-    )
-    .bind(canonical_node_id)
-    .bind(novel_id)
-    .bind(other_novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        canonical_node_id,
+        novel_id,
+        other_novel_id
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO narrative_nodes \
          (id, user_id, novel_id, chapter_number, description, choices) \
          VALUES ($1, $2, $3, 2, 'Portable player branch', '[]'), \
                 ($4, $5, $6, 2, 'other-user-marker player branch', '[]')",
-    )
-    .bind(player_node_id)
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(other_private_node_id)
-    .bind(other_user_id)
-    .bind(other_novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        player_node_id,
+        user_id,
+        novel_id,
+        other_private_node_id,
+        other_user_id,
+        other_novel_id
+    );
     let transition = json!({
         "schema_version": 1,
         "prompt_version": "account-export-test",
@@ -336,44 +302,38 @@ async fn production_account_exports_are_complete_scoped_deterministic_and_secret
     });
     // Simulate legacy/dirty data that points at another reader's private node.
     // The choice belongs to this user, but the private node content must not.
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO user_choices \
          (user_id, novel_id, node_id, chapter_number, choice_index, choice_text, \
           consequence, transition) \
          VALUES ($1, $2, $3, 2, 0, 'Legacy scoped choice', 'Portable consequence', $4)",
-    )
-    .bind(user_id)
-    .bind(other_novel_id)
-    .bind(other_private_node_id)
-    .bind(&transition)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        user_id,
+        other_novel_id,
+        other_private_node_id,
+        &transition
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO user_choices \
          (user_id, novel_id, node_id, chapter_number, choice_index, choice_text, \
           consequence, transition) \
          VALUES ($1, $2, $3, 1, 0, 'Portable choice', 'Portable consequence', $4)",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(canonical_node_id)
-    .bind(&transition)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
+        user_id,
+        novel_id,
+        canonical_node_id,
+        &transition
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO world_states (user_id, novel_id, state) VALUES ($1, $2, $3), ($4, $5, $6)",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(json!({"world_events": ["portable"]}))
-    .bind(other_user_id)
-    .bind(other_novel_id)
-    .bind(json!({"world_events": ["other-user-marker"]}))
-    .execute(&pool)
-    .await
-    .unwrap();
+        user_id,
+        novel_id,
+        json!({"world_events": ["portable"]}),
+        other_user_id,
+        other_novel_id,
+        json!({"world_events": ["other-user-marker"]})
+    );
     let failed_resolution = json!({
         "schema_version": 1,
         "canon_model_version": 1,
@@ -387,83 +347,70 @@ async fn production_account_exports_are_complete_scoped_deterministic_and_secret
         "total": 8,
         "succeeded": false
     });
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO world_turns \
          (id, user_id, novel_id, request_fingerprint, action, expected_turn_number, \
           resolution, status, failure_code) \
          VALUES ($1, $2, $3, $4, $5, 0, $6, 'failed', 'test_failure'), \
                 ($7, $8, $9, $10, $11, 0, NULL, 'failed', 'test_failure')",
-    )
-    .bind(Uuid::new_v4())
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(vec![0x11_u8; 32])
-    .bind(json!({"kind": "investigate", "target_id": "thread", "intent": "Portable world action"}))
-    .bind(failed_resolution.clone())
-    .bind(Uuid::new_v4())
-    .bind(other_user_id)
-    .bind(other_novel_id)
-    .bind(vec![0x12_u8; 32])
-    .bind(json!({"kind": "investigate", "target_id": "thread", "intent": "other-user-marker world action"}))
-    .execute(&pool)
-    .await
-    .unwrap();
+        Uuid::new_v4(),
+        user_id,
+        novel_id,
+        vec![0x11_u8; 32],
+        json!({"kind": "investigate", "target_id": "thread", "intent": "Portable world action"}),
+        failed_resolution.clone(),
+        Uuid::new_v4(),
+        other_user_id,
+        other_novel_id,
+        vec![0x12_u8; 32],
+        json!({"kind": "investigate", "target_id": "thread", "intent": "other-user-marker world action"})
+    );
     // A completed turn carries generated prose: source must be 'mixed'.
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "INSERT INTO world_turns \
          (id, user_id, novel_id, request_fingerprint, action, expected_turn_number, \
           status, transition, result, completed_at, memory_projection_status, \
           memory_projection_completed_at) \
          VALUES ($1, $2, $3, $4, $5, 1, 'completed', $6, $7, NOW(), 'saved', NOW())",
-    )
-    .bind(Uuid::new_v4())
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(vec![0x13_u8; 32])
-    .bind(json!({"kind": "investigate", "target_id": "thread", "intent": "Portable completed action"}))
-    .bind(json!({"rendered_narrative": "Portable generated consequence", "events": []}))
-    .bind(json!({"turn_id": Uuid::new_v4()}))
-    .execute(&pool)
-    .await
-    .unwrap();
+        Uuid::new_v4(),
+        user_id,
+        novel_id,
+        vec![0x13_u8; 32],
+        json!({"kind": "investigate", "target_id": "thread", "intent": "Portable completed action"}),
+        json!({"rendered_narrative": "Portable generated consequence", "events": []}),
+        json!({"turn_id": Uuid::new_v4()})
+    );
     // An open-world state combines reader actions with generated prose:
     // source must be 'mixed'. world_states is unique per (user, novel), so
     // the open-world state lives under a second novel of the same user.
     let open_world_novel_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO novels (id, user_id, title, total_chapters, status)          VALUES ($1, $2, 'Open world novel', 1, 'ready')",
-    )
-    .bind(open_world_novel_id)
-    .bind(user_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO user_novels (user_id, novel_id) VALUES ($1, $2)")
-        .bind(user_id)
-        .bind(open_world_novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO world_states (user_id, novel_id, state) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(open_world_novel_id)
-        .bind(json!({"open_world": {"turn_number": 1}}))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
+    fixture_write!(&pool, "INSERT INTO novels (id, user_id, title, total_chapters, status)          VALUES ($1, $2, 'Open world novel', 1, 'ready')", open_world_novel_id, user_id);
+    fixture_write!(
+        &pool,
+        "INSERT INTO user_novels (user_id, novel_id) VALUES ($1, $2)",
+        user_id,
+        open_world_novel_id
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO world_states (user_id, novel_id, state) VALUES ($1, $2, $3)",
+        user_id,
+        open_world_novel_id,
+        json!({"open_world": {"turn_number": 1}})
+    );
+    fixture_write!(
+        &pool,
         "INSERT INTO player_chapters (user_id, novel_id, chapter_number, content, origin) \
          VALUES ($1, $2, 2, 'Portable generated chapter', 'continuation'), \
                 ($1, $2, 3, 'Portable choice chapter', 'choice'), \
                 ($3, $4, 2, 'other-user-marker generated chapter', 'continuation')",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .bind(other_user_id)
-    .bind(other_novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        user_id,
+        novel_id,
+        other_user_id,
+        other_novel_id
+    );
 
     let novel_export = NovelAccountExport::new(pool.clone());
     let mut novel_stream = NovelAccountExportPort::export_user(&novel_export, user_id);
@@ -729,11 +676,11 @@ async fn production_account_exports_are_complete_scoped_deterministic_and_secret
         assert!(!serialized.contains(excluded), "leaked {excluded}");
     }
 
-    sqlx::query("DELETE FROM users WHERE id = ANY($1)")
-        .bind(vec![user_id, other_user_id])
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "DELETE FROM users WHERE id = ANY($1)",
+        vec![user_id, other_user_id]
+    );
 }
 
 fn kinds(records: &[Value]) -> BTreeSet<&str> {
