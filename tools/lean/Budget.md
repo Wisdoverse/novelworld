@@ -194,6 +194,27 @@ The [invalid stream evidence and settlement tests](https://github.com/Wisdoverse
 cover duplicate usage, parse errors, completion and consumer drop. Run
 `cargo test --locked -p llm-client --lib diagnostic_transport_tests::stream_requires_settlement_before_finished_and_never_refunds_a_drop -- --exact`.
 
+## Concurrent Canon calls
+
+The [Canon loopback test](../../crates/llm-client/src/diagnostic_transport_tests.rs#L251-L331)
+starts four calls by polling their joined future once on a current-thread
+runtime. It observes four entered calls, no completed calls, and no server
+receipts before yielding. The diagnostic admission permit covers reservation,
+provider work and acknowledged settlement. Under the fixture's successful
+history, each next admission follows settlement of the prior grant. The
+test checks pending grants, final charge and the peak against the local cap.
+
+[#1124](https://github.com/Wisdoverse/novelworld/issues/1124) removes four
+20 ms provider delays from the fixture at source sync
+`3444b75c6140be1809531c3e3386413236157bcb`. This removes 80 ms of requested
+timer durations from the successful path. Runtime scheduling and delivery
+latency are outside that count. The queue expiry and cancellation cases
+keep their existing deadlines.
+
+[CanonAdmission.lean](CanonAdmission.lean) checks the charge arithmetic for
+that successful history, assuming the prior grant has settled before a new
+reservation. It gives the cap counterexample for three simultaneous quotes.
+
 ## Narrative branch repair
 
 [BudgetBranch.lean](BudgetBranch.lean) counts logical calls to
@@ -208,11 +229,11 @@ identity switch, world entry or concurrent winner can remove the opportunity
 to dispatch again after a contract rejection. Separate reads can still race,
 and this scope covers dispatch admission and count. Final publication,
 transport retries, and provider semantic quality are outside this model. See
-[`get_branch_node_within_deadline`](../../services/narrative-service/src/application/handlers/mod.rs#L2418-L2573),
+[`get_branch_node_within_deadline`](../../services/narrative-service/src/application/handlers/mod.rs#L2421-L2576),
 [the contract parser](../../services/narrative-service/src/domain/services/narrative_engine.rs#L42-L80),
 and [the LLM adapter](../../services/narrative-service/src/infrastructure/llm/mod.rs#L31-L44).
 
-The [branch repair history matrix from #825](../../services/narrative-service/src/toctou_tests.rs#L3400)
+The [branch repair history matrix from #825](../../services/narrative-service/src/toctou_tests.rs#L3399)
 exercises the transition with bad contract replies, provider failures and late
 authority changes. Run
 `cargo test --locked -p narrative-service --lib toctou_tests::branch_generation_`.
