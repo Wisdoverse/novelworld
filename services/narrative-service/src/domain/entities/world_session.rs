@@ -3509,16 +3509,26 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("actor_character_ids");
+        let mut shared = item("shared", 2, &[]);
+        shared["actor_character_ids"] =
+            json!([other, other, unknown, other, witness.simple().to_string()]);
+        let mut malformed_tail = item("malformed-tail", 3, &[]);
+        malformed_tail["actor_character_ids"] = shared["actor_character_ids"].clone();
+        malformed_tail["actor_character_ids"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("bad UUID"));
         state.state["world_events"] = json!([
             item("oldest", 1, &[witness]),
             item("first", 2, &[witness]),
             item("secret", 2, &[other]),
-            item("shared", 2, &[other, witness]),
+            shared,
             item("implicit", 3, &[]),
             legacy,
             item("third", 3, &[witness]),
             item("fourth", 3, &[witness]),
             item("other-late", 3, &[other]),
+            malformed_tail,
         ]);
         let mut session = state.open_world().unwrap().unwrap();
         session.turn_number = 3;
@@ -3551,6 +3561,9 @@ mod tests {
             );
             for event in context.recent_player_events {
                 assert_eq!(event.actor_character_ids.first(), Some(&character));
+                if character == witness && event.summary == "shared" {
+                    assert_eq!(event.actor_character_ids, [witness, other, other, unknown]);
+                }
                 assert_eq!(
                     event.location_id,
                     Some(format!("location-{}", event.summary))
