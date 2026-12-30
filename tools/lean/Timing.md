@@ -87,19 +87,43 @@ is 300 seconds. Chat and stream setup may inherit a caller deadline. When
 a repoll with an expired deadline finds the child still pending in its retry
 sleep, the timeout ends the loop before another retry. A ready sleep that
 resumes before the deadline can reach the next iteration, subject to the
-remaining admission checks. A strict wall-clock start bound would require
-repolling before the deadline for every sleep that resumes and ensuring the
-restart advances to dispatch without crossing the deadline. The late-ready
-example shows the gap. A child polled first can progress inside the timeout
-poll before the timeout observes pending. Exhausting retry eligibility
-instead returns the provider error. Deadline exit has a separate path and
-can return a typed budget or response evidence error.
+remaining admission checks. The historical `sleepPoll` late-ready
+counterexample shows that the timeout can poll the ready child before
+observing expiry.
+
+[#1108](https://github.com/Wisdoverse/novelworld/issues/1108) reproduced that
+poll at source sync `e3ab5dd365c791b14fffafa12747e7e52a4eb2c4`.
+The [client retry wait](../../crates/llm-client/src/client.rs) now checks the
+original deadline after a ready retry sleep. For eligible ordinary
+retries, an observation at or after the deadline keeps the child pending so
+the enclosing timeout classifies its own error. The model takes readiness,
+the observed clock, budget mode and an exhausted allowance as inputs.
+`guardedSleepPoll` returns `none` for the allowance error when a ready wake
+would reach an exhausted sync chat cap. This precedence applies even at an
+expired wake. For stream setup and embedding the model supplies an available
+physical allowance. Budgeted work with allowance keeps the previous timing
+transition and its reservation and error sequence. The ordinary timeout can
+yield `ResponseEvidenceError` when an observer is installed. The observer test
+successfully records the first HTTP error response before that timeout.
+A wake observed before the deadline can continue, subject to the existing
+admission decisions.
+
+The test withholds the poll from 249 to 1,002 ms during a one-second sleep
+under a 250 ms test deadline. The pending-sleep comparison polls at 250 ms,
+and zero-delay controls receive a timely retry. The original loop entered
+again in all six late cases. The guarded loop stopped all six. Both measured
+chat, stream setup and embedding on 429 and 503. The tests observe a local
+attempt signal and the first loopback receipt. The guard checks one sampled
+clock at wake. Scheduling after that sample and remote receipt are outside
+the claim.
 
 ```sh
 cargo test --locked -p llm-client --lib test_retry_after_header
 cargo test --locked -p llm-client --lib stream_setup_honors_retry_after_and_uses_all_three_retries
 cargo test --locked -p llm-client --lib embedding_honors_retry_after_and_records_exact_attempts
 cargo test --locked -p llm-client --lib retry_delay_cannot_outlive_the_total_deadline
+cargo test --locked -p llm-client --lib tests::ordinary_retry_stops_when_backoff_and_total_deadline_are_ready -- --exact
+cargo test --locked -p llm-client --lib tests::late_retry_preserves_allowance_and_evidence_errors -- --exact
 ```
 
 ## H4 projection recovery

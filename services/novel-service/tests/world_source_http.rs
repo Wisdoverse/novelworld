@@ -461,105 +461,52 @@ async fn next_source_routes_pin_canon_and_never_rewind_progress_or_expose_future
         .unwrap();
     let saved_app = router(http_state::state_with_pool(read_only_pool));
     let saved = format!("/progress/{novel}/saved");
-    assert_eq!(
-        request(&saved_app, "GET", &saved, None, false, None)
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
-    let absent = request(&saved_app, "GET", &saved, Some(reader), false, None).await;
+    let read_saved = |user| request(&saved_app, "GET", &saved, user, false, None);
+    assert_eq!(read_saved(None).await.0, StatusCode::UNAUTHORIZED);
+    let absent = read_saved(Some(reader)).await;
     assert_eq!(absent.0, StatusCode::NOT_FOUND);
-    assert_eq!(
-        request(&saved_app, "GET", &saved, Some(outsider), false, None).await,
-        absent
-    );
+    assert_eq!(read_saved(Some(outsider)).await, absent);
     let progress_repo = PgReadingProgressRepository::new(pool.clone());
     assert!(progress_repo.get(reader, novel).await.unwrap().is_none());
 
     let progress = format!("/progress/{novel}");
-    let initialized = request(&app, "GET", &progress, Some(reader), false, None).await;
+    let read_progress = || request(&app, "GET", &progress, Some(reader), false, None);
+    let initialized = read_progress().await;
     assert_eq!(initialized.0, StatusCode::OK);
     assert_eq!(initialized.1["current_chapter"], 1);
-    assert_eq!(
-        request(&saved_app, "GET", &saved, Some(reader), false, None).await,
-        initialized
-    );
+    assert_eq!(read_saved(Some(reader)).await, initialized);
 
     let advance = format!("/progress/{novel}/advance");
+    let advance_progress = |user, body| request(&app, "POST", &advance, user, false, Some(body));
     assert_eq!(
-        request(
-            &app,
-            "POST",
-            &advance,
-            None,
-            false,
-            Some(json!({"current_chapter":2}))
-        )
-        .await
-        .0,
+        advance_progress(None, json!({"current_chapter":2})).await.0,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        request(
-            &app,
-            "POST",
-            &advance,
-            Some(outsider),
-            false,
-            Some(json!({"current_chapter":2}))
-        )
-        .await
-        .0,
+        advance_progress(Some(outsider), json!({"current_chapter":2}))
+            .await
+            .0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        request(
-            &app,
-            "POST",
-            &advance,
-            Some(reader),
-            false,
-            Some(json!({"current_chapter":2,"extra":true}))
-        )
-        .await
-        .0,
+        advance_progress(Some(reader), json!({"current_chapter":2,"extra":true}))
+            .await
+            .0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        request(
-            &app,
-            "POST",
-            &advance,
-            Some(reader),
-            false,
-            Some(json!({"current_chapter":11}))
-        )
-        .await
-        .0,
+        advance_progress(Some(reader), json!({"current_chapter":11}))
+            .await
+            .0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        request(
-            &app,
-            "POST",
-            &advance,
-            Some(reader),
-            false,
-            Some(json!({"current_chapter":8}))
-        )
-        .await
-        .0,
+        advance_progress(Some(reader), json!({"current_chapter":8}))
+            .await
+            .0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    let first = request(
-        &app,
-        "POST",
-        &advance,
-        Some(reader),
-        false,
-        Some(json!({"current_chapter":3})),
-    )
-    .await;
+    let first = advance_progress(Some(reader), json!({"current_chapter":3})).await;
     assert_eq!(first.0, StatusCode::OK);
     assert_eq!(first.1["current_chapter"], 3);
     let baseline_last_read_at: String = sqlx::query_scalar(
@@ -571,10 +518,7 @@ async fn next_source_routes_pin_canon_and_never_rewind_progress_or_expose_future
     .await
     .unwrap();
 
-    assert_eq!(
-        request(&saved_app, "GET", &saved, Some(reader), false, None).await,
-        first
-    );
+    assert_eq!(read_saved(Some(reader)).await, first);
     assert!(progress_repo
         .advance_chapter(reader, novel, 4, Some(3))
         .await
@@ -601,23 +545,10 @@ async fn next_source_routes_pin_canon_and_never_rewind_progress_or_expose_future
     .await
     .unwrap();
     assert_eq!(stale_snapshot, 4);
-    let before_rejection = request(
-        &app,
-        "GET",
-        &format!("/progress/{novel}"),
+    let before_rejection = read_progress().await.1;
+    let guarded_rejection = advance_progress(
         Some(reader),
-        false,
-        None,
-    )
-    .await
-    .1;
-    let guarded_rejection = request(
-        &app,
-        "POST",
-        &advance,
-        Some(reader),
-        false,
-        Some(json!({"current_chapter":5,"expected_current_chapter":3})),
+        json!({"current_chapter":5,"expected_current_chapter":3}),
     )
     .await;
     assert_eq!(guarded_rejection.0, StatusCode::CONFLICT);
@@ -625,19 +556,7 @@ async fn next_source_routes_pin_canon_and_never_rewind_progress_or_expose_future
         guarded_rejection.1["error"]["code"],
         "reading_progress_changed"
     );
-    assert_eq!(
-        request(
-            &app,
-            "GET",
-            &format!("/progress/{novel}"),
-            Some(reader),
-            false,
-            None
-        )
-        .await
-        .1,
-        before_rejection
-    );
+    assert_eq!(read_progress().await.1, before_rejection);
 
     sqlx::query("UPDATE reading_progress SET reader_identity='守门人', reader_identity_type='character'::identity_type, reader_character_id=$3 WHERE user_id=$1 AND novel_id=$2")
         .bind(reader)
@@ -659,23 +578,10 @@ async fn next_source_routes_pin_canon_and_never_rewind_progress_or_expose_future
     .await
     .unwrap();
     assert_eq!(identity_guard, (4, "character".into()));
-    let character_before = request(
-        &app,
-        "GET",
-        &format!("/progress/{novel}"),
+    let character_before = read_progress().await.1;
+    let character_rejection = advance_progress(
         Some(reader),
-        false,
-        None,
-    )
-    .await
-    .1;
-    let character_rejection = request(
-        &app,
-        "POST",
-        &advance,
-        Some(reader),
-        false,
-        Some(json!({"current_chapter":5,"expected_current_chapter":4})),
+        json!({"current_chapter":5,"expected_current_chapter":4}),
     )
     .await;
     assert_eq!(character_rejection.0, StatusCode::CONFLICT);
@@ -683,19 +589,7 @@ async fn next_source_routes_pin_canon_and_never_rewind_progress_or_expose_future
         character_rejection.1["error"]["code"],
         "reading_progress_changed"
     );
-    assert_eq!(
-        request(
-            &app,
-            "GET",
-            &format!("/progress/{novel}"),
-            Some(reader),
-            false,
-            None
-        )
-        .await
-        .1,
-        character_before
-    );
+    assert_eq!(read_progress().await.1, character_before);
     sqlx::query("UPDATE reading_progress SET reader_identity=NULL, reader_identity_type='self'::identity_type, reader_character_id=NULL WHERE user_id=$1 AND novel_id=$2")
         .bind(reader)
         .bind(novel)
@@ -755,25 +649,8 @@ async fn next_source_routes_pin_canon_and_never_rewind_progress_or_expose_future
         .unwrap();
 
     sqlx::query("UPDATE reading_progress SET reader_identity='自选名字', deviation_mode='remix' WHERE user_id=$1 AND novel_id=$2").bind(reader).bind(novel).execute(&pool).await.unwrap();
-    let identity = request(
-        &app,
-        "GET",
-        &format!("/progress/{novel}"),
-        Some(reader),
-        false,
-        None,
-    )
-    .await
-    .1;
-    let stale = request(
-        &app,
-        "POST",
-        &advance,
-        Some(reader),
-        false,
-        Some(json!({"current_chapter":2})),
-    )
-    .await;
+    let identity = read_progress().await.1;
+    let stale = advance_progress(Some(reader), json!({"current_chapter":2})).await;
     assert_eq!(stale.0, StatusCode::OK);
     assert_eq!(stale.1["current_chapter"], 3);
     for field in [
@@ -804,45 +681,15 @@ async fn next_source_routes_pin_canon_and_never_rewind_progress_or_expose_future
         .is_some_and(|error| error.code().is_some_and(|code| code == "55P03")));
     assert!(started.elapsed() < std::time::Duration::from_secs(6));
     blocker.rollback().await.unwrap();
-    let after_block = request(
-        &app,
-        "GET",
-        &format!("/progress/{novel}"),
-        Some(reader),
-        false,
-        None,
-    )
-    .await;
+    let after_block = read_progress().await;
     assert_eq!(after_block.1["current_chapter"], 3);
     let (a, b) = tokio::join!(
-        request(
-            &app,
-            "POST",
-            &advance,
-            Some(reader),
-            false,
-            Some(json!({"current_chapter":4}))
-        ),
-        request(
-            &app,
-            "POST",
-            &advance,
-            Some(reader),
-            false,
-            Some(json!({"current_chapter":5}))
-        ),
+        advance_progress(Some(reader), json!({"current_chapter":4})),
+        advance_progress(Some(reader), json!({"current_chapter":5})),
     );
     assert_eq!(a.0, StatusCode::OK);
     assert_eq!(b.0, StatusCode::OK);
-    let raced = request(
-        &app,
-        "GET",
-        &format!("/progress/{novel}"),
-        Some(reader),
-        false,
-        None,
-    )
-    .await;
+    let raced = read_progress().await;
     assert_eq!(raced.1["current_chapter"], 5);
     let url = format!("/internal/novels/{novel}/world-entry/1?source_extension=true&model_version=1&from_source_chapter=1&target_chapter=2");
     assert_eq!(
@@ -912,15 +759,7 @@ async fn next_source_routes_pin_canon_and_never_rewind_progress_or_expose_future
         request(&app, "GET", &url, Some(reader), true, None).await.0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    request(
-        &app,
-        "POST",
-        &advance,
-        Some(reader),
-        false,
-        Some(json!({"current_chapter":10})),
-    )
-    .await;
+    advance_progress(Some(reader), json!({"current_chapter":10})).await;
     let late = request(
         &app,
         "GET",

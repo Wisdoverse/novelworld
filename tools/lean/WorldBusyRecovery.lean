@@ -62,4 +62,50 @@ example :
     let confirmed := recoverBusy startup (some ⟨19, 1, 0, true⟩) true
     (finishBootstrap confirmed startup.view).view.recoverable = true := by decide
 
+def publishSource (cache : Cache) (confirmed : Revision) (current cachedSelf : Bool)
+    (freshProgress cachedProgress : Nat) : Cache :=
+  if current && cachedSelf && decide (cachedProgress ≤ freshProgress) then
+    recoverBusy cache (some confirmed) true
+  else cache
+
+theorem cancelled_read_cannot_readmit (cache : Cache) (old confirmed : Revision)
+    (freshProgress cachedProgress : Nat) (progressIsCurrent : cachedProgress ≤ freshProgress)
+    (worldIsCurrent : newer cache.view confirmed = false)
+    (turnSource entrySource : Nat) (advanced : turnSource < confirmed.source) :
+    let published := publishSource cache confirmed true true freshProgress cachedProgress
+    permitsAdmission false true (some turnSource) entrySource
+      (finishBootstrap published old).view.source = false := by
+  simpa [publishSource, progressIsCurrent,
+    cancelled_bootstrap_cannot_overwrite cache old confirmed worldIsCurrent] using
+    old_turn_cannot_admit_after_expansion (some turnSource) entrySource confirmed.source advanced
+
+theorem newer_progress_blocks_source_publication (cache : Cache) (confirmed : Revision)
+    (current cachedSelf : Bool) (freshProgress cachedProgress : Nat) (newer : freshProgress < cachedProgress) :
+    publishSource cache confirmed current cachedSelf freshProgress cachedProgress = cache := by
+  simp [publishSource, Nat.not_le_of_lt newer]
+
+theorem cached_character_blocks_source_publication (cache : Cache) (confirmed : Revision)
+    (current : Bool) (freshProgress cachedProgress : Nat) :
+    publishSource cache confirmed current false freshProgress cachedProgress = cache := by
+  simp [publishSource]
+
+example :
+    publishSource startup ⟨19, 2, 1, false⟩ true true 10 10 =
+      ⟨⟨19, 2, 1, false⟩, false⟩ := by decide
+
+example :
+    let retained : Cache := ⟨⟨19, 2, 1, false⟩, true⟩
+    permitsAdmission false true (some 1) 1 (finishBootstrap retained startup.view).view.source =
+      true := by decide
+
+-- The UTC calendar prefix orders whole seconds. A right-padded fraction is in nanoseconds.
+theorem utc_order (leftSecond rightSecond leftFraction rightFraction : Nat)
+    (leftBound : leftFraction < 1000000000) (rightBound : rightFraction < 1000000000) :
+    (leftSecond < rightSecond ∨
+      (leftSecond = rightSecond ∧ leftFraction < rightFraction)) ↔
+    leftSecond * 1000000000 + leftFraction < rightSecond * 1000000000 + rightFraction := by
+  omega
+
+example : 123100000 / 1000000 = 123100001 / 1000000 ∧ 123100000 < 123100001 := by decide
+
 end WorldBusyRecovery

@@ -215,6 +215,65 @@ describe('narrative error recovery', () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it.each(['turn', 'source', 'newer', 'active', 'projection', 'equal', 'other timeline', 'other reader', 'receipt source'] as const)(
+    'publishes a late foreground world by timeline revision: %s', async scenario => {
+      const timeline = (turn: number, entry: number, source?: number, id = 'player') => {
+        const view = worldTurnView(turn);
+        return {
+          ...view, player: { ...view.player, id },
+          session: { ...view.session, entry_context: { unlocked_through_chapter: entry },
+            source_context: source === undefined ? undefined : { unlocked_through_chapter: source } },
+        };
+      };
+      const turnId = worldTurnRequest.idempotencyKey;
+      const settled = timeline(2, 1, 2);
+      const late = scenario === 'turn' ? timeline(1, 1, 2)
+        : scenario === 'source' ? timeline(2, 1)
+        : scenario === 'newer' ? timeline(3, 1, 3)
+        : scenario === 'other reader' ? timeline(1, 1)
+        : scenario === 'other timeline' ? timeline(1, 1, undefined, 'replacement')
+        : scenario === 'active' ? { ...settled, recoverable_turn: { turn_id: turnId,
+          action: worldTurnRequest.action, expected_turn_number: 2 } }
+        : scenario === 'projection' ? { ...settled, journal: [{ turn_id: turnId, memory_projection_status: 'pending' }] }
+        : structuredClone(settled);
+      const foreground = deferred<{ data: typeof late }>();
+      const get = vi.spyOn(apiClient, 'get')
+        .mockResolvedValueOnce({ data: scenario === 'receipt source' ? settled : timeline(1, 1) })
+        .mockReturnValueOnce(foreground.promise)
+        .mockResolvedValueOnce({ data: { turn_id: turnId, status: 'failed' } })
+        .mockResolvedValueOnce({ data: scenario === 'receipt source' ? timeline(2, 1) : settled });
+      const post = vi.spyOn(apiClient, 'post');
+      const hook = renderHook(({ confirming }) => {
+        const world = useOpenWorld('novel', 'user');
+        const receipt = useWorldTurnConfirmation('novel', 'user', turnId, confirming);
+        return { world, visible: world.data, receipt };
+      }, { wrapper, initialProps: { confirming: false } });
+      const key = narrativeKeys.openWorld('novel');
+      await waitFor(() => expect(hook.result.current.world.isSuccess).toBe(true));
+      let refetch!: Promise<unknown>;
+      act(() => { refetch = hook.result.current.world.refetch(); });
+      await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+      hook.rerender({ confirming: true });
+      await waitFor(() => expect(hook.result.current.receipt.isSuccess).toBe(true));
+      expect(hook.result.current.receipt.data?.refreshedWorld).toEqual(scenario === 'receipt source' ? undefined : settled);
+      const published = queryClient.getQueryData(key);
+      expect(published).toEqual(settled);
+      if (scenario === 'other reader') {
+        queryClient.setQueryData(key, {
+          ...settled, player: { ...settled.player, user_id: 'other' },
+          world_state: { ...settled.world_state, user_id: 'other' },
+        });
+      }
+      await act(async () => { foreground.resolve({ data: late }); await refetch; });
+      const expected = scenario === 'turn' || scenario === 'source' || scenario === 'equal' ? published : late;
+      expect(queryClient.getQueryData(key)).toEqual(expected);
+      await waitFor(() => expect(hook.result.current.visible).toEqual(queryClient.getQueryData(key)));
+      if (expected === published) expect(queryClient.getQueryData(key)).toBe(published);
+      expect(get).toHaveBeenCalledTimes(4);
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     { status: 'in_progress' },
     { status: 'completed', memory_projection_status: 'pending' },
