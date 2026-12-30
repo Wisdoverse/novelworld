@@ -79,7 +79,7 @@ impl Drop for LocalHttp {
 }
 
 impl LocalHttp {
-    async fn start(
+    pub(super) async fn start(
         reply: impl Fn(&str, &Value) -> Option<(u16, &'static str, Vec<u8>)> + Send + Sync + 'static,
     ) -> Self {
         Self::start_with_delay(Duration::ZERO, reply).await
@@ -185,7 +185,7 @@ fn json_reply(value: Value) -> Option<(u16, &'static str, Vec<u8>)> {
     Some((200, "application/json", serde_json::to_vec(&value).unwrap()))
 }
 
-fn control_reply(path: &str, request: &Value) -> Option<(u16, &'static str, Vec<u8>)> {
+pub(super) fn control_reply(path: &str, request: &Value) -> Option<(u16, &'static str, Vec<u8>)> {
     if path.ends_with("/reserve") {
         let embedding = request["operation"] == "embedding";
         json_reply(
@@ -200,7 +200,7 @@ fn control_reply(path: &str, request: &Value) -> Option<(u16, &'static str, Vec<
     }
 }
 
-fn request() -> ChatRequest {
+pub(super) fn request() -> ChatRequest {
     ChatRequest::new(
         LlmOperation::SetupConnection,
         budget::profile().model.clone(),
@@ -210,7 +210,7 @@ fn request() -> ChatRequest {
     .thinking(false)
 }
 
-fn client(control: &LocalHttp, provider: &LocalHttp) -> LlmClient {
+pub(super) fn client(control: &LocalHttp, provider: &LocalHttp) -> LlmClient {
     let budget =
         BudgetClient::new(Binding::new(Uuid::new_v4()), &control.origin, TOKEN.into()).unwrap();
     LlmClient::diagnostic_test_client(Arc::new(budget), provider.origin.clone())
