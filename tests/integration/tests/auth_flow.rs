@@ -1,5 +1,6 @@
 mod common;
 
+use common::fixture_write;
 use common::{connect_test_pool, db_url};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::str::FromStr;
@@ -204,74 +205,20 @@ async fn account_erasure_fails_closed_cascades_owned_data_and_resets_final_setup
     let other_character_id = Uuid::new_v4();
     let turn_id = Uuid::new_v4();
     let node_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO novels (id, user_id, title, original_file_key, status) VALUES ($1, $2, 'Private novel', 'source.txt', 'ready')")
-        .bind(novel_id)
-        .bind(target.id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO chapters (id, novel_id, chapter_number, content) VALUES ($1, $2, 1, 'private source text')")
-        .bind(chapter_id)
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO chapter_chunks (chapter_id, chunk_index, content) VALUES ($1, 0, 'private source chunk')")
-        .bind(chapter_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "INSERT INTO novels (id, user_id, title, original_file_key, status) VALUES ($1, $2, 'Private novel', 'source.txt', 'ready')", novel_id, target.id);
+    fixture_write!(&pool, "INSERT INTO chapters (id, novel_id, chapter_number, content) VALUES ($1, $2, 1, 'private source text')", chapter_id, novel_id);
+    fixture_write!(&pool, "INSERT INTO chapter_chunks (chapter_id, chunk_index, content) VALUES ($1, 0, 'private source chunk')", chapter_id);
     for (id, name) in [
         (character_id, "Private Hero"),
         (other_character_id, "Private Friend"),
     ] {
-        sqlx::query("INSERT INTO characters (id, novel_id, name, avatar_url, avatar_status) VALUES ($1, $2, $3, 'https://provider.invalid/private.png', 'ready')")
-            .bind(id)
-            .bind(novel_id)
-            .bind(name)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture_write!(&pool, "INSERT INTO characters (id, novel_id, name, avatar_url, avatar_status) VALUES ($1, $2, $3, 'https://provider.invalid/private.png', 'ready')", id, novel_id, name);
     }
-    sqlx::query("INSERT INTO character_relationships (novel_id, from_character_id, to_character_id, relationship_type) VALUES ($1, $2, $3, 'friend')")
-        .bind(novel_id)
-        .bind(character_id)
-        .bind(other_character_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO character_memories (character_id, user_id, novel_id, layer, content) VALUES ($1, $2, $3, 'permanent', 'private memory')")
-        .bind(character_id)
-        .bind(target.id)
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO chat_turns (id, user_id, character_id, novel_id, request_fingerprint, world_revision, chapter_context, reader_identity_type, deviation_mode, status, lease_expires_at) VALUES ($1, $2, $3, $4, $5, $6, 1, 'self', 'canon', 'in_progress', NOW() + INTERVAL '1 minute')")
-        .bind(turn_id)
-        .bind(target.id)
-        .bind(character_id)
-        .bind(novel_id)
-        .bind(vec![7_u8; 32])
-        .bind(vec![8_u8; 32])
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO chat_messages (character_id, user_id, novel_id, role, content, chapter_context, turn_id) VALUES ($1, $2, $3, 'user', 'private message', 1, $4)")
-        .bind(character_id)
-        .bind(target.id)
-        .bind(novel_id)
-        .bind(turn_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO narrative_nodes (id, user_id, novel_id, chapter_number, description, choices) VALUES ($1, $2, $3, 1, 'private node', '[]')")
-        .bind(node_id)
-        .bind(target.id)
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "INSERT INTO character_relationships (novel_id, from_character_id, to_character_id, relationship_type) VALUES ($1, $2, $3, 'friend')", novel_id, character_id, other_character_id);
+    fixture_write!(&pool, "INSERT INTO character_memories (character_id, user_id, novel_id, layer, content) VALUES ($1, $2, $3, 'permanent', 'private memory')", character_id, target.id, novel_id);
+    fixture_write!(&pool, "INSERT INTO chat_turns (id, user_id, character_id, novel_id, request_fingerprint, world_revision, chapter_context, reader_identity_type, deviation_mode, status, lease_expires_at) VALUES ($1, $2, $3, $4, $5, $6, 1, 'self', 'canon', 'in_progress', NOW() + INTERVAL '1 minute')", turn_id, target.id, character_id, novel_id, vec![7_u8; 32], vec![8_u8; 32]);
+    fixture_write!(&pool, "INSERT INTO chat_messages (character_id, user_id, novel_id, role, content, chapter_context, turn_id) VALUES ($1, $2, $3, 'user', 'private message', 1, $4)", character_id, target.id, novel_id, turn_id);
+    fixture_write!(&pool, "INSERT INTO narrative_nodes (id, user_id, novel_id, chapter_number, description, choices) VALUES ($1, $2, $3, 1, 'private node', '[]')", node_id, target.id, novel_id);
     let transition = serde_json::json!({
         "schema_version": 1,
         "prompt_version": "test-v1",
@@ -283,51 +230,28 @@ async fn account_erasure_fails_closed_cascades_owned_data_and_resets_final_setup
         "location_changes": [],
         "thread_changes": []
     });
-    sqlx::query("INSERT INTO user_choices (user_id, novel_id, node_id, chapter_number, choice_index, choice_text, consequence, transition) VALUES ($1, $2, $3, 1, 0, 'private choice', 'private consequence', $4)")
-        .bind(target.id)
-        .bind(novel_id)
-        .bind(node_id)
-        .bind(transition)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
+    fixture_write!(&pool, "INSERT INTO user_choices (user_id, novel_id, node_id, chapter_number, choice_index, choice_text, consequence, transition) VALUES ($1, $2, $3, 1, 0, 'private choice', 'private consequence', $4)", target.id, novel_id, node_id, transition);
+    fixture_write!(
+        &pool,
         "INSERT INTO world_states (user_id, novel_id, state) VALUES ($1, $2, '{\"private\":true}')",
-    )
-    .bind(target.id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO user_novels (user_id, novel_id) VALUES ($1, $2)")
-        .bind(target.id)
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO player_chapters (user_id, novel_id, chapter_number, content, origin) VALUES ($1, $2, 1, 'private generated prose', 'choice')")
-        .bind(target.id)
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO canon_story_models (novel_id, model_version, schema_version, prompt_version, content) VALUES ($1, 1, 1, 'test-v1', '{\"private\":true}')")
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO reading_progress (user_id, novel_id) VALUES ($1, $2)")
-        .bind(target.id)
-        .bind(novel_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 day')")
-        .bind(target.id)
-        .bind("privacy-refresh-token")
-        .execute(&pool)
-        .await
-        .unwrap();
+        target.id,
+        novel_id
+    );
+    fixture_write!(
+        &pool,
+        "INSERT INTO user_novels (user_id, novel_id) VALUES ($1, $2)",
+        target.id,
+        novel_id
+    );
+    fixture_write!(&pool, "INSERT INTO player_chapters (user_id, novel_id, chapter_number, content, origin) VALUES ($1, $2, 1, 'private generated prose', 'choice')", target.id, novel_id);
+    fixture_write!(&pool, "INSERT INTO canon_story_models (novel_id, model_version, schema_version, prompt_version, content) VALUES ($1, 1, 1, 'test-v1', '{\"private\":true}')", novel_id);
+    fixture_write!(
+        &pool,
+        "INSERT INTO reading_progress (user_id, novel_id) VALUES ($1, $2)",
+        target.id,
+        novel_id
+    );
+    fixture_write!(&pool, "INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 day')", target.id, "privacy-refresh-token");
 
     let last_admin_cleanup = Arc::new(RecordingPrivacyCleanup::default());
     let handler = |privacy_cleanup: Arc<dyn PrivacyCleanupPort>| AuthHandler {
@@ -563,13 +487,13 @@ async fn test_refresh_token_lifecycle() {
     let token_str = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
     // Create user
-    sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')")
-        .bind(user_id)
-        .bind(format!("refresh_test_{}@test.com", user_id))
-        .bind("$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')",
+        user_id,
+        format!("refresh_test_{}@test.com", user_id),
+        "$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak"
+    );
 
     let repo = PgUserRepository::new(pool.clone(), CONFIG_KEY).unwrap();
     repo.save_refresh_token(&RefreshToken::new(user_id, token_str.clone(), 60))
@@ -593,11 +517,7 @@ async fn test_refresh_token_lifecycle() {
     assert_eq!(replacements, 1);
 
     // Cleanup
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
 }
 
 #[tokio::test]
@@ -608,39 +528,33 @@ async fn test_reading_progress_upsert() {
     let novel_id = Uuid::new_v4();
 
     // Setup
-    sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')")
-        .bind(user_id)
-        .bind(format!("progress_{}@test.com", user_id))
-        .bind("$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')",
+        user_id,
+        format!("progress_{}@test.com", user_id),
+        "$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak"
+    );
 
-    sqlx::query("INSERT INTO novels (id, user_id, title, status) VALUES ($1, $2, $3, 'ready')")
-        .bind(novel_id)
-        .bind(user_id)
-        .bind("Progress Test")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO novels (id, user_id, title, status) VALUES ($1, $2, $3, 'ready')",
+        novel_id,
+        user_id,
+        "Progress Test"
+    );
 
     // Create progress
-    sqlx::query(
-        "INSERT INTO reading_progress (id, user_id, novel_id, current_chapter, reader_identity_type, deviation_mode)
-         VALUES ($1, $2, $3, 1, 'self', 'canon')"
-    )
-    .bind(Uuid::new_v4()).bind(user_id).bind(novel_id)
-    .execute(&pool).await.unwrap();
+    fixture_write!(&pool, "INSERT INTO reading_progress (id, user_id, novel_id, current_chapter, reader_identity_type, deviation_mode)
+         VALUES ($1, $2, $3, 1, 'self', 'canon')", Uuid::new_v4(), user_id, novel_id);
 
     // Update chapter
-    sqlx::query(
+    fixture_write!(
+        &pool,
         "UPDATE reading_progress SET current_chapter = 5 WHERE user_id = $1 AND novel_id = $2",
-    )
-    .bind(user_id)
-    .bind(novel_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+        user_id,
+        novel_id
+    );
 
     let row: (i32,) = sqlx::query_as(
         "SELECT current_chapter FROM reading_progress WHERE user_id = $1 AND novel_id = $2",
@@ -653,11 +567,7 @@ async fn test_reading_progress_upsert() {
     assert_eq!(row.0, 5);
 
     // Cleanup
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
 }
 
 #[tokio::test]
@@ -668,21 +578,21 @@ async fn test_world_state_jsonb() {
     let novel_id = Uuid::new_v4();
 
     // Setup
-    sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')")
-        .bind(user_id)
-        .bind(format!("world_{}@test.com", user_id))
-        .bind("$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')",
+        user_id,
+        format!("world_{}@test.com", user_id),
+        "$2b$12$fakehashfakehashfakehashfakehashfakehashfakehashfak"
+    );
 
-    sqlx::query("INSERT INTO novels (id, user_id, title, status) VALUES ($1, $2, $3, 'ready')")
-        .bind(novel_id)
-        .bind(user_id)
-        .bind("World Test")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO novels (id, user_id, title, status) VALUES ($1, $2, $3, 'ready')",
+        novel_id,
+        user_id,
+        "World Test"
+    );
 
     // Create world state
     let state = serde_json::json!({
@@ -691,14 +601,14 @@ async fn test_world_state_jsonb() {
         "world_events": ["The dragon was defeated"]
     });
 
-    sqlx::query("INSERT INTO world_states (id, user_id, novel_id, state) VALUES ($1, $2, $3, $4)")
-        .bind(Uuid::new_v4())
-        .bind(user_id)
-        .bind(novel_id)
-        .bind(&state)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(
+        &pool,
+        "INSERT INTO world_states (id, user_id, novel_id, state) VALUES ($1, $2, $3, $4)",
+        Uuid::new_v4(),
+        user_id,
+        novel_id,
+        &state
+    );
 
     // Query JSONB
     let row: (serde_json::Value,) =
@@ -713,9 +623,5 @@ async fn test_world_state_jsonb() {
     assert_eq!(row.0["choices"][0]["choice"], "Fight");
 
     // Cleanup
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    fixture_write!(&pool, "DELETE FROM users WHERE id = $1", user_id);
 }

@@ -2117,11 +2117,11 @@ The authoritative PostgreSQL database is recoverable under the versioned policy 
 
 1. Deleting a user or a novel MUST write a durable erasure record in the same database
    transaction as the authoritative delete. The record's identifying payload is limited to
-   subject type and UUIDs (including the owning user UUID for novels); its operational
+   subject type and UUIDs (including the uploader UUID for a canonical novel); its operational
    bookkeeping fields — deletion time, retained-source marker, re-queue stamp — MUST NOT carry
    source text, message content, profile data, or credentials. Records MUST be written for
-   every deletion path including per-novel records under an account cascade and MUST survive
-   account and novel cascades.
+   every account and canonical-novel deletion path and MUST survive the deletion. Account
+   deletion removes the account's shelf and private state without deleting shared canonical novels.
 2. Erasure replay MUST run in the standard migration path before services start, MUST be
    idempotent across deployments, MUST remove any subject row matching an erasure record, and
    MUST re-queue the deterministic retained-source object key for an erased novel whose subject
@@ -2146,14 +2146,20 @@ The authoritative PostgreSQL database is recoverable under the versioned policy 
    complete a restore whose residual window — from the newest source's covered-through
    timestamp to the writes-stopped or declared-failure time — is non-empty. The only
    sanctioned continuation is attest-or-erase: every restored account not already covered by
-   a collected erasure record receives a retain-with-listed-novels or erase decision before
-   completion; an account covered by a collected record is the pre-decided fact replay
-   enforces — no decision may name it, and the restore records an automatic
-   `replayed` attestation row for it. Erasure records are written and replayed for every
-   erase-decided account and every unlisted novel before services start, and each decision or
-   `replayed` row is durably recorded in the restored database with subject identity,
-   decision, both residual-window bounds, the verified artifact digest inventory, an operator
-   identity string, and a timestamp. The deployment MUST NOT contain an undecided subject and
+   a collected account erasure record receives a decision to retain the account and its private
+   state subject to independent erasures, or to erase the account. Missing, duplicate, or
+   unknown account decisions MUST prevent completion. A decision MUST NOT name an account
+   covered by a collected account erasure record. Replay enforces that record. Restore records
+   an automatic `replayed` attestation row for each covered account in the restored data.
+   Erasure records are written and replayed for every erase-decided account before services
+   start. Collected canonical-novel erasures apply
+   independently of account decisions. In a disaster restore, the operator MUST establish
+   sufficient independent evidence of canonical-novel erasures in the residual window and
+   MUST keep services stopped if that evidence is incomplete. Account decisions cannot
+   establish completeness of canonical-novel erasure sources. Each decision or `replayed` row
+   is durably recorded with subject identity, decision, both residual-window bounds, the
+   verified artifact digest inventory, an operator
+   identity string, and a timestamp. The deployment MUST NOT contain an undecided account and
    MUST NOT serve any subject covered by a collected or decision-written erasure record. Every restore MUST, after verification passes and before services start, rotate the
    JWT secret and delete every persisted refresh token, so no pre-restore session survives.
    Replay and attest-or-erase MUST preserve the deletion-path invariants: removing the final
