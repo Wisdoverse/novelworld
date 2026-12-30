@@ -58,7 +58,7 @@ order and eligibility. It does not derive goal rotation, source evidence,
 or the successful-turn validation rules.
 
 Checked against `6083bc70b58dc56009f262a910fa3127bb7eba5e` for
-[`active_character_agents`](../../services/narrative-service/src/domain/entities/world_session.rs#L1488).
+[`active_character_agents`](https://github.com/Wisdoverse/novelworld/blob/6083bc70b58dc56009f262a910fa3127bb7eba5e/services/narrative-service/src/domain/entities/world_session.rs#L1488).
 The executable test checks explicit ordered prompt and event IDs for
 direct and goal targets, dead and overlapping candidates, and rotating
 goal fill. A fifth living actor is rejected by the parser, and stored
