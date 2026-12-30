@@ -179,6 +179,10 @@ missing static runtime hooks. Existing shared-schema debt is exact and visible,
 not a general allowlist; adding declared debt is a versioned policy change that
 must be justified in review.
 
+The Rust checker applies its unsafe and foreign ABI rule when collecting
+facts for Domain, Application, and Interface. The self-test exercises
+syntax and diagnostics. It does not execute the checked code.
+
 Nine existing migrations contain executable `DO` bodies that the conservative
 parser intentionally does not interpret. Each is an exact normalized full-file
 hash debt; any edit reopens the blocker. New or changed migrations must pass the
@@ -266,6 +270,8 @@ cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -
 The architecture self-test checks SQL from both branches of a conditional,
 SQL inside a macro, and an environment key inside `format!`. The configuration
 fixture expects `LAYER008` for a standalone function in `main.rs`.
+Rust snippet fixtures enable fact collection and state expected diagnostic
+counts at their assertions.
 
 Run `cargo test --locked -p novel-service --lib infrastructure::document::tests`
 after changing EPUB extraction or its renderer. The document tests cover
@@ -319,8 +325,9 @@ The `repository_contracts` suite uses PostgreSQL and a scripted model to check
 Canon checkpoint recovery through the import retry handler. It checks which
 requests are sent for valid and invalid current chunk and event grouping
 checkpoints. A repaired chunk survives a grouping failure and is reused on
-retry. Successful completion persists source evidence and removes the
-checkpoints. These finite histories use synthetic source and model responses.
+retry. The fixture waits for admission release before retrying. Successful
+completion persists source evidence and removes the checkpoints. These finite
+histories use synthetic source and model responses.
 
 Keep chapter, events, choice text, IDs, and timestamps explicit when seeding
 Narrative choice records for these tests.
@@ -479,6 +486,11 @@ legacy migration fixtures on disposable PostgreSQL.
 
 Use `raw_world_state` to inspect persisted JSON, including malformed fixtures.
 `world_state_row` uses `get_or_create` and returns a domain object.
+
+Run `cargo test --locked -p integration-tests --test repository_contracts
+production_repositories_match_fresh_schema -- --exact` against freshly migrated
+PostgreSQL. The chat cases check stale claims, rewind visibility, lease reclaim,
+and rollback on a duplicate message ID.
 
 Run retained-source replay checks with a loopback S3 fixture and the disposable
 PostgreSQL database below.
@@ -809,12 +821,19 @@ docker compose -f docker-compose.test.yml down -v
 ```
 
 Run both ignored `world_source_http` tests against freshly migrated PostgreSQL
-when changing next-source progress. The scenario covers saved reads through a
-separate read-only router and joins concurrent advances before checking progress.
+when changing source routes or next-source progress. Keep the public GET
+principals explicit and the missing-token internal GET separate. The tests
+cover saved reads through a separate read-only router and join concurrent
+advances before checking progress.
 
 Use [the shared PostgreSQL test setup](tests/integration/tests/common/mod.rs)
 for direct connections to the integration test database. Set the connection cap
 explicitly for each fresh pool. Use local setup for specialized connections.
+
+Run `cargo test --locked -p integration-tests --test repository_contracts
+community_series_consensus_preserves_consent_privacy_and_erasure -- --exact`
+against freshly migrated PostgreSQL. The fixture checks fresh suggestions
+after consent and membership changes, plus export and account erasure.
 
 For committed chat history, run `cargo test --locked -p integration-tests --test
 repository_contracts chat_history_is_scoped_by_the_committed_reader_identity`
@@ -822,6 +841,11 @@ against freshly migrated PostgreSQL. The fixture checks the exact prompt and
 paged history sequences against committed message pairs, including a rewind,
 reader identity, equal timestamps, and chapter-chat visibility for legacy
 and guarded clients. This verifies repository behavior.
+
+Run `cargo test --locked -p integration-tests --test repository_contracts
+narrative_node_first_writer_is_immutable_under_concurrent_and_repeated_save -- --exact`
+against freshly migrated PostgreSQL to check the single-choice node fixture.
+The same suite covers choice ordering, entry races, and the chat revision fence.
 
 The production-shaped development base uses PostgreSQL-backed cache mode and
 does not start Redis. To exercise the optional production Redis projection,

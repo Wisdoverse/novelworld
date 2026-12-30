@@ -2887,6 +2887,7 @@ impl NovelCommandHandler {
             info!(novel_id = %novel.id, "Extracting canonical story model");
             let chunks = canon_story_extractor::build_scan_plan(chapters)?;
             let user_id = claim.user_id;
+            let resolve = canon_story_extractor::character_reference_resolver(characters);
             let results = stream::iter(chunks.into_iter().enumerate())
                 .map(|(position, chunk)| {
                     let llm = self.llm.clone();
@@ -2895,15 +2896,13 @@ impl NovelCommandHandler {
                     let title = novel.title.clone();
                     let novel_id = novel.id;
                     let import_attempt = claim.attempt;
+                    let resolve = &resolve;
                     async move {
                         let chunk_index = i32::try_from(chunk.chunk_index)
                             .map_err(|_| anyhow::anyhow!("canon chunk index exceeds i32"))?;
                         let parse = |raw: &str| {
                             let mut extraction = canon_story_extractor::parse_chunk(raw, &chunk)?;
-                            canon_story_extractor::canonicalize_character_references(
-                                &mut extraction,
-                                characters,
-                            )?;
+                            resolve(&mut extraction)?;
                             Ok::<_, canon_story_extractor::CanonExtractionError>(extraction)
                         };
                         if let Some(checkpoint) = canon_repo

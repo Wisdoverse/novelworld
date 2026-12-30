@@ -208,6 +208,19 @@ bytes at return in both arms. The result supports this local decoder change.
 It does not measure storage, network, provider, or whole-turn performance.
 Use #1118 for the frozen inputs, measurements, and concrete equivalence checks.
 
+[ChoiceMaximum.lean](./ChoiceMaximum.lean) starts with each row's decoded
+chapter or exact error. The stock reference
+`17913b14f75c299566fb1937eec120bcf3a1ec3a` collects chapters before
+taking their maximum. The fold in `latest_choice_chapter` preserves the
+empty result, maximum, and first error, including after `i32::MAX`.
+Every position has a witness where skipping that row hides an error.
+The model preserves the choice, player, and session error order in
+`source_chapter_high_water` and visibility at every supplied saved chapter.
+JSON decoding, entry admission, and authority reads remain implementation
+checks.
+[World state methods](../../services/narrative-service/src/domain/entities/narrative_node.rs)
+and [#1122](https://github.com/Wisdoverse/novelworld/issues/1122).
+
 ## Player entry
 
 [ReaderEntry.lean](./ReaderEntry.lean) models the button and submit handler
@@ -279,6 +292,22 @@ cargo test --locked -p novel-service --lib application::handlers::reading_progre
 The command uses the merged matrix from #865. At the source sync revision,
 its cases are in `relationships_require_exact_full_progress_and_recheck_after_io`
 and `non_ready_novel_never_reads_or_exposes_relationships`.
+
+## Saved chapter on shelf reentry
+
+When a reader opens a route that selects a chapter automatically, the
+shared query client waits for that novel's pending writes and a successful,
+idle progress read. Settling a write invalidates the exact progress entry
+even when the reader is unmounted. A failed refresh offers Retry.
+
+[ReaderRecovery.lean](./ReaderRecovery.lean) models the [#1165](https://github.com/Wisdoverse/novelworld/issues/1165)
+decision under scoped pending writes, invalidation on acceptance before
+settlement, and a refresh that reads the confirmed chapter. The model
+checks that the selected chapter does not trigger a write against that
+same observation. An explicit Previous can still save a lower chapter.
+The [reentry tests](../../frontend/src/pages/reader/ui/ReaderProgressReentry.test.tsx)
+use one query client and stubbed HTTP. The model excludes independent
+clients, account switching, and navigation after selection.
 
 ## Existing-row initialization
 
