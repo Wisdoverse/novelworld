@@ -203,6 +203,9 @@ shelf-scoped matching cache/claims. Optional Laya inference remains a bounded
 HTTP adapter; explicit DeepSeek second opinions use a dedicated, non-Diagnostic
 operation with a durable single-dispatch claim and no retry or repair. Both
 paths provide suggestions only.
+Fresh suggestions derive their status from their reason. Replays keep their
+stored status and reason, mark the result as cached, and refresh any returned
+candidate after shelf checks.
 Migration 0033 permits a pending rules snapshot while preserving the immutable
 source identity and allowing only a one-time bind of a ready source template.
 Migration 0034 permits a null pending background and allows only a one-time

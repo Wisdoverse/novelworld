@@ -87,38 +87,27 @@ pub async fn run(pool: &PgPool, recipient: Uuid, donors: &[Uuid], source: Uuid) 
             .unwrap());
         donor_series.push(series.id);
     }
-    let uncertain = || SeriesSuggestionStatus::Uncertain;
-    assert_eq!(
+    let suggest_status = async || {
         handler
             .suggest_community(recipient, target)
             .await
             .unwrap()
-            .status,
-        uncertain()
-    );
+            .status
+    };
+    let set_contribution = async |user, series, enabled| {
+        handler
+            .set_contribution(user, series, enabled)
+            .await
+            .unwrap();
+    };
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Uncertain);
     for index in 0..2 {
-        handler
-            .set_contribution(donors[index], donor_series[index], true)
-            .await
-            .unwrap();
+        set_contribution(donors[index], donor_series[index], true).await;
         // Repeated opt-ins cannot fabricate independent support.
-        handler
-            .set_contribution(donors[index], donor_series[index], true)
-            .await
-            .unwrap();
+        set_contribution(donors[index], donor_series[index], true).await;
     }
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        uncertain()
-    );
-    handler
-        .set_contribution(donors[2], donor_series[2], true)
-        .await
-        .unwrap();
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Uncertain);
+    set_contribution(donors[2], donor_series[2], true).await;
     let result = handler.suggest_community(recipient, target).await.unwrap();
     assert_eq!(result.status, SeriesSuggestionStatus::Suggested);
     assert_eq!(result.method, SeriesMatchMethod::Community);
@@ -147,18 +136,8 @@ pub async fn run(pool: &PgPool, recipient: Uuid, donors: &[Uuid], source: Uuid) 
     assert!(exported
         .iter()
         .any(|r| r.kind == "world_series_contribution" && r.data["enabled"] == true));
-    handler
-        .set_contribution(donors[2], donor_series[2], false)
-        .await
-        .unwrap();
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        uncertain()
-    );
+    set_contribution(donors[2], donor_series[2], false).await;
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Uncertain);
     assert!(!exporter
         .export_user(donors[2])
         .try_collect::<Vec<_>>()
@@ -166,21 +145,11 @@ pub async fn run(pool: &PgPool, recipient: Uuid, donors: &[Uuid], source: Uuid) 
         .unwrap()
         .iter()
         .any(|r| r.kind == "world_series_contribution"));
-    handler
-        .set_contribution(donors[2], donor_series[2], true)
-        .await
-        .unwrap();
+    set_contribution(donors[2], donor_series[2], true).await;
 
     // Detachment and shelf removal change live evidence without a cache flush.
     assert!(repo.associate(donors[2], target, None).await.unwrap());
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        uncertain()
-    );
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Uncertain);
     repo.associate(donors[2], target, Some(donor_series[2]))
         .await
         .unwrap();
@@ -190,14 +159,7 @@ pub async fn run(pool: &PgPool, recipient: Uuid, donors: &[Uuid], source: Uuid) 
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        uncertain()
-    );
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Uncertain);
     sqlx::query("INSERT INTO user_novels (user_id, novel_id) VALUES ($1, $2)")
         .bind(donors[2])
         .bind(target)
@@ -216,34 +178,11 @@ pub async fn run(pool: &PgPool, recipient: Uuid, donors: &[Uuid], source: Uuid) 
     repo.associate(donors[3], target, Some(split))
         .await
         .unwrap();
-    handler
-        .set_contribution(donors[3], donor_series[3], true)
-        .await
-        .unwrap();
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        SeriesSuggestionStatus::Suggested
-    );
-    handler
-        .set_contribution(donors[3], split, true)
-        .await
-        .unwrap();
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        uncertain()
-    );
-    handler
-        .set_contribution(donors[3], split, false)
-        .await
-        .unwrap();
+    set_contribution(donors[3], donor_series[3], true).await;
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Suggested);
+    set_contribution(donors[3], split, true).await;
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Uncertain);
+    set_contribution(donors[3], split, false).await;
 
     // Consent authorization and series deletion serialize on the owning row.
     let mut deletion = pool.begin().await.unwrap();
@@ -284,27 +223,13 @@ pub async fn run(pool: &PgPool, recipient: Uuid, donors: &[Uuid], source: Uuid) 
             assert_eq!(exact.suggestion.unwrap().source_novel_id, source);
         }
     }
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        uncertain()
-    );
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Uncertain);
     sqlx::query("DELETE FROM novels WHERE id = ANY($1)")
         .bind(&overflow)
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        SeriesSuggestionStatus::Suggested
-    );
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Suggested);
 
     // Existing local series requires direct support for every current member.
     let own = handler
@@ -322,14 +247,7 @@ pub async fn run(pool: &PgPool, recipient: Uuid, donors: &[Uuid], source: Uuid) 
     repo.associate(recipient, extra, Some(own.id))
         .await
         .unwrap();
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        uncertain()
-    );
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Uncertain);
     for index in 0..3 {
         repo.associate(donors[index], extra, Some(donor_series[index]))
             .await
@@ -339,66 +257,28 @@ pub async fn run(pool: &PgPool, recipient: Uuid, donors: &[Uuid], source: Uuid) 
     assert_eq!(grouped.suggestion.unwrap().series_id, Some(own.id));
     repo.associate(recipient, extra, None).await.unwrap();
     // Two separate local candidates are ambiguous, regardless of ordering.
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        uncertain()
-    );
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Uncertain);
     repo.associate(recipient, extra, Some(own.id))
         .await
         .unwrap();
     repo.associate(recipient, target, Some(own.id))
         .await
         .unwrap();
-    handler
-        .set_contribution(recipient, own.id, true)
-        .await
-        .unwrap();
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        uncertain()
-    );
+    set_contribution(recipient, own.id, true).await;
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Uncertain);
     repo.associate(recipient, target, None).await.unwrap();
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        SeriesSuggestionStatus::Suggested
-    );
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Suggested);
     sqlx::query("UPDATE novels SET status = 'parsing'::novel_status WHERE id = $1")
         .bind(extra)
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        uncertain()
-    );
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Uncertain);
     sqlx::query("UPDATE novels SET status = 'ready'::novel_status WHERE id = $1")
         .bind(extra)
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!(
-        handler
-            .suggest_community(recipient, target)
-            .await
-            .unwrap()
-            .status,
-        SeriesSuggestionStatus::Suggested
-    );
+    assert_eq!(suggest_status().await, SeriesSuggestionStatus::Suggested);
     target
 }
