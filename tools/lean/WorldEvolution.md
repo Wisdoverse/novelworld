@@ -166,7 +166,7 @@ uses one fixed request context. Later authority checks at final commit
 are outside this loop. Exact replay of an already committed choice is
 outside the new generation loop.
 [The choice handler](../../services/narrative-service/src/application/handlers/mod.rs#L2747-L2953)
-and [its rejection-history test](../../services/narrative-service/src/toctou_tests.rs#L3164)
+and [its rejection-history test](../../services/narrative-service/src/toctou_tests.rs#L3142)
 exercise the distinction.
 
 ```bash
@@ -190,7 +190,7 @@ player and world at or above the observed source and turn. Saved progress
 must have the same scope and a valid chapter. The effect then cancels the
 exact progress, world and world-state reads before replacing any cache.
 [The confirmation hook](../../frontend/src/features/world-source/model/useWorldSourceProgression.ts)
-and [the world scope check](../../frontend/src/entities/narrative/api.ts#L103-L111)
+and [the world scope check](../../frontend/src/entities/narrative/api.ts#L104-L112)
 own these predicates.
 
 [WorldBusyRecovery.lean](WorldBusyRecovery.lean) covers the separate Busy

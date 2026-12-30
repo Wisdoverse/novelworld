@@ -8,6 +8,21 @@ use uuid::Uuid;
 use crate::domain::entities::memory::{Memory, MemoryLayer};
 use crate::domain::repositories::MemoryRepository;
 
+fn vector_literal(values: &[f32]) -> String {
+    use std::fmt::Write as _;
+
+    let mut literal = String::with_capacity((2 * values.len() + 1).max(2));
+    literal.push('[');
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            literal.push(',');
+        }
+        write!(literal, "{value}").expect("writing to a String cannot fail");
+    }
+    literal.push(']');
+    literal
+}
+
 #[derive(Debug, FromRow)]
 struct MemoryRow {
     id: Uuid,
@@ -136,16 +151,7 @@ impl MemoryRepository for PgMemoryRepository {
             .chapter_number
             .ok_or_else(|| anyhow::anyhow!("memory chapter_number is required"))?;
         validate_persona_provenance(memory, chapter_number)?;
-        // Format embedding as pgvector text literal when present
-        let embedding_str: Option<String> = memory.embedding.as_ref().map(|emb| {
-            format!(
-                "[{}]",
-                emb.iter()
-                    .map(|f| f.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        });
+        let embedding_str = memory.embedding.as_deref().map(vector_literal);
 
         sqlx::query(
             r#"
@@ -291,15 +297,7 @@ impl MemoryRepository for PgMemoryRepository {
         max_chapter: i32,
         limit: usize,
     ) -> Result<Vec<Memory>> {
-        // Format the embedding vector as a pgvector-compatible string literal: [0.1,0.2,...]
-        let embedding_str = format!(
-            "[{}]",
-            embedding
-                .iter()
-                .map(|f| f.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        let embedding_str = vector_literal(embedding);
 
         let rows = sqlx::query_as::<_, MemoryRow>(
             r#"
@@ -337,5 +335,36 @@ impl MemoryRepository for PgMemoryRepository {
         .await?;
 
         Ok(rows.into_iter().map(Memory::from).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vector_literal;
+
+    #[test]
+    fn vector_literal_matches_original_display_bytes() {
+        assert_eq!(vector_literal(&[]), "[]");
+        assert_eq!(vector_literal(&[0.0, -0.0, 1.25]), "[0,-0,1.25]");
+
+        for sign in [0, 1 << 31] {
+            for exponent in 0..=255 {
+                let values = [0, 1, 0x40_0000, 0x7f_ffff]
+                    .map(|mantissa| f32::from_bits(sign | (exponent << 23) | mantissa));
+                let expected = format!(
+                    "[{}]",
+                    values
+                        .iter()
+                        .map(|value| value.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                assert_eq!(
+                    vector_literal(&values).as_bytes(),
+                    expected.as_bytes(),
+                    "sign {sign:#x}, exponent {exponent}"
+                );
+            }
+        }
     }
 }

@@ -38,6 +38,27 @@ cargo test --locked -p gateway --bin gateway metrics::tests::http_methods_and_pa
 cargo test --locked -p gateway --bin gateway metrics::tests::request_metrics_match_overlapping_request_histories -- --exact
 ```
 
+## Gateway readiness
+
+The readiness model in [OpsGateway.lean](OpsGateway.lean) follows
+[cache selection and publication](../../gateway/src/main.rs#L45-L84) and the
+[readiness response](../../gateway/src/main.rs#L218-L262) at
+`b47a6dc26a68e5386237a7f5f048e73d27228aac`. It proves the four-bit
+conjunction, selection before and at expiry, and the sample-age distinction.
+The witness changes one dependency inside the cache lifetime while the
+response still reports healthy. The model assumes a monotonic clock and a
+serialized cache decision supplied with a complete refresh. It abstracts the
+mutex, cancellation scheduling, HTTP calls, and reachability at response time.
+The Gateway tests exercise the real router over all masks and poll a
+canceled refresh without publishing it.
+Fresh-hit checks assume adjacent calls occur within one cache lifetime.
+The expiry checks backdate the cached timestamp.
+
+```bash
+cargo test --locked -p gateway --bin gateway authz_matrix_tests::readiness_routes_report_every_dependency_mask -- --exact
+cargo test --locked -p gateway --bin gateway observability_tests::readiness_cache_tracks_snapshot_age_and_canceled_refresh -- --exact
+```
+
 ## Local embedding prestart
 
 [Local embedding prestart](./LocalProbe.md) describes the retry model and

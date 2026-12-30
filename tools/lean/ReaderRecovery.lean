@@ -32,6 +32,8 @@ structure Snapshot where
   updatedAt : Int
   active : Option Request := none
   journal : List JournalEntry := []
+  playerId : Nat := 0
+  effectiveSource : Nat := 0
   deriving DecidableEq, Repr
 
 def pendingFromView (s : Snapshot) : Option Request :=
@@ -52,6 +54,14 @@ def view (entry : Option Cache) : Option Snapshot := entry.bind Cache.view
 def inScope (s : Snapshot) (scope : Scope) : Bool :=
   scope.user != 0 && s.player == scope && s.world == scope
 
+def sameTimeline (cached incoming : Snapshot) : Bool :=
+  inScope cached incoming.player && inScope incoming incoming.player &&
+    cached.playerId != 0 && cached.playerId == incoming.playerId
+
+def regresses (cached incoming : Snapshot) : Bool :=
+  sameTimeline cached incoming &&
+    decide (incoming.turn < cached.turn ∨ incoming.effectiveSource < cached.effectiveSource)
+
 structure RefreshResult where
   cached : Option Snapshot
   refreshed : Option Snapshot := none
@@ -65,6 +75,7 @@ def publish (scope : Scope) (before current : Option Cache) (fresh : Snapshot) :
       if !inScope fresh scope || !inScope cached scope
           || some cached.objectId != (view before).map Snapshot.objectId
           || (current.map Cache.updateCount != before.map Cache.updateCount && rawUnresolved cached)
+          || regresses cached fresh
           || decide (fresh.turn < cached.turn ∨ fresh.updatedAt < cached.updatedAt) then keep
       else ⟨some fresh, some fresh⟩
 
@@ -246,7 +257,7 @@ theorem old_401_keeps_session {s : Session} (different : r.bearer ≠ s.access) 
 
 def readerScope : Scope := ⟨2, 8⟩
 def pending : Request := ⟨13, 4, some 2⟩
-def idleView : Snapshot := ⟨5, readerScope, readerScope, 4, 17, none, []⟩
+def idleView : Snapshot := ⟨5, readerScope, readerScope, 4, 17, none, [], 0, 0⟩
 def activeView : Snapshot := { idleView with objectId := 6, active := some pending }
 def regeneratedIdle : Snapshot := { idleView with objectId := 7 }
 def confirmedFailure : Confirmation := ⟨13, .failed, none⟩
@@ -283,5 +294,30 @@ example : confirmedClear readerScope activeView pending ⟨confirmedFailure, som
     = false := by decide
 example : afterPost (some pending) 13 (.http 503 .other) = some pending := by decide
 example : locked false none (afterPost (some pending) 13 (.http 422 .other)) = false := by decide
+
+def publishForeground (cached incoming : Snapshot) : Snapshot :=
+  if regresses cached incoming then cached else incoming
+
+theorem foreground_revision_is_monotone (cached incoming : Snapshot)
+    (same : sameTimeline cached incoming = true) :
+    let published := publishForeground cached incoming
+    cached.turn ≤ published.turn ∧ cached.effectiveSource ≤ published.effectiveSource := by
+  by_cases older : incoming.turn < cached.turn ∨ incoming.effectiveSource < cached.effectiveSource
+  · simp [publishForeground, regresses, same, older]
+  · have intended := not_or.mp older
+    simp [publishForeground, regresses, same, older,
+      Nat.le_of_not_gt intended.1, Nat.le_of_not_gt intended.2]
+
+theorem equal_revision_can_change_recovery (cached incoming : Snapshot)
+    (turn : cached.turn = incoming.turn) (source : cached.effectiveSource = incoming.effectiveSource) :
+    publishForeground cached incoming = incoming := by
+  simp [publishForeground, regresses, turn, source]
+
+theorem receipt_does_not_report_regressed_source
+    (cached : view current = some snapshot)
+    (same : sameTimeline snapshot fresh = true)
+    (older : fresh.effectiveSource < snapshot.effectiveSource) :
+    publish scope before current fresh = ⟨some snapshot, none⟩ := by
+  simp [publish, cached, regresses, same, older]
 
 end ReaderRecovery
