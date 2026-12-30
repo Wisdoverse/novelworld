@@ -82,4 +82,50 @@ theorem chunks_bounded (size : Nat) (positive : 0 < size) (xs : List α) :
 termination_by xs.length
 decreasing_by simp; omega
 
+private theorem encoded_bytes_at_most_four_per_scalar (widths : List Nat)
+    (bounded : ∀ width ∈ widths, width ≤ 4) :
+    widths.sum ≤ 4 * widths.length := by
+  induction widths with
+  | nil => simp
+  | cons width rest ih =>
+    have head := bounded width (by simp)
+    have tail := ih (fun w mem => bounded w (by simp [mem]))
+    simp only [List.sum_cons, List.length_cons]
+    omega
+
+/-- Each list entry is the encoded width of one scalar in a trimmed section. -/
+theorem borrowed_cutoff (widths : List Nat) (bounded : ∀ width ∈ widths, width ≤ 4) :
+    (400 < widths.sum ∨ widths[100]?.isSome = true) ↔ 100 < widths.length := by
+  have cap := encoded_bytes_at_most_four_per_scalar widths bounded
+  by_cases long : 100 < widths.length
+  · simp [long]
+  · have bytes : ¬400 < widths.sum := by omega
+    simp [long, bytes]
+
+def windows (eof start : Nat) : List Nat → List (Nat × Nat)
+  | [] => [(start, eof)]
+  | next :: rest => (start, next) :: windows eof next rest
+
+theorem windows_eq_adjacent (eof start : Nat) (rest : List Nat) :
+    windows eof start rest = (start :: rest).zip (rest ++ [eof]) := by
+  induction rest generalizing start with
+  | nil => rfl
+  | cons next rest ih => simp [windows, ih]
+
+def headingRule (keep : (Nat × Nat) → Bool) (eof : Nat) :
+    List Nat → Option (List (Nat × Nat))
+  | first :: second :: rest => some ((windows eof first (second :: rest)).filter keep)
+  | _ => none
+
+theorem headingRule_wins_iff_two (keep : (Nat × Nat) → Bool) (eof : Nat)
+    (starts : List Nat) : (headingRule keep eof starts).isSome = true ↔ 2 ≤ starts.length := by
+  cases starts with
+  | nil => simp [headingRule]
+  | cons first tail =>
+    cases tail with
+    | nil => simp [headingRule]
+    | cons second rest => simp [headingRule]
+
+example : headingRule (fun _ => false) 20 [0, 10] = some [] := by decide
+
 end ChapterSplit
