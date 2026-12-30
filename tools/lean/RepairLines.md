@@ -28,3 +28,19 @@ lean -j1 -DwarningAsError=true tools/lean/RepairLines.lean
 cargo test --locked -p novel-service --lib repair_preserves_displayed_bytes_and_ordered_parts
 cargo test --locked -p novel-service --lib repair_rejects_invalid_requests_before_short_content
 ```
+
+## Consume completed repairs in chapter order
+
+`consume_matches_lookup` assumes successful collection produced the same
+split groups. The repair plan and source traversal each use distinct
+chapter indices. Consuming each group once preserves the values and order
+of split parts and untouched chapters. The repeated-index example shows
+when consumption and lookup differ.
+[Stock repair loop](https://github.com/Wisdoverse/novelworld/blob/a28b05934e0477569a60d52ee6d105cf5b2eed0e/services/novel-service/src/application/handlers/mod.rs#L2595)
+and [repair plan](https://github.com/Wisdoverse/novelworld/blob/a28b05934e0477569a60d52ee6d105cf5b2eed0e/services/novel-service/src/domain/services/chapter_boundary_detector.rs#L28).
+
+Completion order, error selection, allocation counts, and the fenced
+write belong to the executable comparison in
+[#1195](https://github.com/Wisdoverse/novelworld/issues/1195). Run
+`boundary_repair_budget_protects_durable_chapters_and_lore_chunks` against
+disposable PostgreSQL to check the write and budget behavior.
