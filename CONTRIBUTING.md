@@ -267,6 +267,11 @@ The architecture self-test checks SQL from both branches of a conditional,
 SQL inside a macro, and an environment key inside `format!`. The configuration
 fixture expects `LAYER008` for a standalone function in `main.rs`.
 
+Run `cargo test --locked -p novel-service --lib infrastructure::document::tests`
+after changing EPUB extraction or its renderer. The document tests cover
+English and Chinese chapter text in spine order, repeated spine resources,
+malformed EPUBs, and archive and expanded-text limits.
+
 Run `cargo test --locked -p novel-service --test canon_grounding_auth` to
 check authorization status and cache headers on Novel routes. Compare
 Content-Type and exact response bytes when changing an HTTP error.
@@ -464,6 +469,11 @@ In `repository_contracts`, use `insert_test_user` for standard user setup.
 Use `delete_fixture_user` for terminal teardown
 of one fixture user. Keep deletions that exercise product behavior and any
 deletion followed by another operation explicit.
+
+Use `fixture_write!` for standalone successful fixture INSERT, UPDATE, and
+DELETE statements on a named pool. Pass the pool, SQL literal, and bind
+values in order. Keep reads, transaction writes, and statements whose results
+or errors are checked as explicit SQLx calls.
 
 Use `raw_world_state` to inspect persisted JSON, including malformed fixtures.
 `world_state_row` uses `get_or_create` and returns a domain object.
@@ -746,10 +756,21 @@ It does not prove that a feature has the correct semantic owner, that runtime
 loading succeeds, or that user-visible behavior is correct; type, unit, build,
 and applicable browser gates remain required.
 
+After a change to `frontend/Dockerfile` runtime packages, identify the
+Alpine branch of the pinned runtime image. Check every direct package pin
+against that branch's `x86_64` and `aarch64` indexes. Run the full package
+installation from the pinned image. Verify the installed versions and the
+libc dependency. Run `nginx -t` in the resulting frontend image. Run the
+existing [Production Compose Smoke](.github/workflows/ci.yml) gate.
+
 Run `pnpm test PlayerEntryForm` to check the original-player form with
 `requestSubmit()`. The component tests inspect the exact callback payload and
 verify that blocked forms make no callback. The template and submit mutations
 are mocked. Browser checks cover the player entry flow against scripted routes.
+
+Run `pnpm test ChatPanel` to check history across chapter, novel, and reader
+identity changes. Use a fresh panel element for each render and rerender.
+Set the separate history permission only in cases that exercise it.
 
 The App route tests cover the signed-out home start action, `/register`, and
 `/login` in English and Simplified Chinese. Preload the real pages during
@@ -760,7 +781,10 @@ selection and initial mode in jsdom.
 
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
 changes. Wait for mounted toast and chat entry states before accessibility or
-geometry checks. Check transient notices through scan completion.
+geometry checks. In one chat poll sample, require CSS visibility, positive
+width and height, opacity one, and an absent or identity transform. The poll
+establishes readiness only at the accepted observation. Check transient notices
+through scan completion.
 
 Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:

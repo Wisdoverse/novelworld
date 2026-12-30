@@ -101,6 +101,37 @@ example : retry .streamingSetup false 0 .other = .wait 1 ∧
 -- A late poll sees a ready child and an expired timeout. No strict deadline follows.
 example : sleepPoll 300 299 301 = .overrunPossible := by decide
 
+-- A ready sleep still leaves the exhausted allowance decision to the chat loop.
+def guardedSleepPoll (budgeted allowanceExhausted : Bool) (deadline wake now : Nat) :
+    Option Poll :=
+  if now < wake then some (sleepPoll deadline wake now)
+  else if allowanceExhausted then none
+  else if budgeted then some (sleepPoll deadline wake now)
+  else if now < deadline then some .dispatch else some .timeout
+
+theorem ordinary_ready_retry_at_expiry {deadline wake now : Nat}
+    (ready : wake ≤ now) (expired : deadline ≤ now) :
+    guardedSleepPoll false false deadline wake now = some .timeout := by
+  simp [guardedSleepPoll, Nat.not_lt.mpr ready, Nat.not_lt.mpr expired]
+
+theorem ordinary_ready_retry_before_expiry {deadline wake now : Nat}
+    (ready : wake ≤ now) (timely : now < deadline) :
+    guardedSleepPoll false false deadline wake now = some .dispatch := by
+  simp [guardedSleepPoll, Nat.not_lt.mpr ready, timely]
+
+theorem ready_retry_preserves_allowance (budgeted : Bool) {deadline wake now : Nat}
+    (ready : wake ≤ now) :
+    guardedSleepPoll budgeted true deadline wake now = none := by
+  simp [guardedSleepPoll, Nat.not_lt.mpr ready]
+
+theorem budgeted_retry_with_allowance_preserves_poll (deadline wake now : Nat) :
+    guardedSleepPoll true false deadline wake now = some (sleepPoll deadline wake now) := by
+  by_cases pending : now < wake <;> simp [guardedSleepPoll, pending]
+
+example : guardedSleepPoll false false 250 250 250 = some .timeout := by decide
+example : guardedSleepPoll false true 250 1000 1002 = none := by decide
+example : guardedSleepPoll true false 250 1000 1002 = some .overrunPossible := by decide
+
 -- Integer samples stand for exact microseconds. Reporting is separate from admission.
 def projectionObservation (report : Nat → Nat) (deadline observed : Nat)
     (saved : Bool) : Option Nat :=
