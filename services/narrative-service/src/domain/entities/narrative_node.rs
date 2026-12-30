@@ -806,9 +806,7 @@ impl WorldState {
             .into_iter()
             .flatten()
             .rev()
-            .filter_map(parse_world_history_item)
-            .filter(|event| event.actor_character_ids.contains(&character_id))
-            .map(|event| bounded_world_history_item(event, character_id))
+            .filter_map(|value| parse_world_history_item(value, character_id))
             .take(MAX_CHARACTER_RECENT_EVENTS)
             .collect::<Vec<_>>()
             .into_iter()
@@ -902,23 +900,45 @@ impl WorldState {
     }
 }
 
-fn parse_world_history_item(value: &serde_json::Value) -> Option<WorldHistoryItem> {
+fn parse_world_history_item(
+    value: &serde_json::Value,
+    character_id: Uuid,
+) -> Option<WorldHistoryItem> {
     let object = value.as_object()?;
     if object.get("origin")?.as_str()? != "player" {
         return None;
     }
+    let id = object.get("id")?.as_str()?;
+    let turn_id = Uuid::parse_str(object.get("turn_id")?.as_str()?).ok()?;
+    let turn_number = object.get("turn_number")?.as_i64()?;
+    let world_time = object.get("world_time")?.as_i64()?;
+    let summary = object.get("summary")?.as_str()?;
+    let location_id = object
+        .get("location_id")
+        .and_then(serde_json::Value::as_str);
+    let mut actors = [character_id; MAX_CHARACTER_CONTEXT_REFERENCES];
+    let mut kept = 1;
+    let mut witnessed = false;
+    for actor in object.get("actor_character_ids")?.as_array()? {
+        let actor = Uuid::deserialize(actor).ok()?;
+        if actor == character_id {
+            witnessed = true;
+        } else if kept < actors.len() {
+            actors[kept] = actor;
+            kept += 1;
+        }
+    }
+    if !witnessed {
+        return None;
+    }
     Some(WorldHistoryItem {
-        id: object.get("id")?.as_str()?.to_owned(),
-        turn_id: Uuid::parse_str(object.get("turn_id")?.as_str()?).ok()?,
-        turn_number: object.get("turn_number")?.as_i64()?,
-        world_time: object.get("world_time")?.as_i64()?,
-        summary: object.get("summary")?.as_str()?.to_owned(),
-        actor_character_ids: serde_json::from_value(object.get("actor_character_ids")?.clone())
-            .ok()?,
-        location_id: object
-            .get("location_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
+        id: id.to_owned(),
+        turn_id,
+        turn_number,
+        world_time,
+        summary: leading_chars(summary, MAX_CHARACTER_CONTEXT_TEXT_CHARS),
+        actor_character_ids: actors[..kept].to_vec(),
+        location_id: location_id.map(str::to_owned),
     })
 }
 
@@ -932,12 +952,6 @@ fn bounded_character_goal(
         MAX_CHARACTER_CONTEXT_SOURCE_CHAPTERS,
     );
     goal
-}
-
-fn bounded_world_history_item(mut event: WorldHistoryItem, character_id: Uuid) -> WorldHistoryItem {
-    event.summary = leading_chars(&event.summary, MAX_CHARACTER_CONTEXT_TEXT_CHARS);
-    event.actor_character_ids = bounded_character_ids(&event.actor_character_ids, character_id);
-    event
 }
 
 fn bounded_canonical_event(
@@ -1168,6 +1182,42 @@ mod causality_tests {
 
         assert_eq!(state.latest_choice_chapter().unwrap(), Some(4));
         assert_eq!(state.source_chapter_high_water().unwrap(), Some(4));
+    }
+
+    #[test]
+    fn world_history_actor_projection_matches_full_decode() {
+        use serde_json::json;
+
+        let viewer = Uuid::from_u128(0xabc);
+        let others = [1, 1, 2, 3, 4].map(Uuid::from_u128);
+        let mut event = json!({
+            "origin": "player", "id": "event", "turn_id": viewer,
+            "turn_number": 1, "world_time": 1, "summary": "A witnessed event",
+        });
+        for position in 0..=others.len() + 1 {
+            let mut actors: Vec<_> = others.into_iter().map(|id| json!(id)).collect();
+            if position <= actors.len() {
+                actors.insert(
+                    position,
+                    json!(viewer.simple().to_string().to_ascii_uppercase()),
+                );
+            }
+            for tail in [None, Some(json!(viewer)), Some(json!("malformed uuid"))] {
+                event["actor_character_ids"] =
+                    json!(actors.iter().cloned().chain(tail).collect::<Vec<_>>());
+                let expected =
+                    serde_json::from_value::<Vec<Uuid>>(event["actor_character_ids"].clone())
+                        .ok()
+                        .filter(|ids| ids.contains(&viewer))
+                        .map(|ids| bounded_character_ids(&ids, viewer));
+                assert_eq!(
+                    parse_world_history_item(&event, viewer).map(|event| event.actor_character_ids),
+                    expected,
+                    "viewer position {position}, actors {}",
+                    event["actor_character_ids"],
+                );
+            }
+        }
     }
 
     fn check_choice_thread_history(legacy: bool) {

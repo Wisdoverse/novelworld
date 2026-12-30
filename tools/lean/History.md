@@ -109,6 +109,22 @@ canonicalizes the existing stored bytes. Creation time, embedding, and
 persona metadata are outside the comparison. A missing row fails even after
 a conflict, and malformed bytes cannot match a valid canonical payload.
 
+## Witnessed actor projection
+
+[WitnessActors.lean](./WitnessActors.lean) compares the full actor decode
+at `17913b14f75c299566fb1937eec120bcf3a1ec3a` with the bounded actor pass
+in `parse_world_history_item`. The inputs are decoded UUIDs or failures. The pass returns the viewer
+first and retains up to three other IDs in source order, including
+duplicates. It rejects a malformed ID at any position, even after
+the retained list is full.
+[Narrative world state](../../services/narrative-service/src/domain/entities/narrative_node.rs)
+
+The registered local comparison measured median paired thread CPU ratios
+of 0.662 for `sparse4-behind1024` and 0.665 for `unseen1024`. Both won
+24 of 24 pairs and reduced allocation requests and requested bytes.
+The trial measures context projection from preloaded state.
+[#1175](https://github.com/Wisdoverse/novelworld/issues/1175)
+
 ## Required stored values
 
 [HistoryShapes.lean](./HistoryShapes.lean) covers the state and projection
