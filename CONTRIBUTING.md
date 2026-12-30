@@ -318,8 +318,9 @@ The `repository_contracts` suite uses PostgreSQL and a scripted model to check
 Canon checkpoint recovery through the import retry handler. It checks which
 requests are sent for valid and invalid current chunk and event grouping
 checkpoints. A repaired chunk survives a grouping failure and is reused on
-retry. Successful completion persists source evidence and removes the
-checkpoints. These finite histories use synthetic source and model responses.
+retry. The fixture waits for admission release before retrying. Successful
+completion persists source evidence and removes the checkpoints. These finite
+histories use synthetic source and model responses.
 
 Keep chapter, events, choice text, IDs, and timestamps explicit when seeding
 Narrative choice records for these tests.
