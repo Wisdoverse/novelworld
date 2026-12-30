@@ -4957,26 +4957,21 @@ async fn production_repositories_match_fresh_schema() {
             .await
             .unwrap();
     assert_eq!(stored_world_revision, claim.world_revision);
-    let user_message = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "user".into(),
-        "Hello".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(claim.id);
-    let character_message = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "character".into(),
-        "Welcome".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(claim.id);
+    let chat_message_pair = |turn_id, chapter, user_text: &str, reply: &str| {
+        [("user", user_text), ("character", reply)].map(|(role, text)| {
+            ChatMessage::new(
+                user_id,
+                character_id,
+                novel_id,
+                role.into(),
+                text.into(),
+                Some("Reader".into()),
+                Some(chapter),
+            )
+            .with_turn_id(turn_id)
+        })
+    };
+    let [user_message, character_message] = chat_message_pair(claim.id, 1, "Hello", "Welcome");
     let before_fence = acknowledged("chat");
     let stale_revision_claim = ChatTurnClaim {
         world_revision: [2; 32],
@@ -4991,13 +4986,16 @@ async fn production_repositories_match_fresh_schema() {
         )
         .await
         .is_err());
-    let (pre_commit_status, pre_commit_messages): (String, i64) = sqlx::query_as(
-        "SELECT status, (SELECT COUNT(*) FROM chat_messages WHERE turn_id = $1) FROM chat_turns WHERE id = $1",
-    )
-    .bind(claim.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let chat_status_and_count = async |turn_id| -> (String, i64) {
+        sqlx::query_as(
+            "SELECT status, (SELECT COUNT(*) FROM chat_messages WHERE turn_id = $1) FROM chat_turns WHERE id = $1",
+        )
+        .bind(turn_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let (pre_commit_status, pre_commit_messages) = chat_status_and_count(claim.id).await;
     assert_eq!(pre_commit_status, "in_progress");
     assert_eq!(pre_commit_messages, 0);
     assert_eq!(acknowledged("chat"), before_fence);
@@ -5007,13 +5005,7 @@ async fn production_repositories_match_fresh_schema() {
         .await
         .unwrap();
 
-    let (completed_chat, message_count): (String, i64) = sqlx::query_as(
-        "SELECT status, (SELECT COUNT(*) FROM chat_messages WHERE turn_id = $1) FROM chat_turns WHERE id = $1",
-    )
-    .bind(claim.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (completed_chat, message_count) = chat_status_and_count(claim.id).await;
     assert_eq!((completed_chat.as_str(), message_count), ("completed", 2));
     assert_eq!(acknowledged("chat") - before_commit, 1);
 
@@ -5090,26 +5082,12 @@ async fn production_repositories_match_fresh_schema() {
         BeginChatTurn::Acquired { attempt, .. } => attempt,
         result => panic!("unexpected future turn reservation: {result:?}"),
     };
-    let future_user_message = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "user".into(),
-        "Ask about the future".into(),
-        Some("Reader".into()),
-        Some(3),
-    )
-    .with_turn_id(future_claim.id);
-    let future_character_message = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "character".into(),
-        "A future spoiler".into(),
-        Some("Reader".into()),
-        Some(3),
-    )
-    .with_turn_id(future_claim.id);
+    let [future_user_message, future_character_message] = chat_message_pair(
+        future_claim.id,
+        3,
+        "Ask about the future",
+        "A future spoiler",
+    );
     let before_future = acknowledged("chat");
     chat_repo
         .complete_turn(
@@ -5120,13 +5098,7 @@ async fn production_repositories_match_fresh_schema() {
         )
         .await
         .unwrap();
-    let (future_status, future_messages): (String, i64) = sqlx::query_as(
-        "SELECT status, (SELECT COUNT(*) FROM chat_messages WHERE turn_id = $1) FROM chat_turns WHERE id = $1",
-    )
-    .bind(future_claim.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (future_status, future_messages) = chat_status_and_count(future_claim.id).await;
     assert_eq!((future_status.as_str(), future_messages), ("completed", 2));
     assert_eq!(acknowledged("chat") - before_future, 1);
     let messages = chat_repo
@@ -5211,26 +5183,8 @@ async fn production_repositories_match_fresh_schema() {
         result => panic!("unexpected reclaimed turn: {result:?}"),
     };
     assert_eq!(reclaimed_attempt, 2);
-    let reclaimed_user = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "user".into(),
-        "Retry me".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(reclaim_claim.id);
-    let reclaimed_character = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "character".into(),
-        "Recovered once".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(reclaim_claim.id);
+    let [reclaimed_user, reclaimed_character] =
+        chat_message_pair(reclaim_claim.id, 1, "Retry me", "Recovered once");
     let before_reclaim = acknowledged("chat");
     assert!(chat_repo
         .complete_turn(&reclaim_claim, 1, &reclaimed_user, &reclaimed_character,)
@@ -5358,26 +5312,8 @@ async fn production_repositories_match_fresh_schema() {
         BeginChatTurn::Acquired { attempt, .. } => attempt,
         result => panic!("unexpected rollback turn reservation: {result:?}"),
     };
-    let rollback_user = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "user".into(),
-        "Atomic?".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(rollback_claim.id);
-    let mut rollback_character = ChatMessage::new(
-        user_id,
-        character_id,
-        novel_id,
-        "character".into(),
-        "Yes".into(),
-        Some("Reader".into()),
-        Some(1),
-    )
-    .with_turn_id(rollback_claim.id);
+    let [rollback_user, mut rollback_character] =
+        chat_message_pair(rollback_claim.id, 1, "Atomic?", "Yes");
     rollback_character.id = rollback_user.id;
     assert!(chat_repo
         .complete_turn(
@@ -5388,13 +5324,7 @@ async fn production_repositories_match_fresh_schema() {
         )
         .await
         .is_err());
-    let (rollback_status, rollback_messages): (String, i64) = sqlx::query_as(
-        "SELECT status, (SELECT COUNT(*) FROM chat_messages WHERE turn_id = $1) FROM chat_turns WHERE id = $1",
-    )
-    .bind(rollback_claim.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (rollback_status, rollback_messages) = chat_status_and_count(rollback_claim.id).await;
     assert_eq!(rollback_status, "in_progress");
     assert_eq!(rollback_messages, 0);
     assert_eq!(acknowledged("chat"), before_chat_rollback);
@@ -11100,6 +11030,14 @@ async fn canon_current_checkpoint_recovery_replaces_invalid_evidence_and_resumes
                 "repaired chunk must survive the grouping failure"
             );
 
+            let permit = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                handler.import_permits.acquire(),
+            )
+            .await
+            .expect("failed import did not release its admission permit")
+            .expect("import admission semaphore closed");
+            drop(permit);
             handler.retry_import(user_id, novel_id).await.unwrap();
             state = poll_import_state(&pool, novel_id, terminal).await;
             expected.push(grouping_prompt.as_str());
