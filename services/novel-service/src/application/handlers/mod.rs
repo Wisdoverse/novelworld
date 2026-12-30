@@ -3670,7 +3670,13 @@ fn progress_bound_character(
     }
 }
 
-fn known_character_names(characters: &[Character]) -> HashSet<&str> {
+fn known_character_names<'a>(
+    characters: &'a [Character],
+    source_chapters: &HashMap<i32, Chapter>,
+) -> HashSet<&'a str> {
+    if source_chapters.is_empty() {
+        return HashSet::new();
+    }
     characters
         .iter()
         .flat_map(|character| {
@@ -4032,7 +4038,7 @@ impl ReadingProgressHandler {
                 {
                     return Err(ReadingProgressError::IdentityUnavailable);
                 }
-                let known_names = known_character_names(characters);
+                let known_names = known_character_names(characters, source_chapters);
                 if !persona_is_complete(&novel, progress.current_chapter)
                     && !canonical_name_is_source_proven(character, &known_names, source_chapters)
                 {
@@ -4172,7 +4178,7 @@ impl ReadingProgressHandler {
                     .collect(),
             )
             .await?;
-        let known_names = known_character_names(&characters);
+        let known_names = known_character_names(&characters, &chapters);
         let proven = characters
             .iter()
             .filter(|character| {
@@ -4257,7 +4263,7 @@ impl ReadingProgressHandler {
             .confirm_character_progress(user_id, &novel, validated_progress.current_chapter)
             .await?;
         let chapter_chat_through = chapter_chat_checkpoint(&novel, &progress);
-        let known_names = known_character_names(&characters);
+        let known_names = known_character_names(&characters, &source_chapters);
         Ok(characters
             .iter()
             .filter_map(|character| {
@@ -4392,7 +4398,7 @@ impl ReadingProgressHandler {
                 );
             }
             let chapters = self.source_chapters_for(novel_id, chapter_numbers).await?;
-            let names = known_character_names(&characters);
+            let names = known_character_names(&characters, &chapters);
             let proven = characters
                 .iter()
                 .filter(|character| {
@@ -4528,7 +4534,7 @@ impl ReadingProgressHandler {
         let progress = self
             .confirm_character_progress(user_id, &novel, validated_progress.current_chapter)
             .await?;
-        let known_names = known_character_names(&characters);
+        let known_names = known_character_names(&characters, &source_chapters);
         let source_match = canonical_name_source_match(character, &known_names, &source_chapters);
         let mut projected = progress_bound_character(
             character,
@@ -4616,7 +4622,7 @@ impl ReadingProgressHandler {
                     .into_iter()
                     .collect();
                 let source_chapters = self.source_chapters_for(novel_id, chapter_numbers).await?;
-                let known_names = known_character_names(&characters);
+                let known_names = known_character_names(&characters, &source_chapters);
                 if !canonical_name_is_source_proven(character, &known_names, &source_chapters) {
                     return Err(ReadingProgressError::Validation(
                         "reader character name is not source-proven".into(),
@@ -4787,16 +4793,40 @@ mod reading_progress_validation_tests {
         assert!(progress_bound_character(&character, &novel, 1, false).is_none());
 
         let characters = vec![character.clone()];
-        let known_names = known_character_names(&characters);
         let alias_only = HashMap::from([(
             1,
             Chapter::new(character.novel_id, 1, None, "沈姑娘在门外等候。".into()),
         )]);
+        let known_names = known_character_names(&characters, &alias_only);
         assert!(!canonical_name_is_source_proven(
             &character,
             &known_names,
             &alias_only
         ));
+    }
+
+    #[test]
+    fn source_names_skip_empty_chapters_and_preserve_future_aliases() {
+        let novel_id = Uuid::new_v4();
+        let mut alice = Character::new(novel_id, "Alice".into(), CharacterRole::Protagonist);
+        alice.first_appearance_chapter = Some(1);
+        let mut future = Character::new(novel_id, "Future".into(), CharacterRole::Supporting);
+        future.first_appearance_chapter = Some(2);
+        future.aliases = vec![" Lady Alice ".into(), " ".into()];
+        let characters = [alice, future];
+
+        assert!(known_character_names(&characters, &HashMap::new()).is_empty());
+        let chapters = HashMap::from([(
+            1,
+            Chapter::new(novel_id, 1, None, "Lady Alice. Alice arrived.".into()),
+        )]);
+        let names = known_character_names(&characters, &chapters);
+        assert_eq!(
+            canonical_name_source_match(&characters[0], &names, &chapters)
+                .map(|(_, offset)| offset),
+            Some(12)
+        );
+        assert_eq!(names, HashSet::from(["Alice", "Future", "Lady Alice"]));
     }
 
     #[test]
