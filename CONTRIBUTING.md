@@ -117,13 +117,14 @@ Add one concise immutable comment for that event or decision.
 Before deleting an obsolete comment, preserve unique audit and no-rerun evidence.
 Before deletion, migrate inbound links.
 
-Start with the [historical repair index](https://github.com/Wisdoverse/novelworld/issues/847).
-[#992](https://github.com/Wisdoverse/novelworld/issues/992) checks the 100 questions in #762.
-[#1000](https://github.com/Wisdoverse/novelworld/issues/1000) covers 50 more records from #767.
-[#1010](https://github.com/Wisdoverse/novelworld/issues/1010) reconstructs the 184 lowercase
-fix subjects at the #847 cutoff. [#1018](https://github.com/Wisdoverse/novelworld/issues/1018)
-checks the 29 records labeled corrective in #803. The #1010 list overlaps
-#992 and #1000. The #1018 pairs fall outside all three lists.
+The [historical repair index](https://github.com/Wisdoverse/novelworld/issues/847)
+pins 605 non-merge commits. [#1022](https://github.com/Wisdoverse/novelworld/issues/1022)
+rebuilds that inventory and reviews the 379 records outside the earlier lists.
+[#992](https://github.com/Wisdoverse/novelworld/issues/992) and
+[#1000](https://github.com/Wisdoverse/novelworld/issues/1000) cover 150 questions.
+Of the 184 lowercase fix subjects in [#1010](https://github.com/Wisdoverse/novelworld/issues/1010),
+137 overlap those questions. [#1018](https://github.com/Wisdoverse/novelworld/issues/1018)
+adds 29 distinct corrective records. Counts refer to revisions.
 
 Record new evidence in the owning issue. Preserve the original commit and its
 parent. Name the predicate and its witness. Record the evidence class, bounds,
@@ -759,6 +760,13 @@ It does not prove that a feature has the correct semantic owner, that runtime
 loading succeeds, or that user-visible behavior is correct; type, unit, build,
 and applicable browser gates remain required.
 
+After a change to `frontend/Dockerfile` runtime packages, identify the
+Alpine branch of the pinned runtime image. Check every direct package pin
+against that branch's `x86_64` and `aarch64` indexes. Run the full package
+installation from the pinned image. Verify the installed versions and the
+libc dependency. Run `nginx -t` in the resulting frontend image. Run the
+existing [Production Compose Smoke](.github/workflows/ci.yml) gate.
+
 Run `pnpm test PlayerEntryForm` to check the original-player form with
 `requestSubmit()`. The component tests inspect the exact callback payload and
 verify that blocked forms make no callback. The template and submit mutations
@@ -777,7 +785,10 @@ selection and initial mode in jsdom.
 
 Run `pnpm exec playwright test` for user-flow, responsive, or accessibility
 changes. Wait for mounted toast and chat entry states before accessibility or
-geometry checks. Check transient notices through scan completion.
+geometry checks. In one chat poll sample, require CSS visibility, positive
+width and height, opacity one, and an absent or identity transform. The poll
+establishes readiness only at the accepted observation. Check transient notices
+through scan completion.
 
 Run the PostgreSQL/Redis integration suite when changing persistence,
 migrations, caching, or cross-service data contracts:
