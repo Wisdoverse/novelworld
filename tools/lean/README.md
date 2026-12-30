@@ -261,7 +261,25 @@ so duplicate entries have no effect on replay. The serving law concerns
 restored data. Actual process quiescence through replay is an assumption,
 along with verified non-conflicting sources, ordered window timestamps,
 and the required file identity and admin checks. Subject membership
-represents user rows only.
+represents user rows only in the retry model.
+
+The exact erase-field model assumes Bash has consumed the optional
+line-ending LF and removed the literal `erase ` prefix while preserving
+all other characters. It assumes the shell's account check recognizes the
+same ASCII grammar. It checks the lowercase hexadecimal UUID shape
+without imposing version or variant bits. It proves that a valid field
+fits unchanged and that any nonempty suffix makes it invalid. The
+truncation witness shows how the current shell behavior can ignore an
+extra field or trailing space. The shell fixture separately checks the
+case with no final newline and the account and administrator gates.
+
+The separate subject projection proves that appending any number of account
+erasures leaves canonical-novel replay unchanged. A shared UUID alone cannot
+cross subject types. An obsolete account retain list would remove a novel the
+independent projection preserves. The shell decision-gate fixture in
+`tests/e2e/restore_preflight_test.py` checks captured statements on synthetic
+inputs. The model assumes the supplied canonical records are the facts
+to replay. The list projection cannot establish that the facts are complete.
 
 For a journaled novel, the model separates the keyed row's physical delete
 from journal reconstruction. [Migration 0014](../../infra/postgres/migrations/0014_source_file_storage.sql)
