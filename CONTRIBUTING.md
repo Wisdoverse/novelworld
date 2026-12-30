@@ -179,6 +179,10 @@ missing static runtime hooks. Existing shared-schema debt is exact and visible,
 not a general allowlist; adding declared debt is a versioned policy change that
 must be justified in review.
 
+The Rust checker applies its unsafe and foreign ABI rule when collecting
+facts for Domain, Application, and Interface. The self-test exercises
+syntax and diagnostics. It does not execute the checked code.
+
 Nine existing migrations contain executable `DO` bodies that the conservative
 parser intentionally does not interpret. Each is an exact normalized full-file
 hash debt; any edit reopens the blocker. New or changed migrations must pass the
