@@ -64,8 +64,10 @@ export async function settleAnimations(page: Page): Promise<void> {
 export async function settleChatPanel(chat: Locator): Promise<void> {
   await expect(chat).toBeVisible();
   await expect.poll(() => chat.evaluate((panel) => {
-    const { opacity, transform } = getComputedStyle(panel);
-    return opacity === '1' && (transform === 'none' || new DOMMatrixReadOnly(transform).isIdentity);
+    const { opacity, transform, visibility } = getComputedStyle(panel);
+    const { width, height } = panel.getBoundingClientRect();
+    return visibility === 'visible' && width > 0 && height > 0 && opacity === '1'
+      && (transform === 'none' || new DOMMatrixReadOnly(transform).isIdentity);
   })).toBe(true);
 }
 
