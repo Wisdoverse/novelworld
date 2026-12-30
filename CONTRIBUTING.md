@@ -481,6 +481,8 @@ Use `fixture_write!` for standalone successful fixture INSERT, UPDATE, and
 DELETE statements on a named pool. Pass the pool, SQL literal, and bind
 values in order. Keep reads, transaction writes, and statements whose results
 or errors are checked as explicit SQLx calls.
+Use the same macro for standalone literal DDL without binds in the auth and
+legacy migration fixtures on disposable PostgreSQL.
 
 Use `raw_world_state` to inspect persisted JSON, including malformed fixtures.
 `world_state_row` uses `get_or_create` and returns a domain object.
