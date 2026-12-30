@@ -125,7 +125,7 @@ cargo test --locked -p narrative-service --lib domain::entities::world_session::
 ## Reducer, journal and ordinary choices
 
 [WorldEvolutionReplay.lean](WorldEvolutionReplay.lean) follows the projected
-[world reducer](../../services/narrative-service/src/domain/entities/narrative_node.rs#L517-L748).
+[`apply_world_turn_with_check`](../../services/narrative-service/src/domain/entities/narrative_node.rs).
 An inventory removal may fail after removing an earlier item in its working
 copy. The rejected update preserves the entire recorded checkpoint and
 journal. Completing advances that reader's turn and world clock once.
