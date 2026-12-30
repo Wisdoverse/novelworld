@@ -98,4 +98,64 @@ example : resolve none ([1, 1, 2, 1].foldl addAlias .absent) = none ∧
 
 example : promptKeys [1] [1, 2, 2, 1, 3, 2] = [2, 3] := by decide
 
+-- Codes preserve equality separately for exact names and character IDs.
+structure CharacterOwner where
+  nameCode : Nat
+  idCode : Nat
+
+def lookup (project : CharacterOwner → Nat) (canonical : Option CharacterOwner)
+    (claims : List CharacterOwner) : Option Nat :=
+  match canonical with
+  | some entry => some (project entry)
+  | none => resolve none ((claims.map project).foldl addAlias .absent)
+
+theorem projected_lookup_agrees (project : CharacterOwner → Nat)
+    (canonical : Option CharacterOwner) (claims : List CharacterOwner) :
+    lookup project canonical claims =
+      resolve (canonical.map project) ((claims.map project).foldl addAlias .absent) := by
+  cases canonical <;> rfl
+
+theorem projected_alias_agreement (project : CharacterOwner → Nat)
+    (first : CharacterOwner) (owner : Nat) (rest : List CharacterOwner) :
+    lookup project none (first :: rest) = some owner ↔
+      project first = owner ∧ ∀ claim ∈ rest, project claim = owner := by
+  simpa [lookup] using retained_alias_agreement (project first) owner (rest.map project)
+
+example :
+    lookup CharacterOwner.nameCode none [⟨1, 7⟩, ⟨2, 7⟩] = none ∧
+    lookup CharacterOwner.idCode none [⟨1, 7⟩, ⟨2, 7⟩] = some 7 := by decide
+
+def resolveReply (rewrite : α → β → γ) (table : Except Nat α) :
+    Except Nat β → Except Nat γ
+  | .error reason => .error reason
+  | .ok chunk => table.map (rewrite · chunk)
+
+def cachedScan (rewrite : α → β → γ) (built : Except Nat α) (cache : Option (Except Nat α)) :
+    List (Except Nat β) → List (Except Nat γ) × Nat
+  | [] => ([], 0)
+  | .error reason :: rest =>
+    let (replies, builds) := cachedScan rewrite built cache rest
+    (.error reason :: replies, builds)
+  | .ok chunk :: rest =>
+    let table := cache.getD built
+    let (replies, builds) := cachedScan rewrite built (some table) rest
+    (table.map (rewrite · chunk) :: replies, (if cache.isNone then 1 else 0) + builds)
+
+theorem cached_scan_exact (rewrite : α → β → γ) (built : Except Nat α)
+    (replies : List (Except Nat β)) (loaded : Bool) :
+    cachedScan rewrite built (if loaded then some built else none) replies =
+      (replies.map (resolveReply rewrite built), if !loaded && replies.any Except.isOk then 1 else 0) := by
+  induction replies generalizing loaded with
+  | nil => simp [cachedScan]
+  | cons reply rest ih =>
+    have cold := ih false
+    have warm := ih true
+    simp at cold warm
+    cases reply <;> cases loaded <;>
+      simp [cachedScan, resolveReply, Except.isOk, Except.toBool, cold, warm] <;> rfl
+
+example :
+    cachedScan Nat.add (.error 7) none [(.error 3 : Except Nat Nat), .ok 4, .ok 5] =
+      ([.error 3, .error 7, .error 7], 1) := rfl
+
 end NovelWorld.CatalogAliases

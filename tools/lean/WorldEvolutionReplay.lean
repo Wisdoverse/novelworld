@@ -452,4 +452,121 @@ example : choiceCall 3 [.rejectedTransition, .oversized, .acceptedTransition tru
 example : choiceCall 3 [.acceptedTransition false, .acceptedTransition true] =
     (1, .invalidConsequence) := by decide
 
+namespace CommitSections
+
+inductive Section (α : Type) where
+  | missing | malformed (raw : Nat) | present (value : α)
+  deriving DecidableEq
+
+inductive Error where
+  | earlier (reason : Nat) | root | player (reason : Nat) | session (reason : Nat)
+  | events | locations | threads
+  deriving DecidableEq
+
+abbrev Rows := List (Nat × Nat)
+
+structure Snapshot where
+  objectRoot : Bool
+  player : Nat
+  session : Nat
+  events : Section (List Nat)
+  locations : Section Rows
+  threads : Section Rows
+  untouched : Nat
+  updatedAt : Nat
+  deriving DecidableEq
+
+structure Edits where
+  player : Except Error Nat
+  session : Except Error Nat
+  events : List Nat
+  locations : Rows
+  threads : Rows
+
+def readSection {α : Type} (error : Error) (value : Section (List α)) : Except Error (List α) :=
+  match value with
+  | .missing => .ok []
+  | .malformed _ => .error error
+  | .present contents => .ok contents
+
+-- Rows denote valid objects with stable key equality. Both reducers use the
+-- same ordered overwrites; the list is a representation of the known keys.
+def upsert (before changes : Rows) : Rows :=
+  changes.foldl (fun rows change => (rows.filter (fun row => row.1 != change.1)) ++ [change]) before
+
+def staged (before : Snapshot) (edits : Edits) : Except Error Snapshot := do
+  if !before.objectRoot then throw .root
+  let player ← edits.player
+  let next := { before with player }
+  let session ← edits.session
+  let next := { next with session }
+  let events ← readSection .events next.events
+  let next := { next with events := .present (events ++ edits.events) }
+  let locations ← readSection .locations next.locations
+  let next := { next with locations := .present (upsert locations edits.locations) }
+  let threads ← readSection .threads next.threads
+  return { next with threads := .present (upsert threads edits.threads) }
+
+def preflight (before : Snapshot) (edits : Edits) : Except Error Snapshot := do
+  if !before.objectRoot then throw .root
+  let player ← edits.player
+  let session ← edits.session
+  let events ← readSection .events before.events
+  let locations ← readSection .locations before.locations
+  let threads ← readSection .threads before.threads
+  return { before with
+    player := player, session := session, events := .present (events ++ edits.events),
+    locations := .present (upsert locations edits.locations),
+    threads := .present (upsert threads edits.threads) }
+
+theorem staged_equals_preflight (before : Snapshot) (edits : Edits) :
+    staged before edits = preflight before edits := by
+  rfl
+
+def publish (before : Snapshot) (now : Nat) (next : Except Error Snapshot) :
+    Snapshot × Except Error Unit :=
+  match next with
+  | .error error => (before, .error error)
+  | .ok committed => ({ committed with updatedAt := now }, .ok ())
+
+def checkedCommit (before : Snapshot) (edits : Except Error Edits) (now : Nat) :
+    Snapshot × Except Error Unit :=
+  publish before now (edits.bind (preflight before))
+
+-- Earlier validator results and the successful clock sample are shared inputs.
+theorem same_world_and_result (before : Snapshot) (edits : Except Error Edits) (now : Nat) :
+    publish before now (edits.bind (staged before)) =
+      checkedCommit before edits now := by
+  cases edits with
+  | error => rfl
+  | ok edits =>
+    change publish before now (staged before edits) = publish before now (preflight before edits)
+    rw [staged_equals_preflight]
+
+theorem failure_preserves_world (before : Snapshot) (edits : Except Error Edits)
+    (now : Nat) (error : Error)
+    (failed : (checkedCommit before edits now).2 = .error error) :
+    checkedCommit before edits now = (before, .error error) := by
+  unfold checkedCommit at failed ⊢
+  generalize edits.bind (preflight before) = result at failed ⊢
+  cases result with
+  | ok after => cases failed
+  | error reason =>
+    cases failed
+    rfl
+
+def emptyEdits : Edits := ⟨.ok 5, .ok 6, [], [], []⟩
+def absent : Snapshot := ⟨true, 1, 2, .missing, .missing, .missing, 3, 4⟩
+
+example : checkedCommit { absent with threads := .malformed 9 } (.ok emptyEdits) 10 =
+    ({ absent with threads := .malformed 9 }, .error .threads) := by rfl
+
+example : (preflight { absent with locations := .malformed 9, threads := .malformed 8 }
+    emptyEdits) = .error .locations := by rfl
+
+example : checkedCommit absent (.ok emptyEdits) 10 =
+    (⟨true, 5, 6, .present [], .present [], .present [], 3, 10⟩, .ok ()) := by rfl
+
+end CommitSections
+
 end WorldEvolutionReplay

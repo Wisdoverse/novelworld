@@ -2874,37 +2874,36 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .unwrap();
     assert!(one_in_progress_index_is_valid);
 
-    sqlx::query("ALTER TABLE public.chat_turns ALTER COLUMN attempt DROP NOT NULL")
-        .execute(&legacy)
-        .await
-        .unwrap();
-    let turn_column_error = chat_turn_migration_error(&legacy).await;
-    assert!(turn_column_error
-        .to_string()
-        .contains("chat turns columns have an unexpected definition"));
-    sqlx::query("ALTER TABLE public.chat_turns ALTER COLUMN attempt SET NOT NULL")
-        .execute(&legacy)
-        .await
-        .unwrap();
-    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
+    async fn repair_chat_drift(
+        pool: &sqlx::PgPool,
+        damage: &'static str,
+        expected: &str,
+        repair: &'static str,
+    ) {
+        sqlx::query(damage).execute(pool).await.unwrap();
+        let error = chat_turn_migration_error(pool).await;
+        assert!(error.to_string().contains(expected));
+        sqlx::query(repair).execute(pool).await.unwrap();
+        apply_migrations(pool, &[CHAT_TURN_MIGRATION]).await;
+    }
 
-    sqlx::query(
+    repair_chat_drift(
+        &legacy,
+        "ALTER TABLE public.chat_turns ALTER COLUMN attempt DROP NOT NULL",
+        "chat turns columns have an unexpected definition",
+        "ALTER TABLE public.chat_turns ALTER COLUMN attempt SET NOT NULL",
+    )
+    .await;
+
+    repair_chat_drift(
+        &legacy,
         "ALTER TABLE public.chat_messages \
          ALTER COLUMN turn_id SET DEFAULT \
              '00000000-0000-0000-0000-000000000099'::uuid",
+        "chat messages turn column has an unexpected definition",
+        "ALTER TABLE public.chat_messages ALTER COLUMN turn_id DROP DEFAULT",
     )
-    .execute(&legacy)
-    .await
-    .unwrap();
-    let message_turn_column_error = chat_turn_migration_error(&legacy).await;
-    assert!(message_turn_column_error
-        .to_string()
-        .contains("chat messages turn column has an unexpected definition"));
-    sqlx::query("ALTER TABLE public.chat_messages ALTER COLUMN turn_id DROP DEFAULT")
-        .execute(&legacy)
-        .await
-        .unwrap();
-    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
+    .await;
 
     sqlx::raw_sql(
         "ALTER TABLE public.chat_messages \
@@ -2926,110 +2925,66 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
         .unwrap();
     apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
-    sqlx::query(
+    repair_chat_drift(
+        &legacy,
         "ALTER TABLE public.chat_turns \
          DROP CONSTRAINT chat_turns_state_check, \
          ADD CONSTRAINT chat_turns_state_check CHECK (TRUE)",
+        "chat turns state constraint has an unexpected definition",
+        "ALTER TABLE public.chat_turns DROP CONSTRAINT chat_turns_state_check",
     )
-    .execute(&legacy)
-    .await
-    .unwrap();
-    let state_constraint_error = chat_turn_migration_error(&legacy).await;
-    assert!(state_constraint_error
-        .to_string()
-        .contains("chat turns state constraint has an unexpected definition"));
-    sqlx::query("ALTER TABLE public.chat_turns DROP CONSTRAINT chat_turns_state_check")
-        .execute(&legacy)
-        .await
-        .unwrap();
-    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
+    .await;
 
-    sqlx::query(
+    repair_chat_drift(
+        &legacy,
         "ALTER TABLE public.chat_turns \
          DROP CONSTRAINT chat_turns_request_fingerprint_check, \
          ADD CONSTRAINT chat_turns_request_fingerprint_check \
              CHECK (octet_length(request_fingerprint) > 0)",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
-    let fingerprint_constraint_error = chat_turn_migration_error(&legacy).await;
-    assert!(fingerprint_constraint_error
-        .to_string()
-        .contains("request fingerprint constraint has an unexpected definition"));
-    sqlx::query(
+        "request fingerprint constraint has an unexpected definition",
         "ALTER TABLE public.chat_turns \
          DROP CONSTRAINT chat_turns_request_fingerprint_check",
     )
-    .execute(&legacy)
-    .await
-    .unwrap();
-    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
+    .await;
 
-    sqlx::query(
+    repair_chat_drift(
+        &legacy,
         "ALTER TABLE public.chat_messages \
          DROP CONSTRAINT chat_messages_turn_id_fkey, \
          ADD CONSTRAINT chat_messages_turn_id_fkey \
              FOREIGN KEY (turn_id) REFERENCES public.chat_turns(id)",
-    )
-    .execute(&legacy)
-    .await
-    .unwrap();
-    let turn_foreign_key_error = chat_turn_migration_error(&legacy).await;
-    assert!(turn_foreign_key_error
-        .to_string()
-        .contains("chat messages turn foreign key has an unexpected definition"));
-    sqlx::query(
+        "chat messages turn foreign key has an unexpected definition",
         "ALTER TABLE public.chat_messages \
          DROP CONSTRAINT chat_messages_turn_id_fkey",
     )
-    .execute(&legacy)
-    .await
-    .unwrap();
-    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
+    .await;
 
     sqlx::query("DROP INDEX public.idx_chat_messages_turn_role_unique")
         .execute(&legacy)
         .await
         .unwrap();
-    sqlx::query(
+    repair_chat_drift(
+        &legacy,
         "CREATE UNIQUE INDEX idx_chat_messages_turn_role_unique \
          ON public.chat_messages(role, turn_id) WHERE turn_id IS NOT NULL",
+        "chat messages turn/role index has an unexpected definition",
+        "DROP INDEX public.idx_chat_messages_turn_role_unique",
     )
-    .execute(&legacy)
-    .await
-    .unwrap();
-    let turn_index_error = chat_turn_migration_error(&legacy).await;
-    assert!(turn_index_error
-        .to_string()
-        .contains("chat messages turn/role index has an unexpected definition"));
-    sqlx::query("DROP INDEX public.idx_chat_messages_turn_role_unique")
-        .execute(&legacy)
-        .await
-        .unwrap();
-    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
+    .await;
 
     sqlx::query("DROP INDEX public.idx_chat_turns_one_in_progress")
         .execute(&legacy)
         .await
         .unwrap();
-    sqlx::query(
+    repair_chat_drift(
+        &legacy,
         "CREATE UNIQUE INDEX idx_chat_turns_one_in_progress \
          ON public.chat_turns(character_id, user_id, novel_id) \
          WHERE status = 'in_progress'",
+        "chat turns one-in-progress index has an unexpected definition",
+        "DROP INDEX public.idx_chat_turns_one_in_progress",
     )
-    .execute(&legacy)
-    .await
-    .unwrap();
-    let one_in_progress_index_error = chat_turn_migration_error(&legacy).await;
-    assert!(one_in_progress_index_error
-        .to_string()
-        .contains("chat turns one-in-progress index has an unexpected definition"));
-    sqlx::query("DROP INDEX public.idx_chat_turns_one_in_progress")
-        .execute(&legacy)
-        .await
-        .unwrap();
-    apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
+    .await;
 
     sqlx::query("DROP INDEX public.idx_chat_turns_one_in_progress")
         .execute(&legacy)
@@ -3077,6 +3032,14 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     );
     apply_migrations(&legacy, &[CHAT_TURN_MIGRATION]).await;
 
+    async fn check_progress_rollback(pool: &sqlx::PgPool, expected: &str) {
+        let progress_before = reading_progress_json_hash(pool).await;
+        let characters_before = character_json_hash(pool).await;
+        assert_progress_migration_fails_and_rolls_back(pool, expected).await;
+        assert_eq!(reading_progress_json_hash(pool).await, progress_before);
+        assert_eq!(character_json_hash(pool).await, characters_before);
+    }
+
     sqlx::query(
         "ALTER TABLE public.reading_progress \
          DROP CONSTRAINT reading_progress_current_chapter_check, \
@@ -3085,21 +3048,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let progress_before_bad_constraint = reading_progress_json_hash(&legacy).await;
-    let characters_before_bad_constraint = character_json_hash(&legacy).await;
-    assert_progress_migration_fails_and_rolls_back(
-        &legacy,
-        "chapter constraint has an unexpected definition",
-    )
-    .await;
-    assert_eq!(
-        reading_progress_json_hash(&legacy).await,
-        progress_before_bad_constraint
-    );
-    assert_eq!(
-        character_json_hash(&legacy).await,
-        characters_before_bad_constraint
-    );
+    check_progress_rollback(&legacy, "chapter constraint has an unexpected definition").await;
     sqlx::query(
         "ALTER TABLE public.reading_progress \
          DROP CONSTRAINT reading_progress_current_chapter_check",
@@ -3130,17 +3079,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let progress_before_not_valid = reading_progress_json_hash(&legacy).await;
-    let characters_before_not_valid = character_json_hash(&legacy).await;
-    assert_progress_migration_fails_and_rolls_back(&legacy, "chapter constraint").await;
-    assert_eq!(
-        reading_progress_json_hash(&legacy).await,
-        progress_before_not_valid
-    );
-    assert_eq!(
-        character_json_hash(&legacy).await,
-        characters_before_not_valid
-    );
+    check_progress_rollback(&legacy, "chapter constraint").await;
     let constraint_validated: bool = sqlx::query_scalar(
         "SELECT convalidated FROM pg_catalog.pg_constraint \
          WHERE conname = 'reading_progress_current_chapter_check' \
@@ -3178,17 +3117,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let progress_before_no_chapters = reading_progress_json_hash(&legacy).await;
-    let characters_before_no_chapters = character_json_hash(&legacy).await;
-    assert_progress_migration_fails_and_rolls_back(&legacy, "novel has no readable chapter").await;
-    assert_eq!(
-        reading_progress_json_hash(&legacy).await,
-        progress_before_no_chapters
-    );
-    assert_eq!(
-        character_json_hash(&legacy).await,
-        characters_before_no_chapters
-    );
+    check_progress_rollback(&legacy, "novel has no readable chapter").await;
     let unchanged_name: String = sqlx::query_scalar(
         "SELECT name FROM public.characters \
          WHERE id = '00000000-0000-0000-0000-000000000018'",
@@ -3224,21 +3153,7 @@ async fn legacy_schema_upgrade_is_lossless_and_replay_safe() {
     .execute(&legacy)
     .await
     .unwrap();
-    let progress_before_identity_constraint = reading_progress_json_hash(&legacy).await;
-    let characters_before_identity_constraint = character_json_hash(&legacy).await;
-    assert_progress_migration_fails_and_rolls_back(
-        &legacy,
-        "identity constraint has an unexpected definition",
-    )
-    .await;
-    assert_eq!(
-        reading_progress_json_hash(&legacy).await,
-        progress_before_identity_constraint
-    );
-    assert_eq!(
-        character_json_hash(&legacy).await,
-        characters_before_identity_constraint
-    );
+    check_progress_rollback(&legacy, "identity constraint has an unexpected definition").await;
     sqlx::query(
         "ALTER TABLE public.reading_progress \
          DROP CONSTRAINT reading_progress_identity_fields_check",
