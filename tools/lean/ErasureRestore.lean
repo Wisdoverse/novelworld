@@ -354,4 +354,40 @@ example :
 example : replayedNovels [3] [.account 1, .account 2] = [3] ∧
     replayedNovels [3] [.account 1, .account 2, .canonicalNovel 3] = [] := by decide
 
+-- Models the payload left after the shell removes the literal "erase " prefix.
+def lowerHex (ch : Char) : Bool :=
+  decide (('0' ≤ ch ∧ ch ≤ '9') ∨ ('a' ≤ ch ∧ ch ≤ 'f'))
+
+def uuidField (text : List Char) : Bool :=
+  (text.length == 36) && text.zipIdx.all fun (ch, i) =>
+    if [8, 13, 18, 23].contains i then ch == '-' else lowerHex ch
+
+def exactErase (text : List Char) : Option (List Char) :=
+  if uuidField text then some text else none
+
+def truncatedErase (text : List Char) : Option (List Char) :=
+  exactErase (text.takeWhile (· != ' '))
+
+theorem exact_erase_preserves_valid_field {account : List Char} (valid : uuidField account = true) :
+    exactErase account = some account := by simp [exactErase, valid]
+
+theorem exact_erase_rejects_any_suffix {account suffix : List Char}
+    (valid : uuidField account = true) (extra : suffix ≠ []) :
+    exactErase (account ++ suffix) = none := by
+  have length₁ : account.length = 36 := by
+    simpa [uuidField] using (Bool.and_eq_true_iff.mp valid).1
+  have nonzero : 0 < suffix.length := by
+    cases suffix with
+    | nil => contradiction
+    | cons => simp
+  have length₂ : (account ++ suffix).length ≠ 36 := by simp; omega
+  simp only [exactErase, uuidField, Bool.and_eq_true_iff, beq_iff_eq, length₂, false_and, ite_false]
+
+private def exampleAccount : List Char := "00000000-0000-4000-8000-000000000001".toList
+
+theorem erase_truncation_witness :
+    truncatedErase (exampleAccount ++ " extra".toList) = some exampleAccount ∧
+    exactErase (exampleAccount ++ " extra".toList) = none ∧
+    exactErase (exampleAccount ++ " ".toList) = none := by decide
+
 end ErasureRestore
