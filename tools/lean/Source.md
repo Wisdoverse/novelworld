@@ -114,6 +114,25 @@ It does not prove that an asserted chapter is source-backed.
 [Full and chunk validators, then shared checks](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/services/novel-service/src/domain/services/character_extractor.rs#L493-L622).
 [Cross-chunk endpoints and required fields](https://github.com/Wisdoverse/novelworld/blob/84e2c7f2bc565c29fe09c27b281d01f4ca3094bb/services/novel-service/src/domain/services/character_extractor.rs#L2198-L2322).
 
+## JSON validation prompts
+
+[ValidationPrompt.lean](./ValidationPrompt.lean) compares prompt
+selection, warnings, and outcomes on a supplied trace. The stock
+`validated_json` formats every correction. The new loop formats one
+only when another attempt can use it. Each correction starts from
+the original prompt and the previous error. The third rejection still
+warns and returns its error. Dispatch effects count requests to the
+budgeted adapter, including a budget stop before a provider call.
+[Stock helper](https://github.com/Wisdoverse/novelworld/blob/a28b05934e0477569a60d52ee6d105cf5b2eed0e/services/novel-service/src/application/handlers/mod.rs#L123-L167)
+
+The model takes validation, transport, and budget outcomes as inputs.
+The executable comparison covers prompt bytes, typed errors, and
+allocation counts. [#1196](https://github.com/Wisdoverse/novelworld/issues/1196)
+
+```sh
+cargo test --locked -p novel-service --lib application::handlers::validated_json_tests::validation_stops_after_three_rejections_with_the_original_error -- --exact
+```
+
 ## H1 character cardinality
 
 The count predicate is equivalent to assigning a distinct matched extracted
