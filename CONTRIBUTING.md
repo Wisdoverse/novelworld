@@ -755,6 +755,13 @@ It does not prove that a feature has the correct semantic owner, that runtime
 loading succeeds, or that user-visible behavior is correct; type, unit, build,
 and applicable browser gates remain required.
 
+After a change to `frontend/Dockerfile` runtime packages, identify the
+Alpine branch of the pinned runtime image. Check every direct package pin
+against that branch's `x86_64` and `aarch64` indexes. Run the full package
+installation from the pinned image. Verify the installed versions and the
+libc dependency. Run `nginx -t` in the resulting frontend image. Run the
+existing [Production Compose Smoke](.github/workflows/ci.yml) gate.
+
 Run `pnpm test PlayerEntryForm` to check the original-player form with
 `requestSubmit()`. The component tests inspect the exact callback payload and
 verify that blocked forms make no callback. The template and submit mutations
