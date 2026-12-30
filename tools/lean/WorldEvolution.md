@@ -96,6 +96,26 @@ progress recheck. The D20 fixture checks effective targets in both investigation
 catalogs and declines ambiguous matches. It preserves the entry context and
 the rule template.
 
+The comparison base `fdb5cd08c723cc755111680e5ff708167b5bd55f` cloned the choices
+array when building the restricted view.
+[#1162](https://github.com/Wisdoverse/novelworld/issues/1162) moves the original
+array into a new object with empty `world_events`.
+[`narrative_world_state`](../../services/narrative-service/src/application/handlers/mod.rs#L942)
+checks the full ceiling for self and the validated choice ceiling for other
+identities. Both internal callers receive the original snapshot.
+
+`RestrictedChoiceView` in [WorldEvolutionReplay.lean](WorldEvolutionReplay.lean)
+models the first error, progress observation, and exact restricted fields.
+The model assumes supplied choice validation and reader observations.
+An absent ceiling skips the chapter read. A later identity observation
+cannot restore a removed field. Rust tests check reuse of the owned array
+and hidden-state exclusion.
+
+```bash
+cargo test --locked -p narrative-service --lib choices_only_world_state_reuses_the_owned_choice_array
+cargo test --locked -p narrative-service --lib character_choice_recovery_ignores_hidden_open_world_high_water_and_switching_back_resumes
+```
+
 The [transition parser](../../services/narrative-service/src/domain/entities/world_session.rs#L523-L619)
 clears every proposed player effect and canonical override after a failed
 check. A failed targeted action can commit an empty mutation with the
@@ -149,7 +169,7 @@ looks up the scoped key, returns only status, relevant projection state and
 the source high-water, and leaves both world and status stores unchanged.
 The API checks ownership and saved progress before the read and rechecks
 that progress against the returned high-water.
-[The status handler](../../services/narrative-service/src/application/handlers/mod.rs#L1408-L1436)
+[The status handler](../../services/narrative-service/src/application/handlers/mod.rs#L1411-L1439)
 owns those reads.
 
 The reducer assumes validated application transitions, a valid owned
@@ -165,7 +185,7 @@ an invalid final rendered consequence stop. The projected retry loop
 uses one fixed request context. Later authority checks at final commit
 are outside this loop. Exact replay of an already committed choice is
 outside the new generation loop.
-[The choice handler](../../services/narrative-service/src/application/handlers/mod.rs#L2747-L2953)
+[The choice handler](../../services/narrative-service/src/application/handlers/mod.rs#L2750-L2956)
 and [its rejection-history test](../../services/narrative-service/src/toctou_tests.rs#L3143)
 exercise the distinction.
 

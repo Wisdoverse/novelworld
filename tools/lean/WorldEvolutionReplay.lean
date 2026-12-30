@@ -219,6 +219,176 @@ theorem status_does_not_expose_foreign_row (store : Repository) (scope : Scope) 
       rcases head with different | different <;> simp [different]
     simpa only [readStatus, List.find?_cons, misses, Bool.false_eq_true, ite_false] using tail
 
+namespace RestrictedChoiceView
+
+inductive Key where
+  | choices | events | player | session | extension (name : Nat)
+  deriving DecidableEq
+
+inductive Field where
+  | array (payload : List Nat) | chapter (value : Int) | invalid
+  deriving DecidableEq
+
+structure Snapshot where
+  scope : Scope
+  updatedAt : Nat
+  fields : List (Key × Field)
+  deriving DecidableEq
+
+inductive Error where
+  | invalidChoices | invalidPlayer | invalidSession | identityUnavailable | needsPlayer
+  | chapterUnavailable | behind
+  deriving DecidableEq
+
+def field (world : Snapshot) (key : Key) : Option Field :=
+  (world.fields.find? (fun entry => entry.1 == key)).map Prod.snd
+
+def rows (world : Snapshot) : Except Error (List Nat) :=
+  match field world .choices with
+  | none => .error .invalidChoices
+  | some value =>
+    match value with
+    | .array values => .ok values
+    | .chapter _ | .invalid => .error .invalidChoices
+
+def project (world : Snapshot) : Except Error Snapshot := do
+  let values ← rows world
+  pure { world with fields := [(.choices, .array values), (.events, .array [])] }
+
+theorem restricted_exact_fields (world : Snapshot) (values : List Nat)
+    (array : rows world = .ok values) :
+    project world = .ok ⟨world.scope, world.updatedAt,
+      [(.choices, .array values), (.events, .array [])]⟩ := by
+  unfold project
+  rw [array]
+  rfl
+
+def recheck (identity : Except Error Bool) (world : Snapshot) : Except Error Snapshot := do
+  if ← identity then pure world else project world
+
+theorem recheck_cannot_unredact (world : Snapshot) (values : List Nat)
+    (array : rows world = .ok values) (selfReader : Bool) :
+    (project world).bind (recheck (.ok selfReader)) = project world := by
+  rw [restricted_exact_fields world values array]
+  cases selfReader <;> rfl
+
+-- Treat the validator as a function of the exact payload, including failure.
+abbrev ChoiceCeiling := List Nat → Except Error (Option Int)
+
+def choiceScalar (decode : ChoiceCeiling) (world : Snapshot) : Except Error (Option Int) :=
+  (rows world).bind decode
+
+def component (key : Key) (error : Error) (world : Snapshot) : Except Error (Option Int) :=
+  match field world key with
+  | none => .ok none
+  | some value =>
+    match value with
+    | .chapter chapter => .ok (some chapter)
+    | .array _ | .invalid => .error error
+
+def highWater (decode : ChoiceCeiling) (world : Snapshot) : Except Error (Option Int) := do
+  let choice ← choiceScalar decode world
+  let player ← component .player .invalidPlayer world
+  let session ← component .session .invalidSession world
+  pure ((choice.toList ++ player.toList ++ session.toList).max?)
+
+theorem projected_high_water (decode : ChoiceCeiling) (world : Snapshot) :
+    (project world).bind (highWater decode) = choiceScalar decode world := by
+  unfold project choiceScalar
+  generalize rows world = selected
+  cases selected with
+  | error => rfl
+  | ok values =>
+    simp only [Except.bind, pure, Except.pure]
+    unfold highWater choiceScalar
+    change (decode values).bind _ = decode values
+    cases decode values with
+    | error => rfl
+    | ok ceiling => cases ceiling <;> rfl
+
+inductive Read where
+  | identity | currentChapter
+  deriving DecidableEq
+
+def checkSource (ceiling : Except Error (Option Int)) (chapter : Option Int) :
+    List Read × Except Error Unit :=
+  match ceiling with
+  | .error error => ([], .error error)
+  | .ok none => ([], .ok ())
+  | .ok (some source) =>
+    ([.currentChapter], match chapter with
+      | none => .error .chapterUnavailable
+      | some observed => if observed < source then .error .behind else .ok ())
+
+-- Only the restricted ceiling expression changes. The full self path and
+-- the two earlier gates are shared. Successful admission retains the input.
+def observe (decode : ChoiceCeiling) (restricted : Snapshot → Except Error (Option Int))
+    (world : Snapshot) (identity : Except Error Bool) (chapter : Option Int) :
+    List Read × Except Error Snapshot :=
+  match component .player .invalidPlayer world with
+  | .error error => ([], .error error)
+  | .ok player =>
+    match identity with
+    | .error error => ([.identity], .error error)
+    | .ok selfReader =>
+      if selfReader && player.isNone then ([.identity], .error .needsPlayer)
+      else
+        let checked := checkSource (if selfReader then highWater decode world else restricted world) chapter
+        (.identity :: checked.1, checked.2.map (fun _ => world))
+
+theorem restricted_observations_preserved (decode : ChoiceCeiling)
+    (world : Snapshot) (identity : Except Error Bool) (chapter : Option Int) :
+    observe decode (fun snapshot => (project snapshot).bind (highWater decode)) world identity chapter =
+      observe decode (choiceScalar decode) world identity chapter := by
+  unfold observe
+  cases component .player .invalidPlayer world with
+  | error => rfl
+  | ok player =>
+    cases identity with
+    | error => rfl
+    | ok selfReader =>
+      cases selfReader with
+      | true => rfl
+      | false =>
+        exact congrArg (fun ceiling =>
+          let checked := checkSource ceiling chapter
+          (Read.identity :: checked.1, checked.2.map (fun _ => world)))
+          (projected_high_water decode world)
+
+def sample : Snapshot := ⟨⟨1, 2⟩, 3,
+  [(.choices, .array [9]), (.events, .array [8]), (.player, .chapter 1),
+    (.session, .invalid), (.extension 5, .invalid)]⟩
+
+def sampleDecoder : ChoiceCeiling := fun rows =>
+  if rows.contains 0 then .error .invalidChoices else .ok ((rows.map Int.ofNat).max?)
+
+example : (project sample).bind (recheck (.ok true)) =
+    .ok ⟨sample.scope, sample.updatedAt, [(.choices, .array [9]), (.events, .array [])]⟩ := by rfl
+
+example : observe sampleDecoder (choiceScalar sampleDecoder) sample (.ok false) (some 8) =
+    ([.identity, .currentChapter], .error .behind) := by rfl
+
+example : observe sampleDecoder (choiceScalar sampleDecoder)
+    { sample with fields := [(.choices, .array [])] } (.ok false) none =
+    ([.identity], .ok ⟨sample.scope, sample.updatedAt, [(.choices, .array [])]⟩) := by rfl
+
+example : observe sampleDecoder (choiceScalar sampleDecoder)
+    { sample with fields := [(.choices, .array [9, 0])] } (.ok false) none =
+    ([.identity], .error .invalidChoices) := by rfl
+
+example : project { sample with fields := [] } = .error .invalidChoices := by rfl
+example : project { sample with fields := [(.choices, .invalid)] } =
+    .error .invalidChoices := by rfl
+
+example : observe sampleDecoder (choiceScalar sampleDecoder)
+    { sample with fields := [(.player, .invalid)] } (.error .identityUnavailable) none =
+    ([], .error .invalidPlayer) := by rfl
+
+example : observe sampleDecoder (choiceScalar sampleDecoder)
+    { sample with fields := [] } (.ok true) none = ([.identity], .error .needsPlayer) := by rfl
+
+end RestrictedChoiceView
+
 inductive Reply where
   | rejectedTransition
   | acceptedTransition (validConsequence : Bool)
