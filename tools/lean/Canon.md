@@ -106,6 +106,31 @@ requires canonical-name chapter evidence for the partial view. The complete
 view requires a valid record, known appearance, exact Ready progress, and a
 valid world summary. Alias appearance alone cannot authorize a partial view.
 
+[#1132](https://github.com/Wisdoverse/novelworld/issues/1132) reuses the
+caller's chapter map in the [reader handler](../../services/novel-service/src/application/handlers/mod.rs).
+The helper can skip collecting names when that map is empty because a match
+requires a chapter from the same map. The model takes the selected source
+after chapter lookup and validation. Match equality preserves the evidence
+bit used by visibility. Progress, ownership, persona and identity validation
+run in their existing order. With any source chapter, retain all names and
+trimmed aliases across the cast. The future alias `Lady Alice` masks the
+first occurrence of `Alice`, leaving byte 12 as the first valid match.
+The fixture uses source sync `ab24570133faf6bef5fad78583e95429b7d5ff2f`.
+
+The offline application comparison used a 33-character cast and four repeats
+of 20 method and evidence combinations, with identical fixture timestamps.
+All serialized results, typed errors and repository read sequences matched.
+For complete readers, character list went from 831 allocation requests and
+68,493 requested bytes to 825 and 64,113. Character detail went from 421
+requests and 21,358 bytes to 415 and 16,978. Character-bound progress went
+from 397 requests and 20,874 bytes to 391 and 16,494. Each complete case
+went from 67 collected name entries to zero. Nonempty partial evidence
+and self progress had unchanged allocation counts. The probe counts
+requests and requested bytes, including reallocations, inside application
+calls using local repositories. Fixture construction and result
+serialization are outside the measurement. It measures neither retained
+heap nor request latency.
+
 ## Cast first appearances
 
 [CastLookup](CastLookup.md) covers the order of the batch canonical pass and

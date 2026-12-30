@@ -11065,6 +11065,14 @@ async fn canon_current_checkpoint_recovery_replaces_invalid_evidence_and_resumes
                 "repaired chunk must survive the grouping failure"
             );
 
+            let permit = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                handler.import_permits.acquire(),
+            )
+            .await
+            .expect("failed import did not release its admission permit")
+            .expect("import admission semaphore closed");
+            drop(permit);
             handler.retry_import(user_id, novel_id).await.unwrap();
             state = poll_import_state(&pool, novel_id, terminal).await;
             expected.push(grouping_prompt.as_str());

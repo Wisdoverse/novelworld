@@ -266,6 +266,8 @@ cargo clippy --workspace --exclude integration-tests --all-targets --locked -- -
 The architecture self-test checks SQL from both branches of a conditional,
 SQL inside a macro, and an environment key inside `format!`. The configuration
 fixture expects `LAYER008` for a standalone function in `main.rs`.
+Rust snippet fixtures enable fact collection and state expected diagnostic
+counts at their assertions.
 
 Run `cargo test --locked -p novel-service --lib infrastructure::document::tests`
 after changing EPUB extraction or its renderer. The document tests cover
@@ -319,8 +321,9 @@ The `repository_contracts` suite uses PostgreSQL and a scripted model to check
 Canon checkpoint recovery through the import retry handler. It checks which
 requests are sent for valid and invalid current chunk and event grouping
 checkpoints. A repaired chunk survives a grouping failure and is reused on
-retry. Successful completion persists source evidence and removes the
-checkpoints. These finite histories use synthetic source and model responses.
+retry. The fixture waits for admission release before retrying. Successful
+completion persists source evidence and removes the checkpoints. These finite
+histories use synthetic source and model responses.
 
 Keep chapter, events, choice text, IDs, and timestamps explicit when seeding
 Narrative choice records for these tests.
@@ -500,6 +503,10 @@ string, array, object).
 SQL NULL and absent choice keys are separate cases from JSON null. This finite
 domain establishes the tested stored shapes. Arbitrary JSON semantics and
 concurrent migration safety need separate evidence.
+
+The legacy chat drift cases keep damage SQL, expected error, and repair SQL
+together. Progress rollback compares both relations before and after the
+failed migration.
 
 Run `cargo test --locked -p novel-service --lib lore_search_keeps_the_first_32_distinct_candidates`
 to compare lore terms with the ordered candidate stream. The generated inputs
@@ -814,6 +821,11 @@ separate read-only router and joins concurrent advances before checking progress
 Use [the shared PostgreSQL test setup](tests/integration/tests/common/mod.rs)
 for direct connections to the integration test database. Set the connection cap
 explicitly for each fresh pool. Use local setup for specialized connections.
+
+Run `cargo test --locked -p integration-tests --test repository_contracts
+community_series_consensus_preserves_consent_privacy_and_erasure -- --exact`
+against freshly migrated PostgreSQL. The fixture checks fresh suggestions
+after consent and membership changes, plus export and account erasure.
 
 For committed chat history, run `cargo test --locked -p integration-tests --test
 repository_contracts chat_history_is_scoped_by_the_committed_reader_identity`

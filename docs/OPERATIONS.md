@@ -518,6 +518,14 @@ before saving the overrun size. A loopback test showed that the caller can
 finish before the mock records its response. The remaining 14 positions
 were descriptive controls only. They cannot restore the comparison.
 
+[Local measurement #1084](https://github.com/Wisdoverse/novelworld/issues/1084)
+moved the mock endpoint before the response body. All 11,424 service checks
+passed. The pooled residual p95 ratio of 0.78765 and the reverse-order median
+of 0.77027 failed the distortion limits. Holding nine outer spans and three
+nested progress aggregates fixed in each recorded lane gives a conditional
+p95 floor of 141 ms. Neither the stock latency nor a production speedup
+follows from this instrumented run.
+
 The [synthetic hosted run](https://github.com/Wisdoverse/novelworld/actions/runs/46771473779)
 used release services from `9ef74fb` and an observing proxy between Narrative
 and Novel. Each batch opened eight fresh timelines. The run excluded one
@@ -675,6 +683,12 @@ identical prompts. All four full-question pairs at chapter 400 fell back
 on both sides. The fixed-delay first-content target of 0.826 s remains below
 the 1.000 s provider hold.
 [Single-word ranking trial #1051](https://github.com/Wisdoverse/novelworld/issues/1051).
+
+The [bounded score pilot #1053](https://github.com/Wisdoverse/novelworld/issues/1053)
+reduced content similarity calls from 4,001 to one for the full question.
+At chapter 400, seven of eight requests returned grounded context. The
+unscored replay passed all eight. The original fallback stopped the trial
+before scoring. Keep the #1045 SQL and two-second client deadline.
 
 ### Decision rule
 
