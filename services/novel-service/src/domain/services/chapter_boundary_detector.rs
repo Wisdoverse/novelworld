@@ -105,16 +105,13 @@ SOURCE:
     Ok(prompt)
 }
 
-fn source_line_starts(source: &str) -> Vec<usize> {
-    let mut starts = Vec::new();
+fn source_line_starts(source: &str) -> impl Iterator<Item = usize> + '_ {
     let mut offset = 0usize;
-    for line in source.split_inclusive('\n') {
-        if !line.trim().is_empty() {
-            starts.push(offset);
-        }
+    source.split_inclusive('\n').filter_map(move |line| {
+        let start = offset;
         offset += line.len();
-    }
-    starts
+        line.chars().any(|c| !c.is_whitespace()).then_some(start)
+    })
 }
 
 pub fn validate_detection(
@@ -138,24 +135,25 @@ fn validated_offsets(
             "expected exactly {expected_boundaries} missing chapter boundaries"
         )));
     }
-    let line_starts = source_line_starts(source);
-    let mut starts = vec![0usize];
+    let lookup_error = || {
+        ChapterBoundaryError("boundary line must identify a displayed non-empty source line".into())
+    };
+    let order_error = || {
+        ChapterBoundaryError("boundary lines must be ordered after the source chapter start".into())
+    };
+    let mut displayed = source_line_starts(source);
+    let mut starts = Vec::with_capacity(expected_boundaries + 2);
+    starts.push(0);
+    let mut previous_line = 0;
     for boundary in &detection.boundaries {
-        let Some(&position) = boundary
-            .line
-            .checked_sub(1)
-            .and_then(|index| line_starts.get(index))
-        else {
-            return Err(ChapterBoundaryError(
-                "boundary line must identify a displayed non-empty source line".into(),
-            ));
-        };
+        let index = boundary.line.checked_sub(1).ok_or_else(lookup_error)?;
+        let skip = index.checked_sub(previous_line).ok_or_else(order_error)?;
+        let position = displayed.nth(skip).ok_or_else(lookup_error)?;
         if position <= *starts.last().expect("source start exists") {
-            return Err(ChapterBoundaryError(
-                "boundary lines must be ordered after the source chapter start".into(),
-            ));
+            return Err(order_error());
         }
         starts.push(position);
+        previous_line = boundary.line;
     }
     starts.push(source.len());
     if starts
@@ -444,6 +442,16 @@ mod tests {
                 for (lines, expected, error) in [
                     (&[2, 0][..], 2, Some(line_error)),
                     (&[2, 4], 2, Some(line_error)),
+                    (&[2, usize::MAX], 2, Some(line_error)),
+                    (
+                        &[1, 999],
+                        2,
+                        Some(if leading.is_empty() {
+                            order_error
+                        } else {
+                            line_error
+                        }),
+                    ),
                     (&[2, 2], 2, Some(order_error)),
                     (&[2, 1], 2, Some(order_error)),
                     (

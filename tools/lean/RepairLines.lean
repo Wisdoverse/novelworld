@@ -1,5 +1,117 @@
 import Init
 
+namespace StreamedOffsets
+
+inductive Error where
+  | lookup | ordering | short
+  deriving DecidableEq
+
+def accept (previous : Nat) : Option Nat → Except Error Nat
+  | none => .error .lookup
+  | some offset =>
+    if offset ≤ previous then .error .ordering else .ok offset
+
+def oldStep (offsets : List Nat) (_p previous n : Nat) : Except Error Nat :=
+  if n = 0 then .error .lookup else accept previous offsets[n - 1]?
+
+def streamStep (offsets : List Nat) (p previous n : Nat) : Except Error Nat :=
+  if n = 0 then .error .lookup
+  else if n ≤ p then .error .ordering
+  else accept previous (offsets.drop p)[n - 1 - p]?
+
+theorem step_matches (offsets : List Nat) (sorted : offsets.Pairwise (· < ·))
+    (p previous n : Nat) (consumed : 0 < p → offsets[p - 1]? = some previous) :
+    streamStep offsets p previous n = oldStep offsets p previous n := by
+  by_cases zero : n = 0
+  · simp [streamStep, oldStep, zero]
+  by_cases back : n ≤ p
+  · have hp := consumed (by omega)
+    obtain ⟨hpBound, hpValue⟩ := List.getElem?_eq_some_iff.mp hp
+    have hnBound : n - 1 < offsets.length := by omega
+    have bound : offsets[n - 1] ≤ previous := by
+      rw [← hpValue]
+      by_cases same : n = p
+      · subst n
+        exact Nat.le_refl _
+      · exact Nat.le_of_lt (sorted.rel_getElem_of_lt hnBound hpBound (by omega))
+    simp [streamStep, oldStep, zero, back, List.getElem?_eq_getElem hnBound, accept, bound]
+  · have index : p + (n - 1 - p) = n - 1 := by omega
+    simp [streamStep, oldStep, zero, back, List.getElem?_drop, index]
+
+def cuts (step : Nat → Nat → Nat → Except Error Nat) (p previous : Nat) :
+    List Nat → Except Error (List Nat)
+  | [] => .ok []
+  | n :: rest => do
+    let offset ← step p previous n
+    let tail ← cuts step n offset rest
+    return offset :: tail
+
+theorem cuts_match (offsets : List Nat) (sorted : offsets.Pairwise (· < ·))
+    (requests : List Nat) (p previous : Nat)
+    (consumed : 0 < p → offsets[p - 1]? = some previous) :
+    cuts (streamStep offsets) p previous requests =
+      cuts (oldStep offsets) p previous requests := by
+  induction requests generalizing p previous with
+  | nil => rfl
+  | cons n rest ih =>
+    simp only [cuts, step_matches offsets sorted p previous n consumed]
+    cases h : oldStep offsets p previous n with
+    | error error => rfl
+    | ok offset =>
+      have next : 0 < n → offsets[n - 1]? = some offset := by
+        intro positive
+        unfold oldStep at h
+        rw [ite_eq_right (by omega)] at h
+        cases lookup : offsets[n - 1]? with
+        | none => simp [lookup, accept] at h
+        | some position =>
+          simp only [lookup, accept] at h
+          split at h
+          · contradiction
+          · cases h
+            rfl
+      simp [Bind.bind, Except.bind, ih n offset next]
+
+def finish (resolved : Except Error (List Nat)) (short : List Nat → Bool) :
+    Except Error (List Nat) := do
+  let offsets ← resolved
+  if short offsets then throw .short else return offsets
+
+theorem finished_matches (offsets : List Nat) (sorted : offsets.Pairwise (· < ·))
+    (requests : List Nat) (short : List Nat → Bool) :
+    finish (cuts (streamStep offsets) 0 0 requests) short =
+      finish (cuts (oldStep offsets) 0 0 requests) short := by
+  rw [cuts_match offsets sorted requests 0 0 (by omega)]
+
+example : cuts (streamStep [0, 5]) 0 0 [1] = .error .ordering := by rfl
+example : finish (cuts (streamStep [2, 5]) 0 0 [1, 3]) (fun _ => true) = .error .lookup := by rfl
+
+end StreamedOffsets
+
+namespace Whitespace
+
+def trim (white : α → Bool) (xs : List α) : List α :=
+  ((xs.dropWhile white).reverse.dropWhile white).reverse
+
+private theorem drop_preserves_visible (white : α → Bool) (xs : List α) :
+    (xs.dropWhile white).any (fun c => !white c) = xs.any (fun c => !white c) := by
+  induction xs with
+  | nil => rfl
+  | cons c rest ih => cases h : white c <;> simp [List.dropWhile, List.any_cons, h, ih]
+
+private theorem drop_nonempty (white : α → Bool) (xs : List α) :
+    xs.any (fun c => !white c) = true ↔ xs.dropWhile white ≠ [] := by
+  induction xs with
+  | nil => simp
+  | cons c rest ih => cases h : white c <;> simp [List.dropWhile, List.any_cons, h, ih]
+
+theorem any_nonwhite_iff_trim_nonempty (white : α → Bool) (xs : List α) :
+    xs.any (fun c => !white c) = true ↔ trim white xs ≠ [] := by
+  unfold trim
+  rw [List.reverse_ne_nil_iff, ← drop_nonempty, List.any_reverse, drop_preserves_visible]
+
+end Whitespace
+
 namespace RepairLines
 
 def displayedStarts (lines : List (Nat × Bool)) : List Nat :=

@@ -3,11 +3,20 @@
 The [original repair detector](https://github.com/Wisdoverse/novelworld/blob/ce1556350d7b147937658766f9284ee0f93478f4/services/novel-service/src/domain/services/chapter_boundary_detector.rs#L54-L192)
 numbers nonempty source lines and maps a model reply back to byte offsets.
 The [import handler](https://github.com/Wisdoverse/novelworld/blob/ce1556350d7b147937658766f9284ee0f93478f4/services/novel-service/src/application/handlers/mod.rs#L2509-L2555)
-validates replies before using them to split chapters. This change (detector
-blob `b2cf8064ddd6297ff0f37fd0ac30cc8609e62a06`) reuses the offsets from
-the independent validation performed during splitting. Initial prompt capacity
-includes 1,024 bytes of headroom for the fixed text and grows as
+validates replies before using them to split chapters. The
+[pre-streaming detector](https://github.com/Wisdoverse/novelworld/blob/b2bd799f3c7595addf69d0408f39e7579e85fbac/services/novel-service/src/domain/services/chapter_boundary_detector.rs#L108-L169)
+collected all displayed offsets on each pass. The current detector
+streams those offsets and keeps at most 32 cuts plus both endpoints.
+Initial prompt capacity includes 1,024 bytes of headroom and grows as
 needed.
+
+`StreamedOffsets.step_matches` assumes strictly increasing displayed
+byte offsets and a cursor consistent with the last accepted line.
+`finished_matches` starts at zero and uses the same short-part test
+after resolving all cuts. `Whitespace.any_nonwhite_iff_trim_nonempty`
+assumes the same whitespace predicate for both operations.
+The separate Rust comparison checks byte offsets, scalar counts, and
+error precedence on synthetic inputs. [#1202](https://github.com/Wisdoverse/novelworld/issues/1202)
 
 `selected_starts_increase` assumes the original line starts increase
 strictly. Filtering for displayed lines and selecting them in strict
